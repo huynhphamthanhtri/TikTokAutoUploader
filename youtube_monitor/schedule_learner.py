@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_TIMEZONE = "Asia/Ho_Chi_Minh"
 WINDOW_MARGIN_MINUTES = 10  # Cửa sổ quét: giờ dự kiến ± 10 phút (tổng cộng 20 phút)
+DEFAULT_MAX_HISTORY_AGE_DAYS = 45  # Loại bỏ video quá 45 ngày so với video mới nhất
 
 _TIMEZONE_OFFSETS = {
     "Asia/Ho_Chi_Minh": 7,
@@ -67,6 +68,7 @@ class PollingWindow:
     std_dev_minutes: float = 0.0
     sample_count: int = 0
     confidence: float = 1.0
+    miss_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -85,6 +87,7 @@ class PollingWindow:
             std_dev_minutes=float(data.get("std_dev_minutes") or 0.0),
             sample_count=int(data.get("sample_count") or 0),
             confidence=float(data.get("confidence") or 1.0),
+            miss_count=int(data.get("miss_count") or 0),
         )
 
 
@@ -274,20 +277,42 @@ class ScheduleLearner:
             "last_analyzed_at": datetime.now(self.tz).isoformat(),
         }
 
+    def _filter_recent_history(
+        self,
+        iso_list: List[str],
+        max_age_days: int = DEFAULT_MAX_HISTORY_AGE_DAYS,
+    ) -> List[str]:
+        """Giữ lại các timestamp nằm trong vòng max_age_days kể từ video mới nhất."""
+        if not iso_list or max_age_days <= 0:
+            return list(iso_list or [])
+        parsed = []
+        for s in iso_list:
+            dt = self.parse_iso_datetime(s)
+            if dt is not None:
+                parsed.append((dt, s))
+        if not parsed:
+            return list(iso_list)
+        newest_dt = max(dt for dt, _ in parsed)
+        cutoff = newest_dt - timedelta(days=max_age_days)
+        recent = [s for dt, s in parsed if dt >= cutoff]
+        return recent or [s for _, s in parsed]
+
     def update_history_and_recluster(
         self,
         history_iso_list: List[str],
         new_published_iso: str,
         existing_windows: List[PollingWindow],
         max_history: int = 50,
+        max_age_days: int = DEFAULT_MAX_HISTORY_AGE_DAYS,
     ) -> Tuple[List[str], List[PollingWindow], bool]:
         """Bổ sung video mới vào lịch sử, tính toán lại và bảo lưu các khung giờ LOCKED."""
         history = list(history_iso_list or [])
-        if new_published_iso not in history:
+        if new_published_iso and new_published_iso not in history:
             history.append(new_published_iso)
-            history.sort()
-            if len(history) > max_history:
-                history = history[-max_history:]
+        history.sort()
+        history = self._filter_recent_history(history, max_age_days=max_age_days)
+        if len(history) > max_history:
+            history = history[-max_history:]
 
         # Phân tích lại trên lịch sử mới
         analysis = self.analyze_timestamps(history)
@@ -319,6 +344,7 @@ class ScheduleLearner:
         latest_published_iso_list: List[str],
         existing_windows: List[PollingWindow],
         max_history: int = 50,
+        max_age_days: int = DEFAULT_MAX_HISTORY_AGE_DAYS,
     ) -> Tuple[List[str], List[PollingWindow], Dict[str, Any]]:
         """Phân tích toàn diện lịch sử video mới nhất, thay thế sạch sẽ các khung giờ
 
@@ -327,6 +353,7 @@ class ScheduleLearner:
         """
         history = list(latest_published_iso_list or [])
         history.sort()
+        history = self._filter_recent_history(history, max_age_days=max_age_days)
         if len(history) > max_history:
             history = history[-max_history:]
 

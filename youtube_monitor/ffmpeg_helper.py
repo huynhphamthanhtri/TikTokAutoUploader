@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -13,6 +14,8 @@ import requests
 _ffmpeg_check_lock = threading.Lock()
 _ffmpeg_install_lock = threading.Lock()
 _encoder_cache = None
+_ffmpeg_exe_cache = None
+_ffprobe_exe_cache = None
 
 
 def _app_root():
@@ -40,26 +43,38 @@ def _bundled_ffprobe():
 
 
 def find_ffmpeg():
+    global _ffmpeg_exe_cache
+    if _ffmpeg_exe_cache is not None and _ffmpeg_exe_cache.exists():
+        return _ffmpeg_exe_cache
     bundled = _bundled_ffmpeg()
     if bundled:
+        _ffmpeg_exe_cache = bundled
         return bundled
     if FFMPEG_EXE.exists():
+        _ffmpeg_exe_cache = FFMPEG_EXE
         return FFMPEG_EXE
     which = shutil.which("ffmpeg")
     if which:
-        return Path(which)
+        _ffmpeg_exe_cache = Path(which)
+        return _ffmpeg_exe_cache
     return None
 
 
 def find_ffprobe():
+    global _ffprobe_exe_cache
+    if _ffprobe_exe_cache is not None and _ffprobe_exe_cache.exists():
+        return _ffprobe_exe_cache
     bundled = _bundled_ffprobe()
     if bundled:
+        _ffprobe_exe_cache = bundled
         return bundled
     if FFPROBE_EXE.exists():
+        _ffprobe_exe_cache = FFPROBE_EXE
         return FFPROBE_EXE
     which = shutil.which("ffprobe")
     if which:
-        return Path(which)
+        _ffprobe_exe_cache = Path(which)
+        return _ffprobe_exe_cache
     return None
 
 
@@ -422,3 +437,24 @@ def has_audio(path):
         str(path),
     ])
     return bool(out)
+
+
+def probe_video_info(path):
+    """Đọc đồng thời (duration, has_audio) chỉ trong 1 lần gọi ffprobe."""
+    out = run_ffprobe([
+        "-v", "error",
+        "-show_entries", "format=duration:stream=codec_type",
+        "-of", "json",
+        str(path),
+    ])
+    if not out:
+        return None, False
+    try:
+        data = json.loads(out)
+        dur_raw = (data.get("format") or {}).get("duration")
+        dur = float(dur_raw) if dur_raw is not None else None
+        streams = data.get("streams") or []
+        has_aud = any((s.get("codec_type") == "audio") for s in streams if isinstance(s, dict))
+        return dur, has_aud
+    except Exception:
+        return None, False

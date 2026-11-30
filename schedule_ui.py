@@ -1938,10 +1938,10 @@ class AutoScheduleView(ctk.CTkFrame):
 
         self.btn_run = ctk.CTkButton(
             action_bar,
-            text="▶️ Bắt Đầu Chạy Lịch",
+            text="▶️ Bật Canh Giờ",
             font=UIThemeTokens.FONT_BUTTON,
             height=32,
-            width=150,
+            width=130,
             fg_color=UIThemeTokens.ACCENT_PRIMARY,
             hover_color=UIThemeTokens.ACCENT_PRIMARY_HOVER,
             text_color="#FFFFFF",
@@ -1951,10 +1951,10 @@ class AutoScheduleView(ctk.CTkFrame):
 
         self.btn_pause = ctk.CTkButton(
             action_bar,
-            text="⏸️ Tạm Dừng",
+            text="⏸️ Tạm Dừng Canh Giờ",
             font=UIThemeTokens.FONT_BUTTON,
             height=32,
-            width=100,
+            width=145,
             fg_color=UIThemeTokens.BG_HOVER,
             text_color=UIThemeTokens.TEXT_PRIMARY,
             hover_color=UIThemeTokens.BORDER_LIGHT,

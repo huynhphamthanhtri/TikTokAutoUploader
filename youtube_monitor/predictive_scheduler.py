@@ -33,7 +33,8 @@ logger = logging.getLogger(__name__)
 
 SAFETY_NET_INTERVAL_SECONDS = 180  # 3 phút quét thưa khi ngoài khung giờ
 MICRO_POLL_INTERVAL_SECONDS = 1.0  # 1 giây/lần khi trong khung giờ dự đoán
-RELEARN_INTERVAL_SECONDS = 3 * 86400  # 3 ngày = 259,200s
+RELEARN_INTERVAL_SECONDS = 86400  # 1 ngày = 86,400s (1 unit/kênh/ngày)
+MAX_CONSECUTIVE_WINDOW_MISSES = 3  # Tự loại bỏ khung giờ LEARNED nếu miss 3 lần liên tiếp
 RELEARN_STAGGER_DELAY_SECONDS = 10.0  # Giãn cách 10s giữa các kênh
 RSS_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 GOOGLE_HUB_PUBLISH_URL = "https://pubsubhubbub.appspot.com/publish"
@@ -93,6 +94,7 @@ class PredictiveScheduler:
         self.settings_provider = settings_provider
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._completed_windows = {}
+        self._active_learned_occurrences: Dict[Tuple[str, str, str], datetime] = {}
         self._runtime_status = {}
         self._hub_ping_thread: Optional[threading.Thread] = None
         self._hub_ping_lock = threading.Lock()
@@ -147,9 +149,56 @@ class PredictiveScheduler:
                 if start <= local <= end:
                     token = (channel_id, window.id or str(index), day.isoformat())
                     found[token] = end
+                    if learned and not window.locked:
+                        with self._lock:
+                            self._active_learned_occurrences[token] = end
+        self._prune_expired_missed_windows(dt)
         with self._lock:
             self._completed_windows = {k: v for k, v in self._completed_windows.items() if v >= dt}
         return found
+
+    def _prune_expired_missed_windows(self, dt: datetime) -> None:
+        """Tăng miss_count cho khung giờ LEARNED vừa hết giờ mà không có video; tự xóa nếu miss >= ngưỡng."""
+        with self._lock:
+            expired = [
+                tok for tok, end_dt in self._active_learned_occurrences.items()
+                if end_dt < dt
+            ]
+            if not expired:
+                return
+            missed_by_channel: Dict[str, Set[str]] = {}
+            for tok in expired:
+                self._active_learned_occurrences.pop(tok, None)
+                if tok not in self._completed_windows:
+                    cid, wid, _ = tok
+                    missed_by_channel.setdefault(cid, set()).add(wid)
+
+        for cid, missed_wids in missed_by_channel.items():
+            meta = self.channels_store.get_meta(cid) or {}
+            learned = dict(meta.get("schedule_learned") or {})
+            pred_list = list(learned.get("predicted_windows") or [])
+            if not pred_list:
+                continue
+            changed = False
+            kept = []
+            for idx, raw_w in enumerate(pred_list):
+                if not isinstance(raw_w, dict):
+                    continue
+                wid = str(raw_w.get("id") or str(idx))
+                if wid in missed_wids and not raw_w.get("locked", False) and str(raw_w.get("source") or "LEARNED") == "LEARNED":
+                    new_miss = int(raw_w.get("miss_count") or 0) + 1
+                    changed = True
+                    if new_miss >= MAX_CONSECUTIVE_WINDOW_MISSES:
+                        logger.info(f"[Learner] Tự động loại bỏ khung giờ lỗi thời {wid} kênh {cid} (miss {new_miss} lần liên tiếp)")
+                        continue
+                    updated_w = dict(raw_w)
+                    updated_w["miss_count"] = new_miss
+                    kept.append(updated_w)
+                else:
+                    kept.append(raw_w)
+            if changed:
+                learned["predicted_windows"] = kept
+                self.channels_store.update_meta(cid, schedule_learned=learned)
 
     def _window_completed(self, channel_id, dt=None):
         current = self.current_windows(channel_id, dt)
@@ -169,13 +218,29 @@ class PredictiveScheduler:
                 result[cid] = {"label": "Ngoài khung giờ quét"}
         return result
 
-    def record_detection(self, channel_id, video_id, current=None):
+    def record_detection(self, channel_id, video_id, current=None, published_iso: Optional[str] = None):
         """Called only after the shared deduplication policy accepts a video."""
         self.channels_store.update_meta(channel_id, last_known_video_id=video_id)
+        if published_iso:
+            self._update_channel_learned_schedule(channel_id, published_iso)
         current = self.current_windows(channel_id) if current is None else current
         if not current or not self.settings()["stop_after_detection"]:
             return False
         meta = self.channels_store.get_meta(channel_id) or {}
+        # Reset miss_count cho khung giờ LEARNED vừa bắt được video
+        completed_wids = {tok[1] for tok in current}
+        learned = dict(meta.get("schedule_learned") or {})
+        pred_list = list(learned.get("predicted_windows") or [])
+        reset_changed = False
+        for idx, raw_w in enumerate(pred_list):
+            if isinstance(raw_w, dict):
+                wid = str(raw_w.get("id") or str(idx))
+                if wid in completed_wids and int(raw_w.get("miss_count") or 0) > 0:
+                    raw_w["miss_count"] = 0
+                    reset_changed = True
+        if reset_changed:
+            learned["predicted_windows"] = pred_list
+            self.channels_store.update_meta(channel_id, schedule_learned=learned)
         with self._lock:
             self._completed_windows.update(current)
             self._runtime_status[channel_id] = {
@@ -342,13 +407,15 @@ class PredictiveScheduler:
         return total_detected
 
     def _update_channel_learned_schedule(self, channel_id: str, new_published_iso: str) -> None:
-        """Cập nhật lịch đăng khi bắt được video mới."""
+        """Cập nhật lịch đăng khi bắt được video mới (dùng đúng timezone của kênh)."""
         meta = self.channels_store.get_meta(channel_id) or {}
-        learned = meta.get("schedule_learned") or {}
+        learned = dict(meta.get("schedule_learned") or {})
         history = list(learned.get("history") or [])
         cur_windows = self.get_channel_active_windows(meta)
+        channel_tz = meta.get("timezone") or DEFAULT_TIMEZONE
+        learner = ScheduleLearner(channel_tz)
 
-        up_hist, final_wins, has_new = self._learner.update_history_and_recluster(
+        up_hist, final_wins, has_new = learner.update_history_and_recluster(
             history, new_published_iso, cur_windows
         )
 

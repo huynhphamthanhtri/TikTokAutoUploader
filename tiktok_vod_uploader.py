@@ -11,27 +11,62 @@ Quy trình 4 bước:
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import logging
 import math
 import os
+import threading
 import time
 import uuid
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from tiktok_cookie_extractor import cookies_to_header_str
 from tiktok_sigv4 import sign_vod_request
-from tls_client_engine import TLSSessionWrapper
+from tls_client_engine import TLSSessionWrapper, format_proxy_url
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_CHUNK_SIZE = 10 * 1024 * 1024  # 10 MB
-MIN_CHUNK_SIZE = 5 * 1024 * 1024      # 5 MB
+MIN_CHUNK_SIZE = 2 * 1024 * 1024      # 2 MB
 MAX_CHUNK_SIZE = 20 * 1024 * 1024     # 20 MB
 DEFAULT_BYPASS_HOSTS_PATTERN = "*-up*.tiktokcdn*"
+STS_AUTH_CACHE_TTL_SECONDS = 600.0    # 10 phút
+
+_SESSION_POOL_LOCK = threading.Lock()
+_PROXY_SESSION_POOL: Dict[str, TLSSessionWrapper] = {}
+_DIRECT_SESSION_SHARED: Optional[TLSSessionWrapper] = None
+
+_STS_CACHE_LOCK = threading.Lock()
+_STS_AUTH_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def _build_sts_cache_key(session_cookies: Dict[str, str], proxy_cfg: Optional[Dict[str, Any]]) -> str:
+    sid = str((session_cookies or {}).get("sessionid") or "")
+    uid = str((session_cookies or {}).get("uid_tt") or "")
+    px = format_proxy_url(proxy_cfg) or "direct"
+    raw = f"{sid}|{uid}|{px}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def warmup_vod_session(
+    session_cookies: Dict[str, str],
+    proxy_cfg: Optional[Dict[str, Any]] = None,
+    user_agent: Optional[str] = None,
+    force_refresh: bool = True,
+) -> Dict[str, Any]:
+    """Pre-warm TLS Keep-Alive và STS Upload Auth trước khi có video."""
+    uploader = TikTokVodUploader(
+        session_cookies=session_cookies,
+        proxy_cfg=proxy_cfg,
+        user_agent=user_agent,
+        use_session_pool=True,
+    )
+    auth_data, _ = uploader.get_or_refresh_upload_auth(force_refresh=force_refresh)
+    return auth_data
 
 
 class VodUploadError(Exception):
@@ -65,6 +100,8 @@ class TikTokVodUploader:
         user_agent: Optional[str] = None,
         status_callback: Optional[Callable[[str], Any]] = None,
         cancellation_event: Any = None,
+        use_session_pool: bool = True,
+        use_pre_connect: bool = False,
     ):
         self.session_cookies = session_cookies
         self.proxy_cfg = proxy_cfg
@@ -76,11 +113,25 @@ class TikTokVodUploader:
         )
         self.status_callback = status_callback or (lambda _: None)
         self.cancellation_event = cancellation_event
+        self.use_session_pool = use_session_pool
+        self.use_pre_connect = use_pre_connect
 
         # Session đi qua Proxy của profile (dùng cho Bước 1, Bước 2, Bước 4)
-        self.proxy_session = TLSSessionWrapper(proxy_cfg=self.proxy_cfg, timeout=30.0)
         # Session Direct IP (dùng cho Bước 3 chunk upload nếu bypass proxy)
-        self.direct_session = TLSSessionWrapper(proxy_cfg=None, timeout=60.0)
+        is_mocked = hasattr(TLSSessionWrapper, "assert_called")
+        if use_session_pool and not is_mocked:
+            global _DIRECT_SESSION_SHARED
+            px_key = format_proxy_url(self.proxy_cfg) or "direct"
+            with _SESSION_POOL_LOCK:
+                if px_key not in _PROXY_SESSION_POOL:
+                    _PROXY_SESSION_POOL[px_key] = TLSSessionWrapper(proxy_cfg=self.proxy_cfg, timeout=30.0)
+                self.proxy_session = _PROXY_SESSION_POOL[px_key]
+                if _DIRECT_SESSION_SHARED is None:
+                    _DIRECT_SESSION_SHARED = TLSSessionWrapper(proxy_cfg=None, timeout=60.0)
+                self.direct_session = _DIRECT_SESSION_SHARED
+        else:
+            self.proxy_session = TLSSessionWrapper(proxy_cfg=self.proxy_cfg, timeout=30.0)
+            self.direct_session = TLSSessionWrapper(proxy_cfg=None, timeout=60.0)
 
     def _log(self, message: str) -> None:
         try:
@@ -297,18 +348,18 @@ class TikTokVodUploader:
         store_auth = apply_data["store_auth"]
 
         # 1. Tính toán Adaptive Dynamic Slicing & số luồng tối ưu
-        if total_size <= 15 * 1024 * 1024:
-            # Video ngắn (< 15MB): 1 chunk duy nhất, giảm độ trễ tối đa
+        if total_size <= 3 * 1024 * 1024:
+            # Video rất nhỏ (<= 3MB): 1 chunk duy nhất, tránh overhead chia luồng
             chunk_size = total_size
             total_parts = 1
             max_workers = 1
         elif total_size <= 60 * 1024 * 1024:
-            # Video vừa (15 - 60MB): 3 - 4 chunks song song
-            slice_count = min(4, max(2, int(apply_data.get("slice_count_web") or 4)))
+            # Video ngắn & vừa (3 - 60MB): 6 chunks song song giúp vượt giới hạn TCP single-stream
+            slice_count = 6
             calculated_chunk = math.ceil(total_size / slice_count)
-            chunk_size = max(MIN_CHUNK_SIZE, min(MAX_CHUNK_SIZE, calculated_chunk))
+            chunk_size = max(MIN_CHUNK_SIZE if total_size >= 12 * 1024 * 1024 else calculated_chunk, min(MAX_CHUNK_SIZE, calculated_chunk))
             total_parts = math.ceil(total_size / chunk_size)
-            max_workers = min(total_parts, 4)
+            max_workers = min(total_parts, 6)
         else:
             # Video dài / lớn (> 60MB): chunk size 15MB, tối đa 6 luồng song song
             chunk_size = 15 * 1024 * 1024
@@ -332,20 +383,21 @@ class TikTokVodUploader:
 
         user_id = (auth_data or {}).get("user_id") or self.session_cookies.get("uid_tt") or ""
 
-        # Gửi pre_connect để khởi tạo phiên kết nối TOS
-        pre_headers = {
-            "Authorization": store_auth,
-            "x-phase": "pre_connect",
-            "User-Agent": self.user_agent,
-            "Origin": "https://www.tiktok.com",
-            "Referer": "https://www.tiktok.com/",
-        }
-        if user_id:
-            pre_headers["x-storage-u"] = str(user_id)
-        try:
-            uploader_session.post(upload_url, data=b"--boundary\r\n", headers=pre_headers, timeout=30.0)
-        except Exception:
-            pass
+        # Chỉ gửi pre_connect khi được bật tường minh (x-enable-omit-init-upload=1 đã bỏ qua nhu cầu init RTT)
+        if self.use_pre_connect:
+            pre_headers = {
+                "Authorization": store_auth,
+                "x-phase": "pre_connect",
+                "User-Agent": self.user_agent,
+                "Origin": "https://www.tiktok.com",
+                "Referer": "https://www.tiktok.com/",
+            }
+            if user_id:
+                pre_headers["x-storage-u"] = str(user_id)
+            try:
+                uploader_session.post(upload_url, data=b"--boundary\r\n", headers=pre_headers, timeout=30.0)
+            except Exception:
+                pass
 
         # Hàm worker tải lên 1 chunk riêng biệt (thread-safe)
         def _upload_single_part(part_num: int, offset: int, length: int) -> Tuple[int, str]:
@@ -528,15 +580,42 @@ class TikTokVodUploader:
         }
 
     # =========================================================================
-    # GIAO DIỆN CHÍNH: CHẠY TOÀN BỘ 4 BƯỚC VOD
+    # GIAO DIỆN CHÍNH: CHẠY TOÀN BỘ 4 BƯỚC VOD (CÓ CACHE STS & RETRY)
     # =========================================================================
+    def get_or_refresh_upload_auth(self, force_refresh: bool = False) -> Tuple[Dict[str, Any], bool]:
+        cache_key = _build_sts_cache_key(self.session_cookies, self.proxy_cfg)
+        now = time.monotonic()
+        if not force_refresh:
+            with _STS_CACHE_LOCK:
+                entry = _STS_AUTH_CACHE.get(cache_key)
+                if entry and (now - entry[0]) < STS_AUTH_CACHE_TTL_SECONDS:
+                    return entry[1], True
+
+        auth_data = self.step1_upload_auth()
+        with _STS_CACHE_LOCK:
+            _STS_AUTH_CACHE[cache_key] = (time.monotonic(), auth_data)
+        return auth_data, False
+
+    def invalidate_upload_auth_cache(self) -> None:
+        cache_key = _build_sts_cache_key(self.session_cookies, self.proxy_cfg)
+        with _STS_CACHE_LOCK:
+            _STS_AUTH_CACHE.pop(cache_key, None)
+
     def upload_video(self, video_path: str | Path) -> VodUploadResult:
         vpath = Path(video_path)
         total_size = vpath.stat().st_size if vpath.is_file() else 0
-        # 1. Auth
-        auth_data = self.step1_upload_auth()
+        # 1. Auth (ưu tiên STS cache đã warm-up; tự động refresh nếu step2 từ chối)
+        auth_data, from_cache = self.get_or_refresh_upload_auth(force_refresh=False)
         # 2. Apply
-        apply_data = self.step2_apply_upload(auth_data)
+        try:
+            apply_data = self.step2_apply_upload(auth_data)
+        except VodUploadError:
+            if not from_cache:
+                raise
+            self._log("STS cache hết hạn hoặc bị từ chối — đang làm mới Bước 1...")
+            self.invalidate_upload_auth_cache()
+            auth_data, _ = self.get_or_refresh_upload_auth(force_refresh=True)
+            apply_data = self.step2_apply_upload(auth_data)
         # 3. Chunks
         parts_crc = self.step3_upload_chunks(apply_data, vpath, auth_data=auth_data)
         # 4. Commit

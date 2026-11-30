@@ -95,18 +95,26 @@ function createSandbox(fingerprint, userAgent) {
   return sandbox;
 }
 
-function signUrl(targetUrl, fingerprint, userAgent, body) {
+let _cachedScript = null;
+
+function getCompiledMssdkScript() {
+  if (_cachedScript) return _cachedScript;
   const mssdkPath = path.join(__dirname, 'tiktok_mssdk.js');
   if (!fs.existsSync(mssdkPath)) {
     throw new Error('Không tìm thấy file tiktok_mssdk.js tại: ' + mssdkPath);
   }
-
   const scriptContent = fs.readFileSync(mssdkPath, 'utf-8');
+  _cachedScript = new vm.Script(scriptContent);
+  return _cachedScript;
+}
+
+function signUrl(targetUrl, fingerprint, userAgent, body) {
+  const compiledScript = getCompiledMssdkScript();
   const sandbox = createSandbox(fingerprint, userAgent);
   const ctx = vm.createContext(sandbox);
 
-  // Chạy MSSDK script trong VM
-  vm.runInContext(scriptContent, ctx);
+  // Chạy MSSDK script đã biên dịch sẵn trong VM
+  compiledScript.runInContext(ctx);
 
   let xBogus = '';
   let xGnarly = '';
@@ -151,6 +159,23 @@ function signUrl(targetUrl, fingerprint, userAgent, body) {
 }
 
 function main() {
+  if (process.argv.includes('--daemon')) {
+    // Persistent NDJSON daemon mode: đọc từng dòng JSON từ stdin, giữ ấm V8 & vm.Script
+    const readline = require('readline');
+    // Pre-compile ngay khi khởi động daemon
+    try { getCompiledMssdkScript(); } catch (e) {}
+    const rl = readline.createInterface({
+      input: process.stdin,
+      crlfDelay: Infinity
+    });
+    rl.on('line', (line) => {
+      const trimmed = (line || '').trim();
+      if (!trimmed) return;
+      processInput(trimmed);
+    });
+    return;
+  }
+
   let inputData = '';
   if (process.argv[2]) {
     inputData = process.argv[2];

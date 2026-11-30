@@ -19,6 +19,7 @@ def build_row_model(
     profile: Dict[str, Any],
     monetization_cache: Optional[Dict[str, Any]] = None,
     ensure_uuid_func: Optional[Any] = None,
+    channel_counts: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
     """Pure row builder: returns structured row model without modifying UI or globals."""
     cfg = profile.get("config", {}) or {}
@@ -144,6 +145,10 @@ def build_row_model(
     else:
         analytics_display = "Không lấy được"
 
+    yt_count = int((channel_counts or {}).get(name, 0) or 0)
+    has_yt_channel = yt_count > 0
+    yt_channel_badge = f"📺 {yt_count} kênh" if has_yt_channel else "⚪ Chưa gắn"
+
     values = (
         name,
         tiktok_display,
@@ -155,6 +160,7 @@ def build_row_model(
         ui.get("upload", "Chờ video"),
         cfg.get("folder_path", ""),
         short_err,
+        yt_channel_badge,
     )
 
     filter_keys = {
@@ -165,6 +171,7 @@ def build_row_model(
         "is_tax_ok": is_tax_ok,
         "is_tktbm": is_tktbm,
         "is_running": is_running,
+        "has_yt_channel": has_yt_channel,
     }
 
     return {
@@ -175,7 +182,7 @@ def build_row_model(
         "filter_keys": filter_keys,
         "project": cfg.get("project_name", "Mặc định"),
         "analytics_sort_value": views_30d if isinstance(views_30d, (int, float)) else -1,
-        "search_blob": f"{name} {tiktok_id} {cookie_badge} {activity_badge} {mono_badge} {analytics_display} {proxy_str} {region} {cfg.get('folder_path', '')} {last_err}".lower(),
+        "search_blob": f"{name} {tiktok_id} {yt_channel_badge} {cookie_badge} {activity_badge} {mono_badge} {analytics_display} {proxy_str} {region} {cfg.get('folder_path', '')} {last_err}".lower(),
     }
 
 
@@ -220,10 +227,12 @@ def calculate_filter_chip_counts(
     monetization_cache: Optional[Dict[str, Any]] = None,
     engine: Optional[ProfileTableEngine] = None,
     search_keyword: str = "",
+    channel_counts: Optional[Dict[str, int]] = None,
 ) -> Dict[str, int]:
     """Tính toán số lượng profile tương ứng cho từng filter chip, hỗ trợ kết hợp từ khóa tìm kiếm."""
     counts = {
         "ALL": 0,
+        "HAS_CHANNEL": 0,
         "COOKIE_LIVE": 0,
         "COOKIE_DIE": 0,
         "NO_COOKIE": 0,
@@ -241,10 +250,10 @@ def calculate_filter_chip_counts(
         if not prof:
             continue
 
-        model = engine.get_cached(name) if engine else None
+        model = engine.get_cached(name) if engine and channel_counts is None else None
         if not model:
-            model = build_row_model(name, prof, monetization_cache)
-            if engine:
+            model = build_row_model(name, prof, monetization_cache, channel_counts=channel_counts)
+            if engine and channel_counts is None:
                 engine.update_cache(name, model)
 
         # Nếu có từ khóa tìm kiếm, kiểm tra search_blob
@@ -253,6 +262,8 @@ def calculate_filter_chip_counts(
 
         fk = model.get("filter_keys", {})
         counts["ALL"] += 1
+        if fk.get("has_yt_channel"):
+            counts["HAS_CHANNEL"] += 1
         if fk.get("is_cookie_live"):
             counts["COOKIE_LIVE"] += 1
         if fk.get("is_cookie_die"):

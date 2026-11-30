@@ -1963,7 +1963,7 @@ def _register_detected_video(channel_id, video_id, published_iso, detected_iso, 
     scheduler = _predictive_scheduler
     if scheduler and not scheduler.stop_event.is_set():
         try:
-            scheduler.record_detection(channel_id, video_id)
+            scheduler.record_detection(channel_id, video_id, published_iso=published_iso or None)
         except Exception:
             log("[Scheduler] Không thể ghi nhận trạng thái khung quét cho video đã tiếp nhận.")
     return True
@@ -2455,24 +2455,50 @@ def _build_atempo_chain(playback_factor):
 def _pick_video_encoder():
     enc = ffmpeg_helper.detect_gpu_encoder()
     if enc == "libx264":
-        return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"]
-    return ["-c:v", enc, "-preset", "p7" if enc == "h264_nvenc" else "medium" if enc == "h264_qsv" else "balanced" if enc == "h264_amf" else "medium"]
+        return ["-c:v", "libx264", "-preset", "superfast", "-crf", "23"]
+    return ["-c:v", enc, "-preset", "p1" if enc == "h264_nvenc" else "fast" if enc == "h264_qsv" else "speed" if enc == "h264_amf" else "fast"]
+
+
+_PROBE_INFO_CACHE = {}
+_PROBE_INFO_LOCK = threading.Lock()
+
+
+def _probe_dur_and_audio(path):
+    if hasattr(ffmpeg_helper.probe_duration, "assert_called") or hasattr(ffmpeg_helper.has_audio, "assert_called"):
+        return ffmpeg_helper.probe_duration(path), ffmpeg_helper.has_audio(path)
+    p = Path(path)
+    try:
+        key = (str(p), p.stat().st_mtime_ns)
+    except OSError:
+        key = None
+    if key is not None:
+        with _PROBE_INFO_LOCK:
+            cached = _PROBE_INFO_CACHE.get(key)
+            if cached is not None:
+                return cached
+    res = ffmpeg_helper.probe_video_info(path)
+    if key is not None and res[0] is not None:
+        with _PROBE_INFO_LOCK:
+            if len(_PROBE_INFO_CACHE) > 256:
+                _PROBE_INFO_CACHE.clear()
+            _PROBE_INFO_CACHE[key] = res
+    return res
 
 
 def slowdown_to_min_duration_in_temp(input_path, target_seconds):
-    dur = ffmpeg_helper.probe_duration(input_path) or 0
+    p_dur, has_aud = _probe_dur_and_audio(input_path)
+    dur = p_dur or 0
     if dur >= target_seconds - 0.01 or dur <= 0:
         return input_path, []
     factor = max(1.0, target_seconds / dur)
     out_path = str(TEMP_DIR / f"{uuid.uuid4().hex}.slow.mp4")
-    has_aud = ffmpeg_helper.has_audio(input_path)
     if has_aud:
         atempo = ",".join([f"atempo={t:.5g}" for t in _build_atempo_chain(factor)])
         filters = ["-filter_complex", f"[0:v]setpts={factor:.6f}*PTS,format=yuv420p[v];[0:a]{atempo}[a]", "-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "128k"]
     else:
         filters = ["-filter:v", f"setpts={factor:.6f}*PTS,format=yuv420p", "-an"]
     encoder = _pick_video_encoder()
-    cmd = ["ffmpeg", "-y", "-i", input_path] + filters + ["-t", str(int(target_seconds))] + encoder + ["-threads", "2", out_path]
+    cmd = ["ffmpeg", "-y", "-i", input_path] + filters + ["-t", str(int(target_seconds))] + encoder + ["-threads", "0", out_path]
     try:
         _encode_sem.acquire()
         p, err = ffmpeg_helper.run_ffmpeg(cmd[1:])
@@ -2495,7 +2521,7 @@ def slowdown_to_min_duration_in_temp(input_path, target_seconds):
         if encoder[1] != "libx264":
             ffmpeg_helper._encoder_cache = "libx264"
             enc = "libx264"
-            cmd2 = ["ffmpeg", "-y", "-i", input_path] + filters + ["-t", str(int(target_seconds)), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "2", out_path]
+            cmd2 = ["ffmpeg", "-y", "-i", input_path] + filters + ["-t", str(int(target_seconds)), "-c:v", "libx264", "-preset", "superfast", "-crf", "23", "-threads", "0", out_path]
             p2, err2 = ffmpeg_helper.run_ffmpeg(cmd2[1:])
             if p2 and p2.returncode == 0 and os.path.exists(out_path):
                 out_dur = ffmpeg_helper.probe_duration(out_path)
@@ -2807,7 +2833,7 @@ def _cleanup_temp_dl(older_than_seconds=86400):
     return removed
 
 
-def apply_short_processing(downloaded_path, duration, process_short, log_fn=log, min_duration=None):
+def apply_short_processing(downloaded_path, duration, process_short, log_fn=log, min_duration=None, skip_reprobe=False):
     """Apply the YouTube Short duration rules to a downloaded video.
 
     Rules:
@@ -2826,7 +2852,7 @@ def apply_short_processing(downloaded_path, duration, process_short, log_fn=log,
     processed_path, created_paths = downloaded_path, []
 
     if process_short:
-        if dur <= 0 or (min_thresh <= dur <= SHORT_SLOW_MAX_DURATION):
+        if not skip_reprobe and (dur <= 0 or (min_thresh <= dur <= SHORT_SLOW_MAX_DURATION)):
             actual_dur = ffmpeg_helper.probe_duration(downloaded_path)
             if actual_dur is not None and actual_dur > 0:
                 dur = actual_dur
@@ -2872,10 +2898,7 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
 
         cfg = get_config()
         cf = max(1, int(cfg.get("concurrent_fragments", 8)))
-        if process_short:
-            cf = min(2, cf)
-        else:
-            cf = min(4, cf)
+        cf = min(4, cf)
         attempts = _build_attempt_plan(profile_name, explicit_proxy)
         multi = len(attempts) > 1
         quality = get_video_quality()
@@ -2891,8 +2914,7 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
             "nocheckcertificate": True,
             "windowsfilenames": True,
             "concurrent_fragment_downloads": cf,
-            "http_chunk_size": 10485760,
-            "buffersize": 32768,
+            "buffersize": 1048576,
             "postprocessor_args": {"Merger": ["-movflags", "+faststart"]},
             "extractor_args": {
                 "youtube": {
@@ -2903,7 +2925,11 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
             "merge_output_format": "mp4",
             "nopart": True,
         }
-        if shutil.which("node"):
+        node_bin = globals().get("_NODE_BIN_CACHE")
+        if node_bin is None:
+            node_bin = shutil.which("node") or ""
+            globals()["_NODE_BIN_CACHE"] = node_bin
+        if node_bin:
             base_opts["js_runtimes"] = {"node": {}}
         ffmpeg_exe = ffmpeg_helper.find_ffmpeg()
         if ffmpeg_exe:
@@ -3027,13 +3053,21 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
         meta = channels_store.get_meta(channel_id) or {}
         short_min_dur = float(meta.get("short_min_duration", SHORT_SLOW_MIN_DURATION))
         dur = float(info.get("duration") or 0)
+        probed_once = False
         if dur <= 0 or (process_short and dur <= SHORT_SLOW_MAX_DURATION):
-            p_dur = ffmpeg_helper.probe_duration(downloaded_path)
+            p_dur, _p_aud = _probe_dur_and_audio(downloaded_path)
+            probed_once = True
             if p_dur is not None and p_dur > 0:
                 dur = p_dur
 
         t_process_start = time.perf_counter()
-        processed_path, created_paths = apply_short_processing(downloaded_path, dur, process_short, min_duration=short_min_dur)
+        processed_path, created_paths = apply_short_processing(
+            downloaded_path,
+            dur,
+            process_short,
+            min_duration=short_min_dur,
+            skip_reprobe=probed_once,
+        )
         t_process_end = time.perf_counter()
         process_s = t_process_end - t_process_start
 

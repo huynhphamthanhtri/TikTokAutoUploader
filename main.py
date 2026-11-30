@@ -4138,6 +4138,37 @@ def _update_action_buttons(*_):
         pass
 
 
+def get_profile_channel_counts() -> Dict[str, int]:
+    """Đếm số kênh YouTube đang gắn cho từng profile (theo profile_name hoặc folder_path)."""
+    counts: Dict[str, int] = {}
+    try:
+        from youtube_monitor import core as yt_core
+        store = getattr(yt_core, "channels_store", None)
+        if store is None:
+            return counts
+        items = store.all_items() or {}
+    except Exception:
+        return counts
+
+    folder_to_profile: Dict[str, str] = {}
+    for pname, pdata in (profiles or {}).items():
+        fpath = str((pdata.get("config") or {}).get("folder_path") or "").strip()
+        if fpath:
+            folder_to_profile[os.path.normcase(os.path.normpath(fpath))] = pname
+
+    for _cid, meta in items.items():
+        if not isinstance(meta, dict):
+            continue
+        pname = str(meta.get("profile_name") or "").strip()
+        if not pname:
+            cfolder = str(meta.get("folder") or "").strip()
+            if cfolder:
+                pname = folder_to_profile.get(os.path.normcase(os.path.normpath(cfolder)), "")
+        if pname:
+            counts[pname] = counts.get(pname, 0) + 1
+    return counts
+
+
 def _set_profile_ui(name, refresh=True, **fields):
     if name not in profiles:
         return
@@ -4159,7 +4190,7 @@ def _set_profile_ui(name, refresh=True, **fields):
                 uuid = ensure_account_uuid(cfg)
                 if uuid in tree.get_children(''):
                     from profile_table_engine import build_row_model
-                    model = build_row_model(name, profiles[name], monetization_cache, ensure_account_uuid)
+                    model = build_row_model(name, profiles[name], monetization_cache, ensure_account_uuid, channel_counts=get_profile_channel_counts())
                     tree.item(uuid, values=model["values"], tags=model["tags"])
                     return
         except Exception:
@@ -4953,6 +4984,8 @@ def update_profile_list(*args):
         iter_names = sorted(proj_members)
     iter_names = [n for n in iter_names if n in profiles]
 
+    channel_counts = get_profile_channel_counts()
+
     # Cập nhật số đếm động trên các Filter Chip theo project và từ khóa tìm kiếm
     try:
         from profile_table_engine import calculate_filter_chip_counts
@@ -4962,6 +4995,7 @@ def update_profile_list(*args):
                 profiles,
                 monetization_cache,
                 search_keyword=kw,
+                channel_counts=channel_counts,
             )
             ui_widgets['update_filter_chip_badges'](chip_counts)
     except Exception as chip_err:
@@ -5104,9 +5138,13 @@ def update_profile_list(*args):
         else:
             upload_badge = upload_label(snapshot.upload)
 
+        yt_count = int(channel_counts.get(name, 0) or 0)
+        has_yt_channel = yt_count > 0
+        yt_channel_badge = f"📺 {yt_count} kênh" if has_yt_channel else "⚪ Chưa gắn"
+
         # Khớp từ khóa tìm kiếm (Search filter)
         row_blob = (
-            f"{name} {tiktok_id} {cookie_badge} {activity_badge} {mono_badge} {analytics_badge} "
+            f"{name} {tiktok_id} {yt_channel_badge} {cookie_badge} {activity_badge} {mono_badge} {analytics_badge} "
             f"{proxy_str} {region} {upload_badge} "
             f"{ui.get('last_error','')} {cfg.get('folder_path','')}"
         ).lower()
@@ -5114,7 +5152,9 @@ def update_profile_list(*args):
             continue
 
         # Lọc theo Active Filter Chip
-        if active_chip == "COOKIE_LIVE" and not is_cookie_live:
+        if active_chip == "HAS_CHANNEL" and not has_yt_channel:
+            continue
+        elif active_chip == "COOKIE_LIVE" and not is_cookie_live:
             continue
         elif active_chip == "COOKIE_DIE" and not is_cookie_die:
             continue
@@ -5135,6 +5175,7 @@ def update_profile_list(*args):
             name,
             cfg,
             tiktok_display,
+            yt_channel_badge,
             cookie_badge,
             activity_badge,
             mono_badge,
@@ -5182,7 +5223,7 @@ def update_profile_list(*args):
     row_map = {}
     order = []
     for item in paged_items:
-        name, cfg, tiktok_display, cookie_badge, activity_badge, mono_badge, analytics_badge, proxy_region_badge, snapshot, ui, upload_badge = item
+        name, cfg, tiktok_display, yt_channel_badge, cookie_badge, activity_badge, mono_badge, analytics_badge, proxy_region_badge, snapshot, ui, upload_badge = item
         uuid = ensure_account_uuid(cfg)
         row_map[uuid] = (
             name,
@@ -5197,6 +5238,7 @@ def update_profile_list(*args):
                 upload_badge,
                 cfg.get('folder_path', ''),
                 _short_ui_text(ui.get('last_error', '')),
+                yt_channel_badge,
             ),
             row_tags(snapshot),
         )
@@ -5272,6 +5314,14 @@ def _thread_sequential_start(targets, context_name):
             if name in profiles:
                 snapshots[name] = _build_profile_snapshot(name, profiles[name])
         startable, skipped = batch_start_preflight(snapshots, targets)
+        channel_counts = get_profile_channel_counts()
+        filtered_startable = []
+        for name, snapshot in startable:
+            if channel_counts.get(name, 0) <= 0:
+                skipped.append((name, "Chưa gắn kênh theo dõi"))
+            else:
+                filtered_startable.append((name, snapshot))
+        startable = filtered_startable
         summary = {"started": 0, "already": 0}
         skip_reasons = {}
         for name, _snapshot in startable:
@@ -5553,6 +5603,13 @@ def start_profile(name=None, skip_waiting_startup=False):
 
                 _set_profile_ui(name, status='Đang chạy', browser=browser_desc, upload='Chờ video mới')
                 update_status(f"[{name}] {status_desc}")
+                if upload_mode in ('api', 'auto') and api_ok:
+                    threading.Thread(
+                        target=warmup_single_profile,
+                        args=(name, config),
+                        kwargs={"force_refresh": False, "apply_defaults": False},
+                        daemon=True,
+                    ).start()
                 threading.Thread(target=process_video_queue_thread, args=(name,), daemon=True).start()
                 return
 
@@ -6182,6 +6239,154 @@ def batch_check_selected_proxies():
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def apply_speed_optimal_defaults(cfg: Dict[str, Any], preserve_api_mode: bool = True) -> Dict[str, Any]:
+    """Áp dụng bộ thông số tối ưu tốc độ chuẩn cho config của 1 profile."""
+    if not isinstance(cfg, dict):
+        return cfg
+    current_mode = str(cfg.get("upload_mode") or "").strip().lower()
+    if preserve_api_mode and current_mode == "api":
+        cfg["upload_mode"] = "api"
+    else:
+        cfg["upload_mode"] = "auto"
+    cfg["upload_bypass_hosts"] = True
+    cfg["headless"] = True
+    cfg["open_only_when_video"] = True
+    if not str(cfg.get("browser_engine") or "").strip():
+        cfg["browser_engine"] = "patchright"
+    return cfg
+
+
+def warmup_single_profile(
+    name: str,
+    cfg: Dict[str, Any],
+    force_refresh: bool = True,
+    apply_defaults: bool = False,
+) -> str:
+    """Làm nóng Signer + TLS Keep-Alive + STS Auth cho 1 profile (trả về: warmed|no_cookie|failed)."""
+    try:
+        if apply_defaults and isinstance(cfg, dict):
+            before = (
+                cfg.get("upload_mode"),
+                cfg.get("upload_bypass_hosts"),
+                cfg.get("headless"),
+                cfg.get("open_only_when_video"),
+                cfg.get("browser_engine"),
+            )
+            apply_speed_optimal_defaults(cfg, preserve_api_mode=True)
+            after = (
+                cfg.get("upload_mode"),
+                cfg.get("upload_bypass_hosts"),
+                cfg.get("headless"),
+                cfg.get("open_only_when_video"),
+                cfg.get("browser_engine"),
+            )
+            if before != after:
+                save_configs()
+
+        from tiktok_cookie_extractor import get_profile_tiktok_cookies
+        from tiktok_signer_bridge import read_profile_fingerprint, warmup_signer_daemon
+        from tiktok_vod_uploader import warmup_vod_session
+
+        try:
+            warmup_signer_daemon()
+        except Exception as exc:
+            logger.warning(f"[Warmup] Signer daemon lỗi cho {name}: {exc}")
+
+        cookies = get_profile_tiktok_cookies(cfg)
+        if not cookies or not cookies.get("sessionid"):
+            return "no_cookie"
+        pdir_str = str(cfg.get("browser_profile_path") or cfg.get("chrome_profile") or "")
+        fp = read_profile_fingerprint(Path(pdir_str)) if pdir_str else None
+        ua = ((fp or {}).get("navigator") or {}).get("userAgent")
+        proxy_cfg = {
+            "use_proxy": cfg.get("use_proxy", False) or bool(cfg.get("proxy_string")),
+            "proxy_string": cfg.get("proxy_string", ""),
+            "proxy_type": cfg.get("proxy_type", "http"),
+        }
+        warmup_vod_session(
+            session_cookies=cookies,
+            proxy_cfg=proxy_cfg,
+            user_agent=ua,
+            force_refresh=force_refresh,
+        )
+        return "warmed"
+    except Exception as err:
+        logger.warning(f"[Warmup] Warm-up profile {name} thất bại: {err}")
+        return "failed"
+
+
+def batch_optimize_profiles():
+    """Tối ưu cấu hình & làm nóng (warm-up) hàng loạt profile đã chọn để đạt tốc độ nhanh nhất."""
+    if not _license_guard():
+        return
+    selected_names = _selected_profile_names()
+    if not selected_names:
+        messagebox.showinfo("Tối Ưu Tốc Độ", "Vui lòng chọn ít nhất một hồ sơ từ danh sách để tối ưu tốc độ.")
+        return
+
+    updated_targets = []
+    for name in selected_names:
+        prof = profiles.get(name)
+        if not prof:
+            continue
+        cfg = prof.setdefault("config", {})
+        apply_speed_optimal_defaults(cfg, preserve_api_mode=True)
+        updated_targets.append((name, cfg))
+
+    if not updated_targets:
+        return
+
+    save_configs()
+    update_profile_list()
+    try:
+        request_profile_refresh()
+    except Exception:
+        pass
+
+    update_status(f"⚡ [Tối Ưu] Đã bật cấu hình tốc độ cao cho {len(updated_targets)} hồ sơ. Đang warm-up...")
+    toast_manager.enqueue(
+        f"⚡ Đã tối ưu cấu hình cho {len(updated_targets)} hồ sơ. Đang làm nóng kết nối...",
+        level="info",
+    )
+
+    def _warmup_worker():
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        warmed_cnt = 0
+        no_cookie_cnt = 0
+        failed_cnt = 0
+        max_w = min(5, max(1, len(updated_targets)))
+        with ThreadPoolExecutor(max_workers=max_w) as ex:
+            futs = [ex.submit(warmup_single_profile, nm, c, True, False) for nm, c in updated_targets]
+            for fut in as_completed(futs):
+                status_tag = fut.result()
+                if status_tag == "warmed":
+                    warmed_cnt += 1
+                elif status_tag == "no_cookie":
+                    no_cookie_cnt += 1
+                else:
+                    failed_cnt += 1
+
+        def _done_ui():
+            summary = (
+                f"⚡ Hoàn tất tối ưu {len(updated_targets)} hồ sơ: "
+                f"{warmed_cnt} sẵn sàng nóng (TLS+STS+Signer)"
+            )
+            if no_cookie_cnt:
+                summary += f" | {no_cookie_cnt} chưa có cookie"
+            if failed_cnt:
+                summary += f" | {failed_cnt} lỗi warm-up"
+            update_status(summary)
+            toast_manager.enqueue(summary, level="info" if failed_cnt == 0 else "warning")
+
+        try:
+            root.after(0, _done_ui)
+        except Exception:
+            pass
+
+    threading.Thread(target=_warmup_worker, daemon=True).start()
+
+
 def add_profile():
     if not _license_guard(): return
     
@@ -6366,7 +6571,7 @@ def add_profile():
 
     _, e_limit = _edit_field(body4, 3, 0, 'Giới hạn video / ngày (0 = không giới hạn)', '0')
     _, v_head = _edit_check(body4, 3, 1, 'Chạy ngầm (Headless)', True)
-    _, v_open_only = _edit_check(body4, 4, 0, 'Chỉ mở khi có video mới', False)
+    _, v_open_only = _edit_check(body4, 4, 0, 'Chỉ mở khi có video mới', True)
 
     # --- Quick Paste Handler ---
     def _apply_quick_paste():
@@ -6494,6 +6699,7 @@ def add_profile():
             'uploads_yesterday_count': 0,
             'uploads_today_date': datetime.now().strftime('%Y-%m-%d'),
         }
+        apply_speed_optimal_defaults(profiles[nm]['config'])
         ensure_account_uuid(profiles[nm]['config'])
         projects[pj].add(nm)
         save_configs()
@@ -6594,7 +6800,10 @@ def _apply_import_plans(plans, proxy_type='http', default_project='Mặc định
                 "proxy_type": proxy_type,
                 "use_proxy": bool(record.get('proxy_string', '')),
                 "headless": True,
-                "open_only_when_video": False,
+                "open_only_when_video": True,
+                "upload_mode": "auto",
+                "upload_bypass_hosts": True,
+                "browser_engine": "patchright",
                 "max_uploads_per_day": 3,
                 "fingerprint": fingerprint,
                 "stats_today": 0,
@@ -6625,6 +6834,7 @@ def _apply_import_plans(plans, proxy_type='http', default_project='Mặc định
             updated = apply_update_to_config(cfg, record, proxy_type)
             if record.get('tiktok_id'):
                 updated['tiktok_id'] = _normalize_tiktok_id(record['tiktok_id'])
+            apply_speed_optimal_defaults(updated)
             cfg.clear()
             cfg.update(updated)
             if invalidation_reasons:
@@ -7901,6 +8111,18 @@ def _capture_after_manual_close(profile_name):
                         _inspect_tiktok_account_worker(profile_name)
                     except Exception as ie:
                         update_status(f"[{profile_name}] [WARN] Không lấy được thông tin chi tiết: {ie}")
+                # 3. Tự động tối ưu cấu hình & làm nóng (TLS+STS+Signer) sau khi đóng browser thủ công
+                try:
+                    warm_res = warmup_single_profile(
+                        profile_name,
+                        profile.get('config', {}),
+                        force_refresh=True,
+                        apply_defaults=True,
+                    )
+                    if warm_res == "warmed":
+                        update_status(f"[{profile_name}] ⚡ Đã tự động tối ưu & làm nóng sẵn sàng API sau khi đóng browser thủ công.")
+                except Exception as we:
+                    logger.warning(f"[{profile_name}] Auto-warmup sau khi đóng browser thủ công lỗi: {we}")
             finally:
                 profile['session_busy'] = False
     except Exception as error:
@@ -9575,116 +9797,60 @@ _schedule_queue_paused = False
 _last_profile_upload_time: Dict[str, float] = {}
 
 def _handle_start_schedule_queue(task_ids: Optional[List[str]] = None):
-    global global_schedule_manager
+    """Bật chế độ tự động canh giờ đăng bài (Daemon sẽ tự đăng khi đúng giờ hẹn, không đăng trước giờ)."""
+    global global_schedule_manager, _schedule_daemon_paused, _schedule_queue_paused
     global_schedule_manager = _get_active_schedule_manager()
-    """Bắt đầu chạy hàng đợi theo thuật toán xoay vòng Round-Robin chéo tài khoản kèm cooldown an toàn."""
-    global _schedule_queue_running, _schedule_queue_paused
-    if _schedule_queue_running:
-        messagebox.showinfo("Thông báo", "Hàng đợi đang chạy!")
-        return
-
-    if task_ids:
-        raw_tasks = [global_schedule_manager.get_task_by_id(tid) for tid in task_ids]
-        target_tasks = [t for t in raw_tasks if t and t.get("status") in ("PENDING", "FAILED", "MISSED_RESCHEDULED")]
-    else:
-        target_tasks = global_schedule_manager.get_all_tasks(filter_status="PENDING")
-
-    if not target_tasks:
-        messagebox.showinfo("Thông báo", "Không có tác vụ nào đang chờ thực thi!")
-        return
-
-    # Sắp xếp xoay vòng chéo tài khoản: P1(V1) -> P2(V1) -> P1(V2) -> P2(V2)...
-    ordered_tasks = interleave_tasks_by_profile(target_tasks)
-    _schedule_queue_running = True
+    _schedule_daemon_paused = False
     _schedule_queue_paused = False
+    _start_schedule_daemon()
 
-    def _worker():
-        global _schedule_queue_running, _schedule_queue_paused
-        import random
-        total = len(ordered_tasks)
-        update_status(f"[AutoSchedule] Bắt đầu chạy hàng đợi {total} video (Xoay vòng đa tài khoản)...")
+    try:
+        stats = global_schedule_manager.get_summary_stats()
+        pending_cnt = int(stats.get("pending", 0))
+    except Exception:
+        pending_cnt = 0
 
-        for idx, t in enumerate(ordered_tasks, 1):
-            if _shutting_down or not _schedule_queue_running:
-                break
+    msg = (
+        f"Đã BẬT chế độ Tự Động Canh Giờ Đăng Bài.\n\n"
+        f"• Hiện có {pending_cnt} video đang chờ.\n"
+        f"• Phần mềm sẽ tự động đăng khi đến đúng khung giờ đã hẹn (không đăng trước giờ)."
+    )
+    update_status(f"[AutoSchedule] Đã BẬT tự động canh giờ ({pending_cnt} video đang chờ đến giờ).")
+    try:
+        messagebox.showinfo("Tự Động Canh Giờ", msg)
+    except Exception:
+        pass
 
-            # Kiểm tra trạng thái tạm dừng
-            while _schedule_queue_paused and not _shutting_down and _schedule_queue_running:
-                update_status("[AutoSchedule] Hàng đợi đang tạm dừng...")
-                time.sleep(1)
-
-            if _shutting_down or not _schedule_queue_running:
-                break
-
-            p_name = t.get("profile_name", "")
-            # Cooldown an toàn cho cùng 1 tài khoản (tối thiểu 60s)
-            last_p_time = _last_profile_upload_time.get(p_name, 0)
-            elapsed = time.time() - last_p_time
-            if elapsed < 60 and last_p_time > 0:
-                wait_sec = int(60 - elapsed)
-                update_status(f"[AutoSchedule][{p_name}] Chờ cooldown an toàn tài khoản: còn {wait_sec}s...")
-                for _ in range(wait_sec):
-                    if _shutting_down or not _schedule_queue_running:
-                        break
-                    time.sleep(1)
-
-            if _shutting_down or not _schedule_queue_running:
-                break
-
-            try:
-                # Khóa và nhận việc nguyên tử chống tranh chấp với Daemon Loop
-                claimed = global_schedule_manager.claim_task_for_execution(
-                    t["id"],
-                    worker_id=f"queue_{p_name}",
-                    lease_seconds=300
-                )
-                if not claimed:
-                    logger.info(f"[AutoSchedule] Bỏ qua task {t['id']} vì đã được tiến trình khác nhận xử lý.")
-                    continue
-
-                if 'ui_widgets' in globals() and 'schedule_view' in ui_widgets:
-                    root.after_idle(ui_widgets['schedule_view']._refresh_data)
-
-                _execute_schedule_task_upload(t)
-                _last_profile_upload_time[p_name] = time.time()
-            except Exception as e:
-                global_schedule_manager.update_task(t["id"], {"status": "FAILED", "error_message": str(e)})
-
-            if 'ui_widgets' in globals() and 'schedule_view' in ui_widgets:
-                root.after_idle(ui_widgets['schedule_view']._refresh_data)
-
-            # Giãn cách an toàn ngẫu nhiên giữa 2 lượt upload liên tiếp (30s - 60s)
-            if idx < total and _schedule_queue_running and not _shutting_down:
-                cooldown_sec = random.randint(30, 60)
-                update_status(f"[AutoSchedule] Hoàn tất ({idx}/{total}). Giãn cách an toàn {cooldown_sec}s trước lượt tiếp theo...")
-                for _ in range(cooldown_sec):
-                    if _shutting_down or not _schedule_queue_running:
-                        break
-                    time.sleep(1)
-
-        _schedule_queue_running = False
-        _schedule_queue_paused = False
-        update_status("[AutoSchedule] Đã kết thúc phiên xử lý hàng đợi lịch đăng.")
-        if 'ui_widgets' in globals() and 'schedule_view' in ui_widgets:
-            root.after_idle(ui_widgets['schedule_view']._refresh_data)
-
-    threading.Thread(target=_worker, daemon=True).start()
 
 def _handle_pause_schedule_queue():
-    """Tạm dừng hoặc tiếp tục hàng đợi đang chạy."""
-    global _schedule_queue_paused, _schedule_queue_running
-    if not _schedule_queue_running:
-        messagebox.showinfo("Thông báo", "Hàng đợi hiện không có tiến trình nào đang chạy.")
-        return
-    _schedule_queue_paused = not _schedule_queue_paused
-    state_str = "TẠM DỪNG" if _schedule_queue_paused else "TIẾP TỤC"
-    update_status(f"[AutoSchedule] Hàng đợi đã được {state_str}.")
-    messagebox.showinfo("Thông báo", f"Đã {state_str} hàng đợi lịch đăng.")
+    """Tạm dừng chế độ tự động canh giờ đăng bài."""
+    global _schedule_daemon_paused, _schedule_queue_paused
+    _schedule_daemon_paused = True
+    _schedule_queue_paused = True
+    update_status("[AutoSchedule] Đã TẠM DỪNG tự động canh giờ đăng bài.")
+    try:
+        messagebox.showinfo(
+            "Tạm Dừng Canh Giờ",
+            "Đã TẠM DỪNG tự động canh giờ đăng bài.\nCác video đến giờ sẽ tạm thời chưa được đăng cho đến khi bạn bấm '▶️ Bật Canh Giờ' lại.",
+        )
+    except Exception:
+        pass
+
 
 def _handle_schedule_post_now(task_ids: List[str]):
     global global_schedule_manager
     global_schedule_manager = _get_active_schedule_manager()
-    """Xử lý yêu cầu Đăng Ngay Lập Tức cho danh sách task."""
+    """Xử lý yêu cầu Đăng Ngay Lập Tức (ép đăng ngay bỏ qua giờ đã hẹn) cho danh sách task đang chọn."""
+    if not task_ids:
+        return
+    try:
+        if not messagebox.askyesno(
+            "Xác Nhận Đăng Ngay",
+            f"Bạn muốn ÉP ĐĂNG NGAY {len(task_ids)} video đã chọn (bỏ qua giờ hẹn ban đầu)?",
+        ):
+            return
+    except Exception:
+        pass
     def _worker():
         raw_tasks = [global_schedule_manager.get_task_by_id(tid) for tid in task_ids]
         tasks = [t for t in raw_tasks if t]
@@ -9776,6 +9942,7 @@ def _build_schedule_view(parent_frame):
     return view
 
 _schedule_daemon_started = False
+_schedule_daemon_paused = False
 
 def _start_schedule_daemon():
     global global_schedule_manager, _schedule_daemon_started
@@ -9859,6 +10026,8 @@ def _start_schedule_daemon():
             last_check_time = now_ts
 
             try:
+                if _schedule_daemon_paused:
+                    continue
                 dispatched = dispatcher.dispatch_due_tasks(profile_configs=_get_profile_configs_snapshot())
                 if dispatched:
                     if 'ui_widgets' in globals() and 'schedule_view' in ui_widgets:
@@ -9995,6 +10164,7 @@ ui_handlers = {
     'assign_to_project': assign_to_project,
     'batch_set_proxy': batch_set_proxy,
     'batch_check_selected_proxies': batch_check_selected_proxies,
+    'batch_optimize_profiles': batch_optimize_profiles,
     'show_statistics_board': show_statistics_board,
     'open_browser': open_browser,
     'get_tiktok_cookies': get_tiktok_cookies,

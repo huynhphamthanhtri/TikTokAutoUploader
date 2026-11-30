@@ -32,10 +32,10 @@ from youtube_monitor.ui import YouTubeMonitorView
 
 
 TABLE_PRESETS = {
-    "Vận hành (Mặc định)": ('name', 'tiktok', 'cookie_st', 'activity', 'proxy_region', 'upload'),
-    "Hiệu suất / Kênh": ('name', 'tiktok', 'analytics', 'upload', 'cookie_st', 'activity'),
+    "Vận hành (Mặc định)": ('name', 'tiktok', 'yt_channel', 'cookie_st', 'activity', 'proxy_region', 'upload'),
+    "Hiệu suất / Kênh": ('name', 'tiktok', 'yt_channel', 'analytics', 'upload', 'cookie_st', 'activity'),
     "Kiếm tiền / Thuế": ('name', 'tiktok', 'monetization', 'cookie_st', 'activity', 'proxy_region'),
-    "Tất cả cột": ('name', 'tiktok', 'cookie_st', 'activity', 'monetization', 'analytics', 'proxy_region', 'upload', 'folder', 'last_error'),
+    "Tất cả cột": ('name', 'tiktok', 'yt_channel', 'cookie_st', 'activity', 'monetization', 'analytics', 'proxy_region', 'upload', 'folder', 'last_error'),
 }
 
 
@@ -425,6 +425,19 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     btn_schedule.pack(side="left", padx=3)
     widgets["btn_schedule"] = btn_schedule
 
+    btn_optimize = ctk.CTkButton(
+        manage_left,
+        text="⚡ Tối Ưu Tốc Độ",
+        width=122,
+        height=32,
+        font=UIThemeTokens.FONT_BUTTON,
+        fg_color=("#d97706", "#b45309"),
+        hover_color=("#b45309", "#92400e"),
+        command=handlers.get('batch_optimize_profiles', lambda: None),
+    )
+    btn_optimize.pack(side="left", padx=3)
+    widgets["btn_optimize"] = btn_optimize
+
     overflow_actions = [
         ("🔍 Check Thông Tin (Offline)", handlers.get('batch_check_tiktok_info', lambda: None)),
         ("🔁 Check Post (Trùng/Shadow)", handlers.get('check_profile_posts_dialog', lambda: None)),
@@ -568,6 +581,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     chip_buttons: Dict[str, ctk.CTkButton] = {}
     chips = [
         ("ALL", "Tất Cả"),
+        ("HAS_CHANNEL", "📺 Có Kênh YT"),
         ("COOKIE_LIVE", "🟢 Cookie Sống"),
         ("COOKIE_DIE", "🔴 Cookie Die"),
         ("NO_COOKIE", "⚪ Chưa Có Cookie"),
@@ -607,6 +621,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     def update_filter_chip_badges(counts: Dict[str, int]) -> None:
         chip_labels = {
             "ALL": f"Tất Cả ({counts.get('ALL', 0)})",
+            "HAS_CHANNEL": f"📺 Có Kênh ({counts.get('HAS_CHANNEL', 0)})",
             "COOKIE_LIVE": f"🟢 Cookie Sống ({counts.get('COOKIE_LIVE', 0)})",
             "COOKIE_DIE": f"🔴 Cookie Die ({counts.get('COOKIE_DIE', 0)})",
             "NO_COOKIE": f"⚪ Chưa Có ({counts.get('NO_COOKIE', 0)})",
@@ -727,7 +742,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     tree = ttk.Treeview(
         table_frame,
         style="Modern.Treeview",
-        columns=('name', 'tiktok', 'cookie_st', 'activity', 'monetization', 'analytics', 'proxy_region', 'upload', 'folder', 'last_error'),
+        columns=('name', 'tiktok', 'cookie_st', 'activity', 'monetization', 'analytics', 'proxy_region', 'upload', 'folder', 'last_error', 'yt_channel'),
         show="headings",
         selectmode="extended",
     )
@@ -741,6 +756,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     tree.heading('upload', text='Tiến Độ Đăng', command=lambda: handlers['sort_tree'](tree, 'upload', False))
     tree.heading('folder', text='Thư Mục Video', command=lambda: handlers['sort_tree'](tree, 'folder', False))
     tree.heading('last_error', text='Chi Tiết Lỗi', command=lambda: handlers['sort_tree'](tree, 'last_error', False))
+    tree.heading('yt_channel', text='Kênh YT', command=lambda: handlers['sort_tree'](tree, 'yt_channel', False))
 
     tree.column('name', width=140, minwidth=100, stretch=False)
     tree.column('tiktok', width=125, minwidth=90, anchor='center', stretch=False)
@@ -752,6 +768,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     tree.column('upload', width=145, minwidth=110, anchor='center', stretch=False)
     tree.column('folder', width=130, minwidth=80, stretch=False)
     tree.column('last_error', width=170, minwidth=100, stretch=True)
+    tree.column('yt_channel', width=92, minwidth=75, anchor='center', stretch=False)
 
     # Đặt mặc định 6 cột cốt lõi (~810px) cho Chế độ Vận hành
     tree["displaycolumns"] = TABLE_PRESETS["Vận hành (Mặc định)"]
@@ -1557,6 +1574,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     menu_manage.add_command(label="Đổi tên", command=handlers['rename_profile'])
     menu_manage.add_command(label="📁 Gán vào dự án...", command=handlers['assign_to_project'])
     menu_manage.add_command(label="🌐 Gán Proxy Hàng Loạt...", command=handlers.get('batch_set_proxy', lambda: None))
+    menu_manage.add_command(label="⚡ Tối Ưu Tốc Độ (Đã chọn)", command=handlers.get('batch_optimize_profiles', lambda: None))
     menu_manage.add_command(label="📂 Mở thư mục Profile (User Data)", command=handlers.get('open_profile_folder', lambda: None))
     menu_manage.add_separator()
     menu_manage.add_command(label="Reset Browser", command=handlers['clean_browser'])
