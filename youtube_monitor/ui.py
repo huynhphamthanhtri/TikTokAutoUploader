@@ -747,7 +747,18 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
             command=self._add_channel,
 
-        ).pack(fill="x", padx=10, pady=(4, 10))
+        ).pack(fill="x", padx=10, pady=(4, 4))
+
+        self.btn_batch_distribute = ctk.CTkButton(
+            card_add,
+            text="🔀 Rải Kênh Cho Nhiều Profile...",
+            font=UIThemeTokens.FONT_BUTTON,
+            height=30,
+            fg_color="#0f766e",
+            hover_color="#115e59",
+            command=self._open_batch_distribute_modal,
+        )
+        self.btn_batch_distribute.pack(fill="x", padx=10, pady=(2, 10))
 
 
 
@@ -2857,6 +2868,179 @@ class YouTubeMonitorView(ctk.CTkFrame):
             daemon=True,
 
         ).start()
+
+    def _open_batch_distribute_modal(self):
+        ok_live, live_profiles, msg_live = load_live_profile_names(self.handlers)
+        if not ok_live or not live_profiles:
+            self.append_log(f"Không lấy được danh sách profile: {msg_live or 'Trống'}", error=True)
+            return
+
+        # Đếm số kênh hiện tại của từng profile để hiển thị gợi ý & lọc nhanh
+        cur_channels = self._run_handler("get_channels") or []
+        chan_counts = {}
+        for ch in cur_channels:
+            pn = str((ch or {}).get("profile_name") or "").strip()
+            if pn:
+                chan_counts[pn] = chan_counts.get(pn, 0) + 1
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("Rải Kênh YouTube Cho Nhiều Profile")
+        dlg.geometry("760x640")
+        dlg.minsize(640, 520)
+        try:
+            dlg.transient(self.winfo_toplevel())
+            dlg.grab_set()
+        except Exception:
+            pass
+
+        body = ctk.CTkFrame(dlg, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_columnconfigure(1, weight=1)
+        body.grid_rowconfigure(1, weight=1)
+
+        # Cột trái: Danh sách link kênh + chế độ
+        left = ctk.CTkFrame(body, corner_radius=8)
+        left.grid(row=0, column=0, rowspan=2, sticky="nsew", padx=(0, 8))
+        ctk.CTkLabel(left, text="1. Danh sách Kênh YouTube (mỗi dòng 1 link/@handle/ID)", font=UIThemeTokens.FONT_SUBTITLE).pack(anchor="w", padx=10, pady=(8, 4))
+        txt_channels = ctk.CTkTextbox(left, height=220, border_width=1)
+        txt_channels.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+
+        mode_var = ctk.StringVar(value="round_robin")
+        ctk.CTkLabel(left, text="Chế độ chia kênh:", font=UIThemeTokens.FONT_BUTTON).pack(anchor="w", padx=10)
+        ctk.CTkRadioButton(left, text="Chia đều vòng tròn (Round-Robin)", variable=mode_var, value="round_robin").pack(anchor="w", padx=14, pady=2)
+        ctk.CTkRadioButton(left, text="Tối đa 1 kênh / 1 profile (1-1)", variable=mode_var, value="one_to_one").pack(anchor="w", padx=14, pady=2)
+
+        only_unlinked_var = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(left, text="Chỉ rải vào profile chưa có kênh (0 kênh)", variable=only_unlinked_var).pack(anchor="w", padx=10, pady=(6, 10))
+
+        # Cột phải: Chọn nhiều Profile
+        right = ctk.CTkFrame(body, corner_radius=8)
+        right.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=(8, 0))
+        ctk.CTkLabel(right, text="2. Chọn Profile Đích", font=UIThemeTokens.FONT_SUBTITLE).pack(anchor="w", padx=10, pady=(8, 4))
+
+        search_var = ctk.StringVar(value="")
+        ctk.CTkEntry(right, textvariable=search_var, placeholder_text="🔍 Tìm nhanh profile...").pack(fill="x", padx=10, pady=(0, 6))
+
+        btn_row = ctk.CTkFrame(right, fg_color="transparent")
+        btn_row.pack(fill="x", padx=10, pady=(0, 4))
+
+        prof_vars = {p: ctk.BooleanVar(value=(chan_counts.get(p, 0) == 0)) for p in live_profiles}
+        prof_scroll = ctk.CTkScrollableFrame(right, height=240)
+        prof_scroll.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+
+        prof_widgets = {}
+        for p in live_profiles:
+            cnt = chan_counts.get(p, 0)
+            lbl = f"{p} ({cnt} kênh)" if cnt > 0 else f"{p} (chưa có kênh)"
+            cb = ctk.CTkCheckBox(prof_scroll, text=lbl, variable=prof_vars[p])
+            cb.pack(anchor="w", pady=2)
+            prof_widgets[p] = cb
+
+        def _filter_profiles(*_):
+            q = search_var.get().strip().casefold()
+            for p, cb in prof_widgets.items():
+                if not q or q in p.casefold():
+                    cb.pack(anchor="w", pady=2)
+                else:
+                    cb.pack_forget()
+
+        search_var.trace_add("write", _filter_profiles)
+
+        def _select_all(val: bool, only_zero: bool = False):
+            for p, var in prof_vars.items():
+                if only_zero:
+                    var.set(chan_counts.get(p, 0) == 0)
+                else:
+                    var.set(val)
+
+        ctk.CTkButton(btn_row, text="Chọn tất cả", width=82, height=26, command=lambda: _select_all(True)).pack(side="left", padx=(0, 4))
+        ctk.CTkButton(btn_row, text="Chưa có kênh", width=96, height=26, command=lambda: _select_all(True, only_zero=True)).pack(side="left", padx=4)
+        ctk.CTkButton(btn_row, text="Bỏ chọn", width=72, height=26, fg_color="#64748b", command=lambda: _select_all(False)).pack(side="left", padx=4)
+
+        # Khung xem trước & trạng thái
+        lbl_status = ctk.CTkLabel(dlg, text="Nhập danh sách kênh và bấm Xem trước hoặc Bắt đầu rải.", anchor="w")
+        lbl_status.pack(fill="x", padx=14, pady=(0, 4))
+        txt_preview = ctk.CTkTextbox(dlg, height=110, border_width=1)
+        txt_preview.pack(fill="x", padx=14, pady=(0, 8))
+        txt_preview.configure(state="disabled")
+
+        footer = ctk.CTkFrame(dlg, fg_color="transparent")
+        footer.pack(fill="x", padx=14, pady=(0, 12))
+
+        def _collect_inputs():
+            raw_lines = [ln.strip() for ln in txt_channels.get("1.0", "end").splitlines() if ln.strip()]
+            sel_profiles = [p for p in live_profiles if prof_vars[p].get()]
+            return raw_lines, sel_profiles
+
+        def _preview():
+            raw_lines, sel_profiles = _collect_inputs()
+            plan = self._run_handler(
+                "plan_distribute_channels",
+                raw_lines,
+                sel_profiles,
+                only_unlinked_var.get(),
+                mode_var.get(),
+            ) or {"assignments": [], "unassigned": [], "eligible_profiles": []}
+            lines = [f"• {a['channel_input']}  ->  {a['profile_name']}" for a in plan.get("assignments", [])]
+            if plan.get("unassigned"):
+                lines.append(f"--- Dư chưa gán ({len(plan['unassigned'])}): " + ", ".join(plan["unassigned"][:5]))
+            txt_preview.configure(state="normal")
+            txt_preview.delete("1.0", "end")
+            txt_preview.insert("1.0", "\n".join(lines) if lines else "Không có phân bổ hợp lệ (kiểm tra lại danh sách kênh hoặc profile được chọn).")
+            txt_preview.configure(state="disabled")
+            lbl_status.configure(text=f"Dự kiến rải {len(plan.get('assignments', []))} kênh vào {len(plan.get('eligible_profiles', []))} profile.")
+
+        btn_run = ctk.CTkButton(footer, text="🔀 Bắt Đầu Rải", width=140, height=32, fg_color="#0f766e", hover_color="#115e59")
+
+        def _run_distribute():
+            raw_lines, sel_profiles = _collect_inputs()
+            if not raw_lines:
+                lbl_status.configure(text="⚠️ Vui lòng nhập ít nhất 1 kênh YouTube.")
+                return
+            if not sel_profiles:
+                lbl_status.configure(text="⚠️ Vui lòng chọn ít nhất 1 profile đích.")
+                return
+            btn_run.configure(state="disabled", text="Đang rải...")
+            lbl_status.configure(text="⏳ Đang rải kênh & lấy baseline...")
+
+            def _progress(idx, total, ch_in, pname, ok, detail):
+                mark = "✅" if ok else "❌"
+                self.after(0, lambda: lbl_status.configure(text=f"[{idx}/{total}] {mark} {ch_in} -> {pname}"))
+
+            def _worker():
+                res = self._run_handler(
+                    "batch_distribute_channels",
+                    raw_lines,
+                    sel_profiles,
+                    only_unlinked_var.get(),
+                    mode_var.get(),
+                    _progress,
+                ) or {}
+                added_cnt = len(res.get("added", []))
+                fail_cnt = len(res.get("failed", []))
+                unassigned_cnt = len(res.get("unassigned", []))
+                msg = f"Hoàn tất rải kênh: ✅ {added_cnt} thành công | ❌ {fail_cnt} lỗi"
+                if unassigned_cnt:
+                    msg += f" | ⚪ {unassigned_cnt} dư"
+                self._append_threadsafe(msg)
+
+                def _finish_ui():
+                    btn_run.configure(state="normal", text="🔀 Bắt Đầu Rải")
+                    lbl_status.configure(text=msg)
+                    try:
+                        self._refresh_channels()
+                    except Exception:
+                        pass
+
+                self.after(0, _finish_ui)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        btn_run.configure(command=_run_distribute)
+        ctk.CTkButton(footer, text="👁️ Xem Trước", width=110, height=32, fg_color="#2563eb", command=_preview).pack(side="left")
+        btn_run.pack(side="right")
+        ctk.CTkButton(footer, text="Đóng", width=80, height=32, fg_color="#64748b", command=dlg.destroy).pack(side="right", padx=(0, 8))
 
 
 

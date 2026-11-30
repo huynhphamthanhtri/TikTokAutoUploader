@@ -4508,6 +4508,132 @@ def update_channel_manual_windows(channel_id, manual_windows):
     return True, "Đã lưu khung giờ."
 
 
+def plan_channel_distribution(
+    channel_inputs,
+    target_profiles,
+    existing_channel_counts=None,
+    only_unlinked_profiles=False,
+    mode="round_robin",
+):
+    """Lập kế hoạch chia đều danh sách kênh YouTube cho nhiều profile TikTok.
+
+    Args:
+        channel_inputs: Iterable[str] các URL/@handle/ID kênh (tự loại dòng trống & trùng lặp).
+        target_profiles: Iterable[tuple[str, str] | dict] các (profile_name, folder_path).
+        existing_channel_counts: Dict[str, int] số kênh đang gắn sẵn theo profile_name.
+        only_unlinked_profiles: True -> chỉ rải vào profile đang có 0 kênh.
+        mode: "round_robin" (chia đều vòng tròn) hoặc "one_to_one" (tối đa 1 kênh/profile).
+    """
+    counts = dict(existing_channel_counts or {})
+    channels = []
+    seen_ch = set()
+    for raw in (channel_inputs or []):
+        s = str(raw or "").strip()
+        if not s or s in seen_ch:
+            continue
+        seen_ch.add(s)
+        channels.append(s)
+
+    eligible = []
+    seen_p = set()
+    for item in (target_profiles or []):
+        if isinstance(item, dict):
+            pname = str(item.get("profile_name") or item.get("name") or "").strip()
+            fpath = str(item.get("folder_path") or item.get("folder") or "").strip()
+        else:
+            pname = str(item[0] or "").strip()
+            fpath = str(item[1] or "").strip() if len(item) > 1 else ""
+        if not pname or pname in seen_p:
+            continue
+        seen_p.add(pname)
+        if only_unlinked_profiles and int(counts.get(pname, 0) or 0) > 0:
+            continue
+        eligible.append((pname, fpath))
+
+    assignments = []
+    unassigned = []
+    if not eligible or not channels:
+        return {
+            "assignments": assignments,
+            "unassigned": list(channels),
+            "eligible_profiles": [p[0] for p in eligible],
+        }
+
+    norm_mode = str(mode or "round_robin").strip().lower()
+    if norm_mode == "one_to_one":
+        for idx, ch in enumerate(channels):
+            if idx < len(eligible):
+                pname, fpath = eligible[idx]
+                assignments.append({"channel_input": ch, "profile_name": pname, "folder_path": fpath})
+            else:
+                unassigned.append(ch)
+    else:
+        for idx, ch in enumerate(channels):
+            pname, fpath = eligible[idx % len(eligible)]
+            assignments.append({"channel_input": ch, "profile_name": pname, "folder_path": fpath})
+
+    return {
+        "assignments": assignments,
+        "unassigned": unassigned,
+        "eligible_profiles": [p[0] for p in eligible],
+    }
+
+
+def batch_distribute_channels(
+    channel_inputs,
+    target_profiles,
+    only_unlinked_profiles=False,
+    mode="round_robin",
+    progress_callback=None,
+):
+    """Thực thi rải danh sách kênh YouTube vào nhiều profile theo kế hoạch."""
+    existing_counts = {}
+    for _cid, meta in (channels_store.all_items() or {}).items():
+        if isinstance(meta, dict):
+            pn = str(meta.get("profile_name") or "").strip()
+            if pn:
+                existing_counts[pn] = existing_counts.get(pn, 0) + 1
+
+    plan = plan_channel_distribution(
+        channel_inputs,
+        target_profiles,
+        existing_channel_counts=existing_counts,
+        only_unlinked_profiles=only_unlinked_profiles,
+        mode=mode,
+    )
+    assignments = plan["assignments"]
+    added = []
+    failed = []
+    total = len(assignments)
+
+    for idx, item in enumerate(assignments, start=1):
+        ch_in = item["channel_input"]
+        pname = item["profile_name"]
+        fpath = item["folder_path"]
+        try:
+            ok, msg = add_channel_for_profile(ch_in, pname, fpath)
+        except Exception as exc:
+            ok, msg = False, str(exc)
+        rec = {"channel_input": ch_in, "profile_name": pname, "detail": str(msg)}
+        if ok:
+            added.append(rec)
+        else:
+            failed.append(rec)
+        if progress_callback:
+            try:
+                progress_callback(idx, total, ch_in, pname, ok, str(msg))
+            except Exception:
+                pass
+
+    return {
+        "added": added,
+        "failed": failed,
+        "unassigned": plan["unassigned"],
+        "eligible_profiles": plan["eligible_profiles"],
+        "total_planned": total,
+    }
+
+
 def add_channel_for_profile(channel_input, profile_name, folder_path):
     try:
         info = get_channel_id_from_link(channel_input)

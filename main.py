@@ -9172,6 +9172,33 @@ def _youtube_profile_folder(profile_name):
 def _youtube_add_channel(channel_input, profile_name):
     return youtube_monitor.add_channel_for_profile(channel_input, profile_name, _youtube_profile_folder(profile_name))
 
+
+def _youtube_plan_distribute_channels(channel_inputs, profile_names, only_unlinked=False, mode="round_robin"):
+    targets = [(p, _youtube_profile_folder(p)) for p in (profile_names or [])]
+    return youtube_monitor.plan_channel_distribution(
+        channel_inputs,
+        targets,
+        existing_channel_counts=get_profile_channel_counts(),
+        only_unlinked_profiles=bool(only_unlinked),
+        mode=mode,
+    )
+
+
+def _youtube_batch_distribute_channels(channel_inputs, profile_names, only_unlinked=False, mode="round_robin", progress_callback=None):
+    targets = [(p, _youtube_profile_folder(p)) for p in (profile_names or [])]
+    res = youtube_monitor.batch_distribute_channels(
+        channel_inputs,
+        targets,
+        only_unlinked_profiles=bool(only_unlinked),
+        mode=mode,
+        progress_callback=progress_callback,
+    )
+    try:
+        root.after(0, request_profile_refresh)
+    except Exception:
+        pass
+    return res
+
 def _youtube_set_profile(channel_id, profile_name):
     return youtube_monitor.set_channel_profile(channel_id, profile_name, _youtube_profile_folder(profile_name))
 
@@ -9225,6 +9252,8 @@ youtube_monitor_handlers = {
     'retry_ngrok': _youtube_retry_ngrok,
     'retry_tunnel': _youtube_retry_ngrok,
     'add_channel': _youtube_add_channel,
+    'plan_distribute_channels': _youtube_plan_distribute_channels,
+    'batch_distribute_channels': _youtube_batch_distribute_channels,
     'set_profile': _youtube_set_profile,
     'download_test': _youtube_download_test,
     'toggle_active': youtube_monitor.toggle_channel_active,
