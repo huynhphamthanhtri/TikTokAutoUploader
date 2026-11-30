@@ -1960,6 +1960,7 @@ def _register_detected_video(channel_id, video_id, published_iso, detected_iso, 
     download_queue.put((channel_id, video_id, published_iso or None, detected_iso))
     channels_store.update_watermark(channel_id, pub_epoch)
     log(f"[{source}] Enqueue {video_id}@{channel_id}")
+    _safe_trigger_prewarm_profile((meta or {}).get("profile_name", ""))
     scheduler = _predictive_scheduler
     if scheduler and not scheduler.stop_event.is_set():
         try:
@@ -1967,6 +1968,31 @@ def _register_detected_video(channel_id, video_id, published_iso, detected_iso, 
         except Exception:
             log("[Scheduler] Không thể ghi nhận trạng thái khung quét cho video đã tiếp nhận.")
     return True
+
+
+_prewarm_profile_callback = None
+_prewarm_profile_callback_lock = threading.Lock()
+
+
+def set_prewarm_profile_callback(callback):
+    """Đăng ký callback pre-warm profile TikTok song song ngay khi phát hiện video YouTube mới."""
+    global _prewarm_profile_callback
+    with _prewarm_profile_callback_lock:
+        _prewarm_profile_callback = callback
+
+
+def _safe_trigger_prewarm_profile(profile_name):
+    pname = str(profile_name or "").strip()
+    if not pname:
+        return
+    with _prewarm_profile_callback_lock:
+        cb = _prewarm_profile_callback
+    if not cb:
+        return
+    try:
+        threading.Thread(target=cb, args=(pname,), daemon=True).start()
+    except Exception:
+        pass
 
 
 def set_video_detected_callback(callback):
@@ -3492,15 +3518,79 @@ def _stop_callback_server():
 _last_verify_was_dns_error = False
 
 
+def _resolve_host_via_doh(hostname: str, timeout: float = 5.0) -> Optional[str]:
+    """Phân giải IPv4 của hostname qua Cloudflare DoH (1.1.1.1) hoặc Google DoH (8.8.8.8)."""
+    host = str(hostname or "").strip()
+    if not host:
+        return None
+    doh_endpoints = (
+        f"https://1.1.1.1/dns-query?name={host}&type=A",
+        f"https://8.8.8.8/resolve?name={host}&type=A",
+    )
+    for doh_url in doh_endpoints:
+        try:
+            r = requests.get(doh_url, headers={"Accept": "application/dns-json"}, timeout=timeout)
+            if r.status_code != 200:
+                continue
+            data = r.json() or {}
+            for ans in data.get("Answer") or []:
+                if isinstance(ans, dict) and ans.get("type") == 1 and ans.get("data"):
+                    return str(ans["data"]).strip()
+        except Exception:
+            continue
+    return None
+
+
+def _verify_tunnel_via_doh(normalized_url: str, path_and_query: str, challenge: str, timeout: float = 10.0) -> bool:
+    """Xác minh HTTPS tunnel trực tiếp qua IP phân giải từ DoH (giữ nguyên SNI & Host)."""
+    try:
+        from urllib.parse import urlparse
+        import socket
+        import ssl
+
+        parsed = urlparse(normalized_url)
+        hostname = parsed.hostname
+        if not hostname or parsed.scheme != "https":
+            return False
+        port = parsed.port or 443
+        ip = _resolve_host_via_doh(hostname, timeout=min(5.0, timeout))
+        if not ip:
+            return False
+
+        ctx = ssl.create_default_context()
+        with socket.create_connection((ip, port), timeout=timeout) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname=hostname) as tls_sock:
+                req = (
+                    f"GET {path_and_query} HTTP/1.1\r\n"
+                    f"Host: {hostname}\r\n"
+                    f"User-Agent: TikTokAutoUploader-TunnelCheck/1.0\r\n"
+                    f"Connection: close\r\n\r\n"
+                )
+                tls_sock.sendall(req.encode("ascii"))
+                chunks = []
+                while True:
+                    buf = tls_sock.recv(4096)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+        raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+        head, _, body = raw_resp.partition("\r\n\r\n")
+        status_line = head.splitlines()[0] if head else ""
+        return (" 200 " in status_line) and (challenge in body)
+    except Exception:
+        return False
+
+
 def _verify_public_tunnel(tunnel_url, provider="Cloudflare", max_attempts=5):
     global _last_verified_tunnel_url, _ngrok_tunnel_was_healthy, _last_verify_was_dns_error
     normalized_url = str(tunnel_url or "").rstrip("/")
     challenge = f"verify_{uuid.uuid4().hex[:12]}"
     _last_verify_was_dns_error = False
+    path_and_query = f"/youtube_callback/{_callback_owner_token}?hub.challenge={challenge}"
     for attempt in range(max_attempts):
         try:
             resp = requests.get(
-                f"{normalized_url}/youtube_callback/{_callback_owner_token}?hub.challenge={challenge}",
+                f"{normalized_url}{path_and_query}",
                 timeout=10
             )
             if resp.status_code == 200 and resp.text.strip() == challenge:
@@ -3519,8 +3609,17 @@ def _verify_public_tunnel(tunnel_url, provider="Cloudflare", max_attempts=5):
                     return False
         except Exception as e:
             err_str = str(e).lower()
-            if "getaddrinfo" in err_str or "nameresolution" in err_str or "11001" in err_str:
+            is_dns_err = "getaddrinfo" in err_str or "nameresolution" in err_str or "11001" in err_str
+            if is_dns_err:
                 _last_verify_was_dns_error = True
+                if _verify_tunnel_via_doh(normalized_url, path_and_query, challenge, timeout=10.0):
+                    with _ngrok_verify_log_lock:
+                        should_log = not _ngrok_tunnel_was_healthy or _last_verified_tunnel_url != normalized_url
+                        _ngrok_tunnel_was_healthy = True
+                        _last_verified_tunnel_url = normalized_url
+                    if should_log:
+                        log(f"[{provider}] Tunnel verified (DoH 1.1.1.1)")
+                    return True
             if attempt == max_attempts - 1:
                 with _ngrok_verify_log_lock:
                     _ngrok_tunnel_was_healthy = False
@@ -3531,7 +3630,7 @@ def _verify_public_tunnel(tunnel_url, provider="Cloudflare", max_attempts=5):
 
 
 def _verify_cloudflare_tunnel(tunnel_url):
-    return _verify_public_tunnel(tunnel_url, "Cloudflare", max_attempts=5)
+    return _verify_public_tunnel(tunnel_url, "Cloudflare", max_attempts=10)
 
 
 def _verify_ngrok_tunnel(ngrok_url):

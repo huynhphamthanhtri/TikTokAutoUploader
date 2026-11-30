@@ -6315,6 +6315,78 @@ def warmup_single_profile(
         return "failed"
 
 
+def _prewarm_profile_by_name(profile_name: str) -> None:
+    """Pre-warm tức thì 1 profile khi YouTube bắt được video mới (chạy song song với yt-dlp)."""
+    prof = (profiles or {}).get(profile_name)
+    if not prof:
+        return
+    cfg = prof.get("config") or {}
+    mode = str(cfg.get("upload_mode", "auto") or "auto").strip().lower()
+    if mode not in ("api", "auto"):
+        return
+    warmup_single_profile(profile_name, cfg, force_refresh=False, apply_defaults=False)
+
+
+def run_periodic_warmup_cycle() -> int:
+    """Làm nóng định kỳ Node Signer, GPU Encoder cache và toàn bộ profile đang chạy (API/Auto)."""
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        from tiktok_signer_bridge import warmup_signer_daemon
+        warmup_signer_daemon()
+    except Exception:
+        pass
+    try:
+        youtube_monitor.ffmpeg_helper.detect_gpu_encoder()
+    except Exception:
+        pass
+
+    targets = []
+    for pname, pdata in list((profiles or {}).items()):
+        if not isinstance(pdata, dict) or not pdata.get("running"):
+            continue
+        cfg = pdata.get("config") or {}
+        mode = str(cfg.get("upload_mode", "auto") or "auto").strip().lower()
+        if mode in ("api", "auto"):
+            targets.append((pname, cfg))
+    if not targets:
+        return 0
+
+    warmed = 0
+    max_w = min(3, len(targets))
+    with ThreadPoolExecutor(max_workers=max_w) as ex:
+        futs = [ex.submit(warmup_single_profile, nm, c, True, False) for nm, c in targets]
+        for fut in futs:
+            try:
+                if fut.result() == "warmed":
+                    warmed += 1
+            except Exception:
+                pass
+    return warmed
+
+
+def _start_periodic_warmup_thread() -> None:
+    if "pytest" in sys.modules:
+        return
+
+    def _loop():
+        # Warm-up ngay khi khởi động, sau đó lặp lại mỗi 5 phút (300s < TTL 600s)
+        try:
+            run_periodic_warmup_cycle()
+        except Exception:
+            pass
+        while not _shutting_down:
+            for _ in range(300):
+                if _shutting_down:
+                    return
+                time.sleep(1)
+            try:
+                run_periodic_warmup_cycle()
+            except Exception:
+                pass
+
+    threading.Thread(target=_loop, daemon=True, name="PeriodicWarmupLoop").start()
+
+
 def batch_optimize_profiles():
     """Tối ưu cấu hình & làm nóng (warm-up) hàng loạt profile đã chọn để đạt tốc độ nhanh nhất."""
     if not _license_guard():
@@ -10274,6 +10346,8 @@ def _start_youtube_monitor_safe():
             try:
                 youtube_monitor.set_video_detected_callback(_on_video_detected)
                 youtube_monitor.set_video_ready_callback(_on_youtube_video_ready)
+                youtube_monitor.set_prewarm_profile_callback(_prewarm_profile_by_name)
+                _start_periodic_warmup_thread()
                 ok, msg = youtube_monitor.start_monitor()
                 update_status(f"[YouTube] {msg}")
                 if ok:

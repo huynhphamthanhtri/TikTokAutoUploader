@@ -281,12 +281,15 @@ class ApiKeyManager:
                     logger.error(f"[ApiKeyManager] Key ...{key[-6:]} không hợp lệ hoặc đã bị vô hiệu hóa bởi Google ({status_code} {primary_reason})")
                     return "INVALID"
 
-                # 4. API chưa được bật trên Google Cloud
-                if status_code == 403 and any(r in ("accessNotConfigured",) for r in all_reasons):
+                # 4. API chưa được bật hoặc bị từ chối quyền dịch vụ trên Google Cloud
+                if status_code == 403 and (
+                    any(r in ("accessNotConfigured", "forbidden") for r in all_reasons)
+                    or any("permission denied on the service" in str(m).lower() for m in all_messages)
+                ):
                     info.status = "DISABLED"
                     info.quota_resets_at = 0.0
                     info.retry_after = 0.0
-                    logger.error(f"[ApiKeyManager] Project của key ...{key[-6:]} chưa bật YouTube Data API v3")
+                    logger.error(f"[ApiKeyManager] Project của key ...{key[-6:]} chưa bật hoặc bị từ chối YouTube Data API v3 ({primary_reason})")
                     return "DISABLED"
 
                 # 5. Server error từ Google (500, 502, 503, 504) -> Giữ nguyên key, không xoay vô tội vạ
@@ -449,13 +452,16 @@ class ApiKeyManager:
                         self._keys_map[key].quota_resets_at = _next_midnight_utc()
                         self._keys_map[key].retry_after = 0.0
                 return False, "API Key hợp lệ nhưng đã hết quota ngày."
-            if status_code == 403 and any(r in ("accessNotConfigured",) for r in all_reasons):
+            if status_code == 403 and (
+                any(r in ("accessNotConfigured", "forbidden") for r in all_reasons)
+                or any("permission denied on the service" in str(m).lower() for m in all_messages)
+            ):
                 with self._lock:
                     if key in self._keys_map:
                         self._keys_map[key].status = "DISABLED"
                         self._keys_map[key].quota_resets_at = 0.0
                         self._keys_map[key].retry_after = 0.0
-                return False, "Chưa bật YouTube Data API v3 trên Google Cloud Console."
+                return False, "Chưa bật hoặc bị từ chối quyền YouTube Data API v3 trên Google Cloud Console."
             is_invalid = (
                 status_code == 401
                 or any(r in ("keyInvalid", "API_KEY_INVALID") for r in all_reasons)
