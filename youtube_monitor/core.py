@@ -158,7 +158,7 @@ CONFIG_DEFAULTS = {
     "proxy_rotation": True,
     "concurrent_fragments": 8,
     "youtube_proxy_fallback": False,
-    "youtube_cookie_policy": "primary",
+    "youtube_cookie_policy": "fallback",
     "poll_interval_healthy_seconds": 120,
     "poll_interval_degraded_seconds": 30,
     "poll_scan_limit": 10,
@@ -934,7 +934,7 @@ def get_cookie_pool_manager():
 def _build_attempt_plan(profile_name, explicit_proxy=None):
     """Build the ordered attempt chain with multi-account Cookie Pool LRU rotation and full fallback."""
     cfg = get_config()
-    cookie_policy = str(cfg.get("youtube_cookie_policy", "primary")).strip().lower()
+    cookie_policy = str(cfg.get("youtube_cookie_policy", "fallback")).strip().lower()
     use_cookies = cookie_policy not in ("never", "off", "none")
     proxy_fallback = bool(cfg.get("youtube_proxy_fallback", False))
     quality = get_video_quality()
