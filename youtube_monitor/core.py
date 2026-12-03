@@ -322,6 +322,7 @@ def get_config():
     except OSError:
         mtime = 0.0
 
+    needs_migration_save = False
     with _config_cache_lock:
         if _config_cache is not None and _config_cache_path == path_str and _config_cache_mtime == mtime:
             return dict(_config_cache)
@@ -332,13 +333,24 @@ def get_config():
                 with open(CONFIG_JSON, "r", encoding="utf-8") as f:
                     data = json.load(f) or {}
                 cfg.update(data)
+                if str(data.get("youtube_cookie_policy") or "").strip().lower() == "primary" and not data.get("youtube_cookie_policy_migrated"):
+                    cfg["youtube_cookie_policy"] = "fallback"
+                    cfg["youtube_cookie_policy_migrated"] = True
+                    needs_migration_save = True
             except Exception as e:
                 log(f"[Config] Không đọc được youtube_config.json: {e}")
         cfg["predictive_polling"] = normalize_settings(cfg.get("predictive_polling"))
         _config_cache = dict(cfg)
         _config_cache_path = path_str
         _config_cache_mtime = mtime
-        return dict(_config_cache)
+        result = dict(_config_cache)
+    if needs_migration_save:
+        try:
+            _save_config(result)
+            log("[Config] Đã tự động chuyển youtube_cookie_policy từ 'primary' sang 'fallback'.")
+        except Exception:
+            pass
+    return result
 
 
 def _save_config(cfg):
@@ -3853,10 +3865,19 @@ def _recovery_worker(run_gen=None):
             _wait_recovery(300)
             continue
         if attempt > MAX_RECOVERY_ATTEMPTS:
+            global public_callback_url
+            public_callback_url = None
             _set_monitor_state("DEGRADED")
-            set_websub_health(False, "Tunnel không khôi phục được; polling vẫn hoạt động.")
-            log("[Tunnel] Hết lượt recovery, chuyển DEGRADED. Nhấn Retry để thử lại.")
-            _wait_recovery(300)
+            set_websub_health(False, "Tunnel gián đoạn; sẽ tự thử tạo lại sau 10 phút...")
+            log("[Tunnel] Hết lượt recovery, chuyển DEGRADED. Sẽ tự thử tạo tunnel mới sau 10 phút (hoặc nhấn Retry).")
+            _wait_recovery(600)
+            if stop_event.is_set():
+                break
+            with _recovery_lock:
+                _recovery_attempt = 0
+            if _recover_ngrok(run_gen):
+                set_websub_health(True)
+                _set_monitor_state("RUNNING")
             continue
         _set_monitor_state("RECOVERING")
         set_websub_health(False, f"Tunnel gián đoạn, đang khôi phục (lần {attempt}/{MAX_RECOVERY_ATTEMPTS})")
