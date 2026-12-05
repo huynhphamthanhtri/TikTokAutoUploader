@@ -44,14 +44,17 @@ def format_compact_number(val: Any) -> str:
     return str(int(num))
 
 
-def format_views_follow_badge(views_30d: Any, followers: Any) -> str:
-    """Format combined Treeview badge '👁️ 125.4K  |  👥 15.2K' or '— | —'."""
-    v_str = format_compact_number(views_30d) if isinstance(views_30d, (int, float)) and views_30d >= 0 else None
-    f_str = format_compact_number(followers) if isinstance(followers, (int, float)) and followers >= 0 else None
+def format_views_follow_badge(views_30d: Any, followers: Any, total_views: Any = None) -> str:
+    """Format combined Treeview badge '👁️ 125.4K  |  👥 15.2K' (kèm '(Σ ...)' nếu có tổng views)."""
+    v_str = format_compact_number(views_30d) if isinstance(views_30d, (int, float)) and not isinstance(views_30d, bool) and views_30d >= 0 else None
+    t_str = format_compact_number(total_views) if isinstance(total_views, (int, float)) and not isinstance(total_views, bool) and total_views >= 0 else None
+    f_str = format_compact_number(followers) if isinstance(followers, (int, float)) and not isinstance(followers, bool) and followers >= 0 else None
 
-    if v_str is None and f_str is None:
+    if v_str is None and t_str is None and f_str is None:
         return "— | —"
     left = f"👁️ {v_str}" if v_str is not None else "👁️ —"
+    if t_str is not None:
+        left = f"{left} (Σ {t_str})"
     right = f"👥 {f_str}" if f_str is not None else "👥 —"
     return f"{left}  |  {right}"
 

@@ -138,7 +138,7 @@ class TikTokStudioPostClient:
         # Cách 1: Creator Studio Item List API (Ưu tiên số 1 - Đầy đủ cờ kiểm duyệt)
         # ----------------------------------------------------------------------
         try:
-            studio_url = "https://www.tiktok.com/tiktok/creator/manage/item_list/v1/?locale=en&aid=1988"
+            studio_url = "https://www.tiktok.com/tiktok/creator/manage/item_list/v1/?locale=en&aid=1988&app_name=tiktok_creator_center"
             payload = {
                 "cursor": max_cursor,
                 "size": count,
@@ -150,10 +150,15 @@ class TikTokStudioPostClient:
             }
             cookie_str = self.session.headers.get("Cookie", "")
             headers = dict(self.session.headers)
+            headers["Origin"] = "https://www.tiktok.com"
+            headers["agw-js-conv"] = "str"
             if cookie_str and "tt_csrf_token=" in cookie_str:
                 for part in cookie_str.split(";"):
                     if "tt_csrf_token=" in part:
-                        headers["tt-csrf-token"] = part.split("tt_csrf_token=")[1].split(";")[0].strip()
+                        csrf_val = part.split("tt_csrf_token=")[1].split(";")[0].strip()
+                        headers["tt-csrf-token"] = csrf_val
+                        headers["X-Secsdk-Csrf-Token"] = csrf_val
+                        break
 
             signed_url, signed_headers, payload_str = self.signer.sign_request(
                 studio_url,

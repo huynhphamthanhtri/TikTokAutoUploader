@@ -106,6 +106,8 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
         self.short_under_dir_var = ctk.StringVar(value="")
 
+        self.short_min_bulk_var = ctk.StringVar(value="30")
+
 
 
         self._build()
@@ -117,6 +119,8 @@ class YouTubeMonitorView(ctk.CTkFrame):
         self._load_video_quality()
 
         self._load_short_under_dir()
+
+        self._load_default_short_min_duration()
 
 
 
@@ -506,7 +510,7 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
         self.ctx_menu.add_command(label="⚡ Bật/Tắt theo dõi kênh", command=lambda: self._toggle_active())
 
-        self.ctx_menu.add_command(label="✂️ Bật/Tắt điều chỉnh 40-60s", command=lambda: self._toggle_short())
+        self.ctx_menu.add_command(label="✂️ Bật/Tắt xử lý Shorts", command=lambda: self._toggle_short())
 
         self.ctx_menu.add_command(label="⏱️ Đổi mốc giây Shorts...", command=lambda: self._set_channel_short_duration())
 
@@ -979,6 +983,68 @@ class YouTubeMonitorView(ctk.CTkFrame):
             command=self._save_max_minutes,
 
         ).pack(side="left")
+
+
+
+        # Bulk Short Minimum Threshold Row
+
+        short_min_row = ctk.CTkFrame(card_cfg, fg_color="transparent")
+
+        short_min_row.pack(fill="x", padx=10, pady=(0, 6))
+
+
+
+        ctk.CTkLabel(
+
+            short_min_row,
+
+            text="Mốc Short tối thiểu (s):",
+
+            font=UIThemeTokens.FONT_BODY,
+
+            text_color=UIThemeTokens.TEXT_PRIMARY,
+
+        ).pack(side="left", padx=(0, 6))
+
+
+
+        self.short_min_bulk_entry = ctk.CTkEntry(
+
+            short_min_row,
+
+            textvariable=self.short_min_bulk_var,
+
+            placeholder_text="30",
+
+            width=58,
+
+            height=28,
+
+            font=UIThemeTokens.FONT_BODY,
+
+        )
+
+        self.short_min_bulk_entry.pack(side="left", padx=(0, 4))
+
+
+
+        self.btn_apply_bulk_short_min = ctk.CTkButton(
+
+            short_min_row,
+
+            text="Áp dụng tất cả",
+
+            font=UIThemeTokens.FONT_BUTTON,
+
+            width=106,
+
+            height=28,
+
+            command=self._save_bulk_short_min_duration,
+
+        )
+
+        self.btn_apply_bulk_short_min.pack(side="left")
 
 
 
@@ -2022,6 +2088,30 @@ class YouTubeMonitorView(ctk.CTkFrame):
         except Exception:
 
             pass
+
+
+
+    def _load_default_short_min_duration(self):
+
+        try:
+
+            raw = self.handlers.get("get_default_short_min_duration", lambda: 30.0)()
+
+            val = float(raw)
+
+            if 1.0 <= val < 60.0:
+
+                disp = str(int(val)) if val.is_integer() else f"{val:g}"
+
+                self.short_min_bulk_var.set(disp)
+
+                return
+
+        except Exception:
+
+            pass
+
+        self.short_min_bulk_var.set("30")
 
 
 
@@ -3281,6 +3371,86 @@ class YouTubeMonitorView(ctk.CTkFrame):
                 try:
 
                     self.after(0, lambda: self.max_minutes_var.set(str(value)))
+
+                except Exception:
+
+                    pass
+
+            self._append_threadsafe(msg, error=not ok)
+
+
+
+        threading.Thread(target=run, daemon=True).start()
+
+
+
+    def _save_bulk_short_min_duration(self):
+
+        raw = self.short_min_bulk_var.get().strip()
+
+        try:
+
+            val_float = float(raw)
+
+            if val_float < 1.0 or val_float >= 60.0:
+
+                messagebox.showerror(
+
+                    "Giá trị không hợp lệ",
+
+                    "Mốc giây tối thiểu phải từ 1 đến dưới 60 giây (ví dụ: 30).",
+
+                    parent=self,
+
+                )
+
+                return
+
+        except ValueError:
+
+            messagebox.showerror(
+
+                "Giá trị không hợp lệ",
+
+                "Mốc giây tối thiểu phải từ 1 đến dưới 60 giây (ví dụ: 30).",
+
+                parent=self,
+
+            )
+
+            return
+
+
+
+        val_clean = round(val_float, 1)
+
+        disp = str(int(val_clean)) if val_clean.is_integer() else f"{val_clean:g}"
+
+
+
+        def run():
+
+            ok, msg = self._run_handler("set_all_short_min_duration", val_clean)
+
+            if ok:
+
+                def _apply_ui():
+
+                    try:
+
+                        self.short_min_bulk_var.set(disp)
+
+                        self._refresh_channels_after_action()
+
+                    except Exception:
+
+                        pass
+
+
+
+                try:
+
+                    self.after(0, _apply_ui)
 
                 except Exception:
 

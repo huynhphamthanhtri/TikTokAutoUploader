@@ -186,12 +186,22 @@ import hashlib
 import re
 import subprocess
 import webbrowser
-try:
-    import gspread
-    from google.oauth2.service_account import Credentials
-except Exception:
-    gspread = None
-    Credentials = None
+gspread = None
+Credentials = None
+
+
+def _ensure_gspread_loaded():
+    global gspread, Credentials
+    if gspread is not None and Credentials is not None:
+        return True
+    try:
+        import gspread as _gspread
+        from google.oauth2.service_account import Credentials as _Credentials
+        gspread = _gspread
+        Credentials = _Credentials
+        return True
+    except Exception:
+        return False
 
 # Ẩn cảnh báo không quan trọng
 warnings.filterwarnings("ignore", category=DeprecationWarning)
@@ -2383,6 +2393,7 @@ def _parse_date_yyyy_mm_dd(s):
         return None
 
 def _gs_open_worksheet():
+    _ensure_gspread_loaded()
     if gspread is None or Credentials is None:
         raise RuntimeError("Thiếu thư viện gspread/google-auth. Hãy pip install gspread google-auth")
 
@@ -2615,6 +2626,23 @@ def _set_ui_enabled(enabled: bool):
         tree.configure(selectmode="extended" if enabled else "none") 
     except Exception: pass
 
+_main_window_revealed = False
+
+
+def _reveal_main_window_once():
+    """Hiển thị và phóng to cửa sổ chính đúng 1 lần sau khi UI + dữ liệu sẵn sàng."""
+    global _main_window_revealed
+    if _main_window_revealed or 'pytest' in sys.modules:
+        return
+    _main_window_revealed = True
+    try:
+        root.deiconify()
+        root.state("zoomed")
+        root.lift()
+    except Exception:
+        pass
+
+
 def require_license_then_boot():
     global LICENSE_OK, LICENSE_KEY, LICENSE_INFO
 
@@ -2633,6 +2661,7 @@ def require_license_then_boot():
         load_configs()
         update_profile_list()
         _set_ui_enabled(True)
+        _reveal_main_window_once()
         update_status("AUTO_TEST_MODE: bỏ qua nhập license để test tự động.")
         _start_youtube_monitor_safe()
         root.after(2000, reconcile_daily_resumes)
@@ -2642,15 +2671,16 @@ def require_license_then_boot():
         load_configs()
         update_profile_list()
         _set_ui_enabled(True)
+        _reveal_main_window_once()
         _start_youtube_monitor_safe()
         root.after(2000, reconcile_daily_resumes)
         root.after(5000, _run_background_update_check)
         return
 
-    _set_ui_enabled(False)
     def _after_ok():
         _set_ui_enabled(True)
         load_configs()
+        _reveal_main_window_once()
         # Loại bỏ lượt render update_profile_list() trùng lặp vì load_configs() đã render rồi
         update_status("License OK. Hệ thống sẵn sàng.")
         _start_youtube_monitor_safe()
@@ -2659,7 +2689,7 @@ def require_license_then_boot():
         root.after(2000, reconcile_daily_resumes)
         root.after(5000, _run_background_update_check)
 
-    # 1. Thử xác thực Cache-First (< 1ms) nếu đã có License Key lưu trong cache và còn hạn
+    # 1. Thử xác thực Cache-First (< 1ms) trước khi disable UI để tránh nháy nút khi khởi động
     cache = _load_license_cache()
     saved_key = str(cache.get("key", "")).strip() if isinstance(cache, dict) else ""
     if saved_key:
@@ -2685,7 +2715,9 @@ def require_license_then_boot():
         except Exception:
             pass
 
-    # 2. Nếu không có key hoặc xác thực ngầm thất bại -> Mở LicenseModal
+    # 2. Chỉ khóa nút và hiện cửa sổ khi thực sự cần mở LicenseModal
+    _set_ui_enabled(False)
+    _reveal_main_window_once()
     root.after(100, lambda: _license_dialog(on_success=_after_ok, is_first_run=True))
 
 LICENSE_WATCHDOG_STOP = threading.Event()
@@ -2867,7 +2899,11 @@ def save_configs(allow_truncate: bool = False):
         save_configs_file(CONFIGS_FILE, configs, allow_truncate=allow_truncate)
         update_project_dropdown()
 
+_suppress_project_trace = False
+
+
 def load_configs():
+    global _suppress_project_trace
     try:
         configure_delivery_registry(app_base_dir() / "delivery_ledger.json")
         get_watchdog_manager().enqueue_callback = _watchdog_enqueue_callback
@@ -2893,14 +2929,22 @@ def load_configs():
         # Rendering calls ensure_account_uuid(), which must not generate a new
         # UUID before an existing Profile-Patchright marker can restore it.
         _migrate_profile_drivers()
-        update_project_dropdown()
-        selected_project_var.set(ALL_OPTION)
+        _suppress_project_trace = True
+        try:
+            update_project_dropdown()
+            selected_project_var.set(ALL_OPTION)
+        finally:
+            _suppress_project_trace = False
         update_profile_list()
         _cleanup_expired_quarantines()
     except FileNotFoundError:
         projects['Mặc định'] = set()
-        update_project_dropdown()
-        selected_project_var.set(ALL_OPTION)
+        _suppress_project_trace = True
+        try:
+            update_project_dropdown()
+            selected_project_var.set(ALL_OPTION)
+        finally:
+            _suppress_project_trace = False
 
 
 def _cleanup_expired_quarantines():
@@ -4912,9 +4956,10 @@ def _health_summary(ui, running):
     return 'Đã dừng'
 
 
-def _build_profile_snapshot(name, profile):
+def _build_profile_snapshot(name, profile, blocked_conflict=None):
     cfg = profile.get('config', {})
     ui = _profile_ui(name)
+    is_blocked = _blocked_by_profile_conflict(name) if blocked_conflict is None else bool(blocked_conflict)
     return build_runtime_snapshot(RuntimeSignals(
         running=bool(profile.get('running', False)),
         observer_active=bool(profile.get('observer')),
@@ -4924,7 +4969,7 @@ def _build_profile_snapshot(name, profile):
         uploading=bool(profile.get('uploading', False)),
         operation=profile.get('operation', OperationState.IDLE.value),
         has_error=bool(str(ui.get('last_error', '') or '').strip()),
-        blocked_conflict=_blocked_by_profile_conflict(name),
+        blocked_conflict=is_blocked,
         ui_status=ui.get('status', ''),
         ui_browser=ui.get('browser', ''),
         ui_upload=ui.get('upload', ''),
@@ -5011,6 +5056,9 @@ def update_profile_list(*args):
 
     filtered_matching_items = []
     active_chip = active_filter_chip_var.get() if 'active_filter_chip_var' in globals() else "ALL"
+    # Precompute ownership conflict set & formatter once per render pass: O(N) instead of O(N^2)
+    blocked_conflict_names = _profile_conflict_blocked_names()
+    from tiktok_analytics import format_views_follow_badge
 
     for name in iter_names:
         ui = _profile_ui(name)
@@ -5020,7 +5068,7 @@ def update_profile_list(*args):
         tiktok_id = str(cfg.get('tiktok_id', '') or cfg.get('tiktok_account', '') or '').lstrip('@')
         tiktok_display = f"@{tiktok_id}" if tiktok_id else ""
         region = _profile_region(cfg)
-        snapshot = _build_profile_snapshot(name, profiles[name])
+        snapshot = _build_profile_snapshot(name, profiles[name], blocked_conflict=(name in blocked_conflict_names))
 
         snap_mono = monetization_cache.get(name, {})
         auth_state = str(cfg.get('session_auth_state', '')).lower()
@@ -5122,9 +5170,9 @@ def update_profile_list(*args):
 
         snap_analytics = snap_mono.get('analytics', {}) if isinstance(snap_mono.get('analytics'), dict) else {}
         views_30d = snap_mono.get('views_30d') if snap_mono.get('views_30d') is not None else snap_analytics.get('views_30d')
+        total_views = snap_analytics.get('total_views') if snap_analytics.get('total_views') is not None else cfg.get('total_views')
         followers = snap_mono.get('follower_count') or snap_mono.get('crp_followers') or snap_analytics.get('follower_count') or cfg.get('follower_count')
-        from tiktok_analytics import format_views_follow_badge
-        analytics_badge = format_views_follow_badge(views_30d, followers)
+        analytics_badge = format_views_follow_badge(views_30d, followers, total_views=total_views)
 
         # Xác định nhãn hiển thị cho cột Tiến Độ Đăng (Phương án 1)
         sched_info = sched_summary.get(name)
@@ -5310,9 +5358,14 @@ def _thread_sequential_start(targets, context_name):
     try:
         update_status(f"Bắt đầu khởi động {len(targets)} hồ sơ ({context_name})...")
         snapshots = {}
+        blocked_conflict_names = _profile_conflict_blocked_names()
         for name in targets:
             if name in profiles:
-                snapshots[name] = _build_profile_snapshot(name, profiles[name])
+                snapshots[name] = _build_profile_snapshot(
+                    name,
+                    profiles[name],
+                    blocked_conflict=(name in blocked_conflict_names),
+                )
         startable, skipped = batch_start_preflight(snapshots, targets)
         channel_counts = get_profile_channel_counts()
         filtered_startable = []
@@ -8311,7 +8364,7 @@ def on_closing():
     except Exception:
         pass
     try:
-        if 'dedup_worker' in globals():
+        if 'dedup_worker' in globals() and dedup_worker is not None:
             dedup_worker.stop()
     except Exception:
         pass
@@ -8661,7 +8714,8 @@ root = ctk.CTk()
 root.title("DONGLAO-TIKTOK — Automation & Studio Suite")
 root.geometry("1380x920")
 root.minsize(1180, 760)
-root.state("zoomed")
+# Giữ cửa sổ ẩn trong lúc dựng dashboard & mainloop thiết lập titlebar Windows, tránh bật -> ẩn -> bật 2 lần
+root.withdraw()
 root.configure(fg_color="#f3f4f6")
 apply_app_icon(root)
 
@@ -8784,8 +8838,12 @@ def _update_monetization_table(*_args):
         views_state = analytics.get('views_state', analytics_state)
         follower_state = analytics.get('follower_state', analytics_state)
         views_30d = analytics.get('views_30d')
+        total_views = analytics.get('total_views') if analytics.get('total_views') is not None else config.get('total_views')
         follower_count = snap.get('follower_count') or snap.get('crp_followers') or analytics.get('follower_count') or config.get('follower_count')
         views_display = f"{int(views_30d):,}" if isinstance(views_30d, (int, float)) else "—"
+        if isinstance(total_views, (int, float)) and not isinstance(total_views, bool) and total_views >= 0:
+            from tiktok_analytics import format_compact_number
+            views_display = f"{views_display} (Σ {format_compact_number(total_views)})"
         follower_display = f"{int(follower_count):,}" if isinstance(follower_count, (int, float)) else "—"
         if views_30d is not None and views_state not in ('SUCCESS', 'LIVE', 'OK') and 'views_30d' not in snap:
             views_display += " (cũ)"
@@ -9019,11 +9077,37 @@ def _merge_analytics_result(profile_name, result):
         # Keep last verified values when a later request fails or Views are unavailable.
         merged = dict(previous)
         merged.update({key: value for key, value in result.items() if value is not None})
-        for field in ('views_30d', 'likes_30d', 'videos_30d', 'follower_count'):
+        for field in (
+            'views_30d', 'views_28d', 'views_7d', 'views_60d', 'views_365d',
+            'total_views', 'total_views_videos', 'total_views_source', 'total_views_cache',
+            'likes_30d', 'comments_30d', 'shares_30d', 'videos_30d',
+            'video_count', 'video_count_total', 'follower_count', 'following_count',
+        ):
             if result.get(field) is None and previous.get(field) is not None:
                 merged[field] = previous[field]
         snapshot['analytics'] = merged
         monetization_cache[profile_name] = snapshot
+
+        prof_entry = profiles.get(profile_name) if 'profiles' in globals() and isinstance(profiles, dict) else None
+        if isinstance(prof_entry, dict) and isinstance(prof_entry.get('config'), dict):
+            cfg = prof_entry['config']
+            for k_src, k_dst in (
+                ('total_views_cache', 'total_views_cache'),
+                ('total_views', 'total_views'),
+                ('total_views_videos', 'total_views_videos'),
+                ('views_365d', 'views_365d'),
+                ('views_30d', 'views_30d'),
+                ('follower_count', 'follower_count'),
+                ('video_count', 'video_count'),
+                ('video_count_total', 'video_count_total'),
+                ('uid', 'tiktok_user_id'),
+                ('unique_id', 'tiktok_id'),
+                ('unique_id', 'tiktok_account'),
+                ('region', 'region'),
+            ):
+                val = result.get(k_src)
+                if val is not None and val != "":
+                    cfg[k_dst] = val
 
 
 def _analytics_cache_is_fresh(profile_name):
@@ -9259,6 +9343,8 @@ youtube_monitor_handlers = {
     'toggle_active': youtube_monitor.toggle_channel_active,
     'toggle_short': youtube_monitor.toggle_channel_short,
     'set_short_min_duration': youtube_monitor.set_channel_short_min_duration,
+    'get_default_short_min_duration': youtube_monitor.get_default_short_min_duration,
+    'set_all_short_min_duration': youtube_monitor.set_all_channels_short_min_duration,
     'get_short_under_dir': youtube_monitor.get_short_under_threshold_dir,
     'set_short_under_dir': youtube_monitor.set_short_under_threshold_dir,
     'remove_channel': youtube_monitor.remove_channel,
@@ -9401,12 +9487,31 @@ def get_profiles_statistics_snapshot():
     return profiles, projects
 
 # --------------------------------------------------------------------------
-# DEDUP WATCHDOG ENGINE INTEGRATION
+# DEDUP WATCHDOG ENGINE INTEGRATION (LAZY-LOADED ON DEMAND)
 # --------------------------------------------------------------------------
-from tiktok_dedup_engine import DedupDatabase, DedupConfig, DedupWatchdogWorker, ProfileContext
-from tiktok_dedup_ui import DedupWatchdogView, CheckPostDialog as DedupCheckPostDialog
+dedup_db = None
+dedup_config = None
+dedup_worker = None
+
+
+def _ensure_dedup_runtime():
+    global dedup_db, dedup_config, dedup_worker
+    if dedup_worker is not None:
+        return dedup_db, dedup_worker
+    from tiktok_dedup_engine import DedupDatabase, DedupConfig, DedupWatchdogWorker
+    dedup_db = DedupDatabase(app_base_dir() / "dedup_watchdog.db")
+    dedup_config = DedupConfig(enabled=False)
+    dedup_worker = DedupWatchdogWorker(
+        db=dedup_db,
+        config=dedup_config,
+        profile_provider=_get_dedup_profile_contexts,
+        on_progress=lambda msg: update_status(f"[Dedup] {msg}"),
+    )
+    return dedup_db, dedup_worker
+
 
 def _get_dedup_profile_contexts():
+    from tiktok_dedup_engine import ProfileContext
     contexts = []
     # Đồng bộ thông tin từ TikTokManager database nếu có
     ttm_profiles = {}
@@ -9457,20 +9562,13 @@ def _get_dedup_profile_contexts():
         ))
     return contexts
 
-dedup_db = DedupDatabase(app_base_dir() / "dedup_watchdog.db")
-dedup_config = DedupConfig(enabled=False)
-dedup_worker = DedupWatchdogWorker(
-    db=dedup_db,
-    config=dedup_config,
-    profile_provider=_get_dedup_profile_contexts,
-    on_progress=lambda msg: update_status(f"[Dedup] {msg}"),
-)
-
 def _build_dedup_view(parent_frame):
+    from tiktok_dedup_ui import DedupWatchdogView
+    db, worker = _ensure_dedup_runtime()
     return DedupWatchdogView(
         parent_frame,
-        db=dedup_db,
-        worker=dedup_worker,
+        db=db,
+        worker=worker,
         get_profiles_func=_get_dedup_profile_contexts,
     )
 
@@ -9500,7 +9598,8 @@ def check_profile_posts_dialog(profile_name: Optional[str] = None):
 
     prof_data = profiles.get(target_name, {})
     cfg = prof_data.get('config', {})
-    CheckPostDialog(root, profile_name=target_name, profile_config=cfg)
+    from check_features.ui import CheckPostDialog as _CheckPostDialog
+    _CheckPostDialog(root, profile_name=target_name, profile_config=cfg)
 
 from check_features.ui import CheckUserDialog, CheckPostDialog, VideoRankDialog, CheckDupDialog
 
@@ -9614,6 +9713,18 @@ def batch_check_tiktok_info(target_profiles=None):
             else:
                 login_lbl = "Lỗi kiểm tra"
             _set_profile_ui(p_name, login=login_lbl, browser="Đã đóng")
+            res_analytics = getattr(res, "analytics", None)
+            if isinstance(res_analytics, dict) and (
+                res_analytics.get("views_30d") is not None
+                or res_analytics.get("follower_count") is not None
+                or res_analytics.get("total_views") is not None
+            ):
+                try:
+                    _merge_analytics_result(p_name, res_analytics)
+                    _save_monetization_cache()
+                    _update_monetization_table()
+                except Exception:
+                    pass
             try:
                 save_configs()
             except Exception:
@@ -9684,6 +9795,7 @@ def batch_check_tiktok_info(target_profiles=None):
         on_profile_done=on_done,
         on_batch_complete=on_complete,
         max_workers=5,
+        enrich_metrics=True,
     )
 
     update_status(f"Bắt đầu kiểm tra thông tin cho {len(targets)} profile (Pool 5 workers)...")
@@ -9974,11 +10086,11 @@ def _handle_schedule_post_now(task_ids: List[str]):
                 update_status(f"[AutoSchedule] Bỏ qua bài đăng vì đang được tiến trình khác xử lý: {t.get('title')}")
                 continue
 
-            if 'ui_widgets' in globals() and 'schedule_view' in ui_widgets:
+            if 'ui_widgets' in globals() and ui_widgets.get('schedule_view'):
                 root.after_idle(ui_widgets['schedule_view']._refresh_data)
             _execute_schedule_task_upload(t, force_immediate=True)
             time.sleep(5)
-        if 'ui_widgets' in globals() and 'schedule_view' in ui_widgets:
+        if 'ui_widgets' in globals() and ui_widgets.get('schedule_view'):
             root.after_idle(ui_widgets['schedule_view']._refresh_data)
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -10131,7 +10243,7 @@ def _start_schedule_daemon():
                     continue
                 dispatched = dispatcher.dispatch_due_tasks(profile_configs=_get_profile_configs_snapshot())
                 if dispatched:
-                    if 'ui_widgets' in globals() and 'schedule_view' in ui_widgets:
+                    if 'ui_widgets' in globals() and ui_widgets.get('schedule_view'):
                         root.after_idle(ui_widgets['schedule_view']._refresh_data)
                     try:
                         root.after_idle(update_profile_list)
@@ -10405,6 +10517,8 @@ def _on_profile_filter_changed(*_args):
 
 def _on_project_selection_changed(*_args):
     global _profile_filter_debounce_id
+    if _suppress_project_trace:
+        return
     if _profile_filter_debounce_id is not None:
         try:
             root.after_cancel(_profile_filter_debounce_id)
@@ -10415,6 +10529,8 @@ def _on_project_selection_changed(*_args):
     update_profile_list()
 
 def _on_schedule_project_changed(*_):
+    if _suppress_project_trace:
+        return
     if 'ui_widgets' in globals() and isinstance(ui_widgets, dict) and ui_widgets.get('schedule_view'):
         try:
             ui_widgets['schedule_view']._refresh_data(keep_page=False)
@@ -10422,10 +10538,16 @@ def _on_schedule_project_changed(*_):
             pass
 
 
+def _on_monetization_project_changed(*_):
+    if _suppress_project_trace:
+        return
+    _update_monetization_table()
+
+
 selected_project_var.trace('w', _on_schedule_project_changed)
 selected_project_var.trace('w', _on_project_selection_changed)
 filter_var.trace('w', _on_profile_filter_changed)
-selected_project_var.trace('w', _update_monetization_table)
+selected_project_var.trace('w', _on_monetization_project_changed)
 filter_var.trace('w', _update_monetization_table)
 scale_var.trace('w', _apply_scale)
 
@@ -10455,19 +10577,22 @@ def _tick():
             toast_manager.poll_queue()
         except Exception:
             pass
-        if youtube_monitor_view:
+        yt_view = ui_widgets.get('youtube_monitor_view') if isinstance(ui_widgets, dict) else youtube_monitor_view
+        if yt_view:
             try:
-                youtube_monitor_view.refresh_data()
+                yt_view.refresh_data()
             except Exception as e:
                 logger.debug(f"[UI] youtube_monitor_view refresh error: {e}")
-        if batch_download_view:
+        bd_view = ui_widgets.get('batch_download_view') if isinstance(ui_widgets, dict) else batch_download_view
+        if bd_view:
             try:
-                batch_download_view.refresh_data()
+                bd_view.refresh_data()
             except Exception:
                 pass
-        if activity_view:
+        act_view = ui_widgets.get('activity_view') if isinstance(ui_widgets, dict) else activity_view
+        if act_view:
             try:
-                activity_view.refresh_data()
+                act_view.refresh_data()
             except Exception:
                 pass
         
@@ -10497,6 +10622,7 @@ if __name__ == "__main__":
     root.after(1000, _tick)
     root.after(100, _drain_update_ui_queue)
     root.after(0, require_license_then_boot)
+    root.after(1500, _reveal_main_window_once)
     _run_auto6_watcher_test_from_env()
     _run_single_upload_test_from_env()
     _run_live_verify_from_env()

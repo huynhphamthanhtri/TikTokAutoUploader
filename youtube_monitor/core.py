@@ -22,17 +22,24 @@ from typing import Any, Dict, List, Optional, Tuple, Union, Sequence, Set
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
-from flask import Flask, jsonify, request
-try:
-    from pyngrok import conf as ngconf
-    from pyngrok import ngrok
-except ImportError:
-    ngconf = None
-    ngrok = None
-from werkzeug.serving import make_server
-from yt_dlp import YoutubeDL
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
+YoutubeDL = None
+make_server = None
+
+
+def _get_yt_dlp_class():
+    global YoutubeDL
+    if YoutubeDL is None:
+        from yt_dlp import YoutubeDL as _YoutubeDL
+        YoutubeDL = _YoutubeDL
+    return YoutubeDL
+
+
+def _get_make_server():
+    global make_server
+    if make_server is None:
+        from werkzeug.serving import make_server as _make_server
+        make_server = _make_server
+    return make_server
 
 from .activity import append_activity, remember_download
 from . import ffmpeg_helper
@@ -164,7 +171,9 @@ CONFIG_DEFAULTS = {
     "poll_scan_limit": 10,
     "push_detection_mode": "auto",
     "short_under_threshold_dir": str(DEFAULT_SHORT_UNDER_DIR),
+    "default_short_min_duration": SHORT_SLOW_MIN_DURATION,
 }
+AUDIT_RECENT_VIDEOS_LIMIT = 10
 
 FAILURE_PERMANENT = "permanent"
 FAILURE_AUTH_REQUIRED = "auth_required"
@@ -418,6 +427,44 @@ def set_short_under_threshold_dir(dir_path: str):
     _save_config(cfg)
     log(f"[Config] Đã cập nhật thư mục video ngắn tập trung: {p}")
     return True, str(p.resolve())
+
+
+def get_default_short_min_duration() -> float:
+    """Return the global default lower threshold (seconds) for Short slow-mo processing."""
+    cfg = get_config()
+    raw = cfg.get("default_short_min_duration", SHORT_SLOW_MIN_DURATION)
+    if isinstance(raw, bool):
+        return float(SHORT_SLOW_MIN_DURATION)
+    try:
+        val = float(raw)
+        if not math.isfinite(val) or val < 1.0 or val >= SHORT_SLOW_MAX_DURATION:
+            return float(SHORT_SLOW_MIN_DURATION)
+        return round(val, 1)
+    except (ValueError, TypeError):
+        return float(SHORT_SLOW_MIN_DURATION)
+
+
+def set_all_channels_short_min_duration(min_duration) -> Tuple[bool, str]:
+    """Update default_short_min_duration in config and apply it in bulk to all channels."""
+    if isinstance(min_duration, bool):
+        return False, "Mốc giây tối thiểu không hợp lệ."
+    try:
+        val = float(str(min_duration).strip())
+    except (ValueError, TypeError):
+        return False, "Mốc giây tối thiểu không hợp lệ."
+    if not math.isfinite(val) or val < 1.0 or val >= SHORT_SLOW_MAX_DURATION:
+        return False, "Mốc giây tối thiểu phải từ 1 đến dưới 60 giây."
+    val = round(val, 1)
+
+    cfg = get_config()
+    cfg["default_short_min_duration"] = val
+    _save_config(cfg)
+
+    count = channels_store.set_all_short_min_duration(val)
+    channels_store.save_now()
+    val_str = f"{int(val)}" if val.is_integer() else f"{val:g}"
+    log(f"[Config] Đã đặt mốc tối thiểu Shorts hàng loạt: {val_str}s ({count} kênh)")
+    return True, f"Đã cập nhật mốc Shorts {val_str}s cho {count} kênh (mặc định mới: {val_str}s)."
 
 
 def get_predictive_runtime_status():
@@ -857,7 +904,7 @@ def check_youtube_cookie_live(path=None):
             "socket_timeout": 12,
             "extractor_args": {"youtube": {"skip": ["hls"]}},
         }
-        with YoutubeDL(opts) as ydl:
+        with _get_yt_dlp_class()(opts) as ydl:
             info = ydl.extract_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ", download=False)
             if info and info.get("id"):
                 return True, f"Cookie YouTube sẵn sàng & Live OK! ({reason})"
@@ -1400,6 +1447,138 @@ def test_all_api_keys_in_pool(progress_cb=None):
     }
 
 
+_ISO8601_DURATION_RE = re.compile(
+    r"^P(?:(?P<days>\d+(?:\.\d+)?)D)?"
+    r"(?:T(?:(?P<hours>\d+(?:\.\d+)?)H)?(?:(?P<minutes>\d+(?:\.\d+)?)M)?(?:(?P<seconds>\d+(?:\.\d+)?)S)?)?$"
+)
+
+
+def parse_iso8601_duration(duration_str) -> Optional[float]:
+    """Parse YouTube ISO 8601 duration (e.g. PT25S, PT1M30S, PT1H2M3S, P1DT2H, PT0S) into seconds."""
+    if not isinstance(duration_str, str):
+        return None
+    raw = duration_str.strip().upper()
+    if not raw:
+        return None
+    m = _ISO8601_DURATION_RE.match(raw)
+    if not m:
+        return None
+    if not any(m.group(k) is not None for k in ("days", "hours", "minutes", "seconds")):
+        return None
+    days = float(m.group("days") or 0.0)
+    hours = float(m.group("hours") or 0.0)
+    minutes = float(m.group("minutes") or 0.0)
+    seconds = float(m.group("seconds") or 0.0)
+    total = (days * 86400.0) + (hours * 3600.0) + (minutes * 60.0) + seconds
+    return total if math.isfinite(total) and total >= 0.0 else None
+
+
+def format_duration_compact(seconds: Optional[float]) -> str:
+    """Format duration seconds compactly for compliance display (e.g. 25s, 2p15s, 1h05p)."""
+    if seconds is None or isinstance(seconds, bool):
+        return "?"
+    try:
+        val = float(seconds)
+    except (ValueError, TypeError):
+        return "?"
+    if not math.isfinite(val) or val < 0:
+        return "?"
+    total_int = int(round(val))
+    if total_int < 60:
+        return f"{total_int}s"
+    if total_int < 3600:
+        mins, secs = divmod(total_int, 60)
+        return f"{mins}p" if secs == 0 else f"{mins}p{secs:02d}s"
+    hours, rem = divmod(total_int, 3600)
+    mins = rem // 60
+    return f"{hours}h{mins:02d}p"
+
+
+def evaluate_video_upload_eligibility(
+    video: dict,
+    process_short: bool,
+    short_min_duration: float,
+    max_video_seconds: float,
+) -> Tuple[Optional[bool], str, str]:
+    """Evaluate whether a single video satisfies TikTok upload/download rules."""
+    if not isinstance(video, dict):
+        return None, "UNKNOWN_DURATION", "Chưa rõ thời lượng"
+    if bool(video.get("is_live_or_upcoming")):
+        return False, "LIVE_OR_UPCOMING", "Live/Premiere"
+
+    raw_dur = video.get("duration_seconds")
+    if raw_dur is None or isinstance(raw_dur, bool):
+        return None, "UNKNOWN_DURATION", "Chưa rõ thời lượng"
+    try:
+        dur = float(raw_dur)
+    except (ValueError, TypeError):
+        return None, "UNKNOWN_DURATION", "Chưa rõ thời lượng"
+    if not math.isfinite(dur):
+        return None, "UNKNOWN_DURATION", "Chưa rõ thời lượng"
+    if dur <= 0.0:
+        return False, "ZERO_DURATION", "Live/Premiere (0s)"
+
+    try:
+        max_sec = float(max_video_seconds or 0.0)
+    except (ValueError, TypeError):
+        max_sec = 0.0
+    if max_sec > 0.0 and dur > max_sec:
+        max_min_lbl = max(1, int(round(max_sec / 60.0)))
+        return False, "TOO_LONG", f"Quá dài ({format_duration_compact(dur)} > {max_min_lbl}p)"
+
+    if bool(process_short) and dur < float(short_min_duration):
+        return False, "TOO_SHORT", f"Quá ngắn ({format_duration_compact(dur)} < {float(short_min_duration):g}s)"
+
+    return True, "ELIGIBLE", f"Đạt chuẩn ({format_duration_compact(dur)})"
+
+
+def _sanitize_recent_observed_videos(raw_list, limit: int = AUDIT_RECENT_VIDEOS_LIMIT) -> List[Dict[str, Any]]:
+    """Normalize and cap recent observed video entries for safe JSON storage and evaluation."""
+    if not isinstance(raw_list, (list, tuple)):
+        return []
+    cleaned: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        vid = str(item.get("video_id") or "").strip()
+        if not vid or vid in seen_ids:
+            continue
+        seen_ids.add(vid)
+        vtitle = str(item.get("video_title") or "").strip()
+
+        raw_pub = item.get("published_utc")
+        clean_pub = None
+        if raw_pub is not None and not isinstance(raw_pub, bool):
+            try:
+                p_val = float(raw_pub)
+                if math.isfinite(p_val) and p_val > 0.0:
+                    clean_pub = p_val
+            except (ValueError, TypeError):
+                clean_pub = None
+
+        raw_dur = item.get("duration_seconds")
+        clean_dur = None
+        if raw_dur is not None and not isinstance(raw_dur, bool):
+            try:
+                d_val = float(raw_dur)
+                if math.isfinite(d_val) and d_val >= 0.0:
+                    clean_dur = d_val
+            except (ValueError, TypeError):
+                clean_dur = None
+
+        cleaned.append({
+            "video_id": vid,
+            "video_title": vtitle,
+            "published_utc": clean_pub,
+            "duration_seconds": clean_dur,
+            "is_live_or_upcoming": bool(item.get("is_live_or_upcoming", False)),
+        })
+        if len(cleaned) >= max(1, int(limit)):
+            break
+    return cleaned
+
+
 class ChannelsStore:
     def __init__(self, path):
         self.path = Path(path)
@@ -1437,6 +1616,7 @@ class ChannelsStore:
                 "last_api_audit_status": meta.get("last_api_audit_status", ""),
                 "last_api_audit_error": meta.get("last_api_audit_error", ""),
                 "last_api_audit_success_at": meta.get("last_api_audit_success_at"),
+                "recent_observed_videos": list(meta.get("recent_observed_videos") or [])[:AUDIT_RECENT_VIDEOS_LIMIT],
             }
         return out
 
@@ -1474,6 +1654,7 @@ class ChannelsStore:
                         "last_api_audit_status": meta.get("last_api_audit_status", ""),
                         "last_api_audit_error": meta.get("last_api_audit_error", ""),
                 "last_api_audit_success_at": meta.get("last_api_audit_success_at"),
+                        "recent_observed_videos": _sanitize_recent_observed_videos(meta.get("recent_observed_videos")),
                     }
             log(f"[Channels] Loaded {len(self._channels)} channels.")
         except Exception as e:
@@ -1527,12 +1708,18 @@ class ChannelsStore:
             return {cid: dict(m, seen=set(m.get("seen", set()))) for cid, m in self._channels.items()}
 
     def add_channel(self, cid, folder, profile_name="", process_short=True, title="", thumbnail="", channel_url="", short_min_duration=None):
+        default_min = get_default_short_min_duration()
         with _store_lock:
             existing = self._channels.get(cid, {})
             try:
-                min_dur = float(short_min_duration) if short_min_duration is not None else float(existing.get("short_min_duration", SHORT_SLOW_MIN_DURATION))
+                if short_min_duration is not None:
+                    min_dur = float(short_min_duration)
+                elif "short_min_duration" in existing and existing.get("short_min_duration") is not None:
+                    min_dur = float(existing["short_min_duration"])
+                else:
+                    min_dur = default_min
             except (ValueError, TypeError):
-                min_dur = SHORT_SLOW_MIN_DURATION
+                min_dur = default_min
             self._channels[cid] = {
                 "folder": folder,
                 "profile_name": profile_name,
@@ -1552,6 +1739,7 @@ class ChannelsStore:
                 "last_api_audit_status": existing.get("last_api_audit_status", ""),
                 "last_api_audit_error": existing.get("last_api_audit_error", ""),
                 "last_api_audit_success_at": existing.get("last_api_audit_success_at"),
+                "recent_observed_videos": list(existing.get("recent_observed_videos") or [])[:AUDIT_RECENT_VIDEOS_LIMIT],
             }
             self._dirty = True
             self._revision += 1
@@ -1600,7 +1788,7 @@ class ChannelsStore:
             self._revision += 1
             return "UPDATED"
 
-    def update_observed_audit(self, cid, video_id="", video_title="", pub_utc=None, status="OK", error="", audit_time=None):
+    def update_observed_audit(self, cid, video_id="", video_title="", pub_utc=None, status="OK", error="", audit_time=None, recent_videos=None):
         cid = str(cid or "").strip()
         status_clean = str(status or "OK").strip().upper()
         if status_clean not in ("OK", "EMPTY", "ERROR"):
@@ -1610,6 +1798,7 @@ class ChannelsStore:
         clean_vid = str(video_id or "").strip()
         clean_title = str(video_title or "").strip()
         clean_error = str(error or "").strip()
+        clean_recent = _sanitize_recent_observed_videos(recent_videos) if recent_videos is not None else None
 
         # Validate pub_utc strictly (not a bool, must be finite positive float)
         clean_pub = None
@@ -1643,10 +1832,13 @@ class ChannelsStore:
                     meta["latest_observed_video_title"] = clean_title
                     meta["latest_observed_pub_utc"] = clean_pub
                     meta["last_api_audit_success_at"] = clean_time
+                if clean_recent is not None:
+                    meta["recent_observed_videos"] = clean_recent
             elif status_clean == "EMPTY":
                 meta["latest_observed_video_id"] = ""
                 meta["latest_observed_video_title"] = ""
                 meta["latest_observed_pub_utc"] = None
+                meta["recent_observed_videos"] = []
                 meta["last_api_audit_success_at"] = clean_time
             # For ERROR: keep previous observation intact as historical cache
 
@@ -1684,6 +1876,15 @@ class ChannelsStore:
             self._dirty = True
             self._revision += 1
             return val
+
+    def set_all_short_min_duration(self, min_duration) -> int:
+        val = round(max(1.0, min(SHORT_SLOW_MAX_DURATION - 0.1, float(min_duration))), 1)
+        with _store_lock:
+            for meta in self._channels.values():
+                meta["short_min_duration"] = val
+            self._dirty = True
+            self._revision += 1
+            return len(self._channels)
 
     def get_meta(self, cid):
         with _store_lock:
@@ -1760,82 +1961,95 @@ _predictive_scheduler_thread = None
 
 channels_store = ChannelsStore(CHANNELS_JSON)
 channels_store.load()
-flask_app = Flask(__name__)
+flask_app = None
+_flask_app_lock = threading.Lock()
 
 
-@flask_app.route("/youtube_callback", methods=["GET", "POST"])
-@flask_app.route("/youtube_callback/<owner>", methods=["GET", "POST"])
-def youtube_callback(owner=None):
-    supplied_owner = owner or request.args.get("owner")
-    if _callback_owner_token and supplied_owner != _callback_owner_token:
-        return "Invalid callback owner", 404
-    if request.method == "GET":
-        challenge = request.args.get("hub.challenge", "")
-        mode = request.args.get("hub.mode", "")
-        topic = request.args.get("hub.topic", "")
-        if mode == "subscribe" and topic:
-            ch_match = re.search(r"channel_id=([^&]+)", topic)
-            if ch_match:
-                cid = ch_match.group(1)
-                lease = request.args.get("hub.lease_seconds", "")
-                with _subscription_lock:
-                    lease_sec = int(lease) if lease and lease.isdigit() else 0
-                    _subscription_status[cid] = {
-                        "verified_at": datetime.now(timezone.utc).isoformat(),
-                        "lease_seconds": lease_sec,
-                        "lease_expires_at": (
-                            (datetime.now(timezone.utc) + timedelta(seconds=lease_sec)).isoformat()
-                            if lease_sec > 0 else ""
-                        ),
-                        "mode": mode,
-                        "topic": topic,
-                        "last_error": "",
-                        "next_retry_at": 0,
-                        "verification_pending": False,
-                    }
+def _get_flask_app():
+    global flask_app
+    if flask_app is not None:
+        return flask_app
+    with _flask_app_lock:
+        if flask_app is not None:
+            return flask_app
+        from flask import Flask, jsonify, request
+        app = Flask(__name__)
+
+        @app.route("/youtube_callback", methods=["GET", "POST"])
+        @app.route("/youtube_callback/<owner>", methods=["GET", "POST"])
+        def youtube_callback(owner=None):
+            supplied_owner = owner or request.args.get("owner")
+            if _callback_owner_token and supplied_owner != _callback_owner_token:
+                return "Invalid callback owner", 404
+            if request.method == "GET":
+                challenge = request.args.get("hub.challenge", "")
+                mode = request.args.get("hub.mode", "")
+                topic = request.args.get("hub.topic", "")
+                if mode == "subscribe" and topic:
+                    ch_match = re.search(r"channel_id=([^&]+)", topic)
+                    if ch_match:
+                        cid = ch_match.group(1)
+                        lease = request.args.get("hub.lease_seconds", "")
+                        with _subscription_lock:
+                            lease_sec = int(lease) if lease and lease.isdigit() else 0
+                            _subscription_status[cid] = {
+                                "verified_at": datetime.now(timezone.utc).isoformat(),
+                                "lease_seconds": lease_sec,
+                                "lease_expires_at": (
+                                    (datetime.now(timezone.utc) + timedelta(seconds=lease_sec)).isoformat()
+                                    if lease_sec > 0 else ""
+                                ),
+                                "mode": mode,
+                                "topic": topic,
+                                "last_error": "",
+                                "next_retry_at": 0,
+                                "verification_pending": False,
+                            }
+                        try:
+                            _get_video_state_store().subscription_verified(cid, lease_sec)
+                        except Exception as e:
+                            log(f"[WebSub] Không lưu được verification {cid}: {e}")
+                        log(f"[WebSub] Verification GET: {cid} verified, lease={lease}s")
+                        threading.Thread(target=ping_google_hub, args=(cid,), daemon=True).start()
+                return challenge, 200
+            global last_callback_post_time
+            payload = request.get_data()
+            if len(payload) > MAX_CALLBACK_BODY:
+                log(f"[WebSub] Body too large: {len(payload)} bytes, rejected")
+                return "Body too large", 413
+            sig = request.headers.get("X-Hub-Signature-256", "") or request.headers.get("X-Hub-Signature", "")
+            if not _verify_websub_signature(payload, sig):
+                log(f"[WebSub] Invalid signature, rejected ({len(payload)} bytes)")
+                return "Invalid signature", 401
+            data = payload.decode("utf-8", errors="ignore")
+            last_callback_post_time = datetime.now(timezone.utc).isoformat()
+            websub_payload_queue.put((data, last_callback_post_time))
+            if _predictive_scheduler:
                 try:
-                    _get_video_state_store().subscription_verified(cid, lease_sec)
-                except Exception as e:
-                    log(f"[WebSub] Không lưu được verification {cid}: {e}")
-                log(f"[WebSub] Verification GET: {cid} verified, lease={lease}s")
-                threading.Thread(target=ping_google_hub, args=(cid,), daemon=True).start()
-        return challenge, 200
-    global last_callback_post_time
-    payload = request.get_data()
-    if len(payload) > MAX_CALLBACK_BODY:
-        log(f"[WebSub] Body too large: {len(payload)} bytes, rejected")
-        return "Body too large", 413
-    sig = request.headers.get("X-Hub-Signature-256", "") or request.headers.get("X-Hub-Signature", "")
-    if not _verify_websub_signature(payload, sig):
-        log(f"[WebSub] Invalid signature, rejected ({len(payload)} bytes)")
-        return "Invalid signature", 401
-    data = payload.decode("utf-8", errors="ignore")
-    last_callback_post_time = datetime.now(timezone.utc).isoformat()
-    websub_payload_queue.put((data, last_callback_post_time))
-    if _predictive_scheduler:
-        try:
-            entries = _parse_websub_xml(data)
-            for vid, cid, pub in entries:
-                _predictive_scheduler.trigger_immediate_poll(cid)
-        except Exception:
-            pass
-    log(f"[WebSub] POST verified bytes={len(data)}")
-    return "", 200
+                    entries = _parse_websub_xml(data)
+                    for vid, cid, pub in entries:
+                        _predictive_scheduler.trigger_immediate_poll(cid)
+                except Exception:
+                    pass
+            log(f"[WebSub] POST verified bytes={len(data)}")
+            return "", 200
 
+        @app.route("/youtube_health")
+        @app.route("/youtube_health/<owner>")
+        def youtube_health(owner=None):
+            if owner is not None and _callback_owner_token and owner != _callback_owner_token:
+                return jsonify({"ok": False}), 404
+            return jsonify({
+                "ok": True,
+                "instance_id": _callback_instance_id or "",
+                "port": _callback_port,
+                "generation": _get_monitor_gen(),
+                "monitor_running": _monitor_started,
+                "started_at": getattr(_callback_server, "_started_at", ""),
+            })
 
-@flask_app.route("/youtube_health")
-@flask_app.route("/youtube_health/<owner>")
-def youtube_health(owner=None):
-    if owner is not None and _callback_owner_token and owner != _callback_owner_token:
-        return jsonify({"ok": False}), 404
-    return jsonify({
-        "ok": True,
-        "instance_id": _callback_instance_id or "",
-        "port": _callback_port,
-        "generation": _get_monitor_gen(),
-        "monitor_running": _monitor_started,
-        "started_at": getattr(_callback_server, "_started_at", ""),
-    })
+        flask_app = app
+        return flask_app
 
 
 NS_ATOM = "http://www.w3.org/2005/Atom"
@@ -2644,7 +2858,7 @@ def _fetch_video_duration(video_id, retries=2):
     last_error = None
     for attempt in range(max(1, int(retries or 1))):
         try:
-            with YoutubeDL(opts) as ydl:
+            with _get_yt_dlp_class()(opts) as ydl:
                 info = ydl.extract_info(f"https://youtu.be/{video_id}", download=False)
             return float((info or {}).get("duration") or 0)
         except Exception as e:
@@ -2683,7 +2897,7 @@ def find_latest_video(channel_link, max_seconds=0, scan_limit=BATCH_SCAN_LIMIT):
         opts["cookiefile"] = cookies
         opts["cookies"] = cookies
     try:
-        with YoutubeDL(opts) as ydl:
+        with _get_yt_dlp_class()(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         entries = list((info or {}).get("entries") or [])
         if not entries:
@@ -2807,7 +3021,7 @@ def get_max_video_seconds():
 
 
 def _run_ytdlp_download(video_id, url, opts):
-    with YoutubeDL(opts) as ydl:
+    with _get_yt_dlp_class()(opts) as ydl:
         info = ydl.extract_info(url, download=False)
         limit_sec = get_max_video_seconds()
         duration = float(info.get("duration") or 0)
@@ -3465,7 +3679,7 @@ def _start_callback_server(preferred_port):
     last_error = None
     for attempt in range(3):
         try:
-            server = make_server("0.0.0.0", port, flask_app, threaded=True)
+            server = _get_make_server()("0.0.0.0", port, _get_flask_app(), threaded=True)
             actual_port = server.server_address[1] if hasattr(server, "server_address") else port
             _callback_server = server
             _callback_port = actual_port
@@ -4747,6 +4961,7 @@ def get_channels():
             "last_api_audit_at": meta.get("last_api_audit_at"),
             "last_api_audit_status": meta.get("last_api_audit_status", ""),
             "last_api_audit_error": meta.get("last_api_audit_error", ""),
+            "recent_observed_videos": _sanitize_recent_observed_videos(meta.get("recent_observed_videos")),
             "manual_windows": meta.get("manual_windows") or [],
             "schedule_learned": meta.get("schedule_learned") or {},
             "timezone": meta.get("timezone") or DEFAULT_TIMEZONE,
@@ -4779,11 +4994,19 @@ def toggle_channel_short(channel_id):
 
 
 def set_channel_short_min_duration(channel_id, min_duration):
-    value = channels_store.set_short_min_duration(channel_id, min_duration)
+    if isinstance(min_duration, bool):
+        return False, "Mốc giây tối thiểu không hợp lệ."
+    try:
+        val_check = float(min_duration)
+    except (ValueError, TypeError):
+        return False, "Mốc giây tối thiểu không hợp lệ."
+    if not math.isfinite(val_check) or val_check < 1.0 or val_check >= SHORT_SLOW_MAX_DURATION:
+        return False, "Mốc giây tối thiểu phải từ 1 đến dưới 60 giây."
+    value = channels_store.set_short_min_duration(channel_id, round(val_check, 1))
     if value is None:
         return False, "Không tìm thấy kênh."
     channels_store.save_now()
-    return True, f"Mốc Shorts: {value:.0f}s"
+    return True, f"Mốc Shorts: {value:g}s"
 
 
 def rename_channel_profile(old_name, new_name):
@@ -4872,10 +5095,94 @@ def set_channel_active(channel_id, active: bool):
     return True, "Trạng thái không thay đổi", status_code
 
 
+def _extract_playlist_item_info(item: dict) -> Optional[Dict[str, Any]]:
+    """Extract normalized video id, title, and published timestamps from a playlistItems entry."""
+    if not isinstance(item, dict):
+        return None
+    snippet = item.get("snippet", {}) or {}
+    content_details = item.get("contentDetails", {}) or {}
+    vid = str(content_details.get("videoId") or snippet.get("resourceId", {}).get("videoId") or "").strip()
+    if not vid:
+        return None
+    vtitle = str(snippet.get("title") or "Video không tiêu đề").strip()
+
+    pub_iso = content_details.get("videoPublishedAt") or ""
+    pub_utc = iso_to_epoch(pub_iso) if pub_iso else None
+    if pub_utc is None or not math.isfinite(pub_utc) or pub_utc <= 0:
+        pub_iso = snippet.get("publishedAt") or ""
+        pub_utc = iso_to_epoch(pub_iso) if pub_iso else None
+
+    if pub_utc is not None and (not math.isfinite(pub_utc) or pub_utc <= 0):
+        pub_utc = None
+
+    return {
+        "video_id": vid,
+        "video_title": vtitle,
+        "published_iso": pub_iso,
+        "published_utc": pub_utc,
+        "duration_seconds": None,
+        "is_live_or_upcoming": False,
+    }
+
+
+def fetch_videos_durations_api(video_ids, cancellation_event=None) -> Dict[str, Dict[str, Any]]:
+    """Batch-fetch ISO 8601 durations and live flags via YouTube Data API v3 videos().list (<=50 IDs/call)."""
+    clean_ids: List[str] = []
+    seen: Set[str] = set()
+    for raw_id in (video_ids or []):
+        vid = str(raw_id or "").strip()
+        if vid and vid not in seen:
+            seen.add(vid)
+            clean_ids.append(vid)
+
+    if not clean_ids:
+        return {}
+
+    duration_map: Dict[str, Dict[str, Any]] = {}
+    for start in range(0, len(clean_ids), 50):
+        if cancellation_event and cancellation_event.is_set():
+            break
+        chunk = clean_ids[start:start + 50]
+        ids_param = ",".join(chunk)
+        try:
+            def _call(yt, target_ids=ids_param):
+                return yt.videos().list(
+                    part="contentDetails,liveStreamingDetails,snippet",
+                    id=target_ids,
+                ).execute()
+
+            resp = execute_api_request(_call, action_desc=f"fetch_videos_durations ({len(chunk)} videos)")
+            if not isinstance(resp, dict):
+                continue
+            for item in (resp.get("items") or []):
+                if not isinstance(item, dict):
+                    continue
+                vid = str(item.get("id") or "").strip()
+                if not vid:
+                    continue
+                content_details = item.get("contentDetails") or {}
+                snippet = item.get("snippet") or {}
+                live_details = item.get("liveStreamingDetails") or {}
+
+                dur = parse_iso8601_duration(content_details.get("duration", ""))
+                live_bc = str(snippet.get("liveBroadcastContent") or "").strip().lower()
+                is_live = (
+                    live_bc in ("live", "upcoming")
+                    or (bool(live_details) and not live_details.get("actualEndTime") and (dur is None or dur <= 0.0))
+                )
+                duration_map[vid] = {
+                    "duration_seconds": dur,
+                    "is_live_or_upcoming": is_live,
+                }
+        except Exception as exc:
+            log(f"[Audit] Lỗi lấy thời lượng video batch ({len(chunk)} IDs): {exc}")
+    return duration_map
+
+
 def fetch_channel_latest_video_api(channel_id, uploads_playlist_id=None):
     """
-    Lấy thông tin video mới nhất của kênh trực tiếp qua YouTube Data API v3 (1 quota unit).
-    Sử dụng endpoint playlistItems().list trên playlist tải lên (UU...) với maxResults=1.
+    Lấy thông tin các video mới nhất của kênh trực tiếp qua YouTube Data API v3 (1 quota unit).
+    Sử dụng endpoint playlistItems().list trên playlist tải lên (UU...) với maxResults=AUDIT_RECENT_VIDEOS_LIMIT.
     Ưu tiên trường contentDetails.videoPublishedAt (thời điểm video thực sự công khai).
     Bảo toàn thread-isolated client và tự động xoay key khi gặp lỗi quota hoặc 10054.
     """
@@ -4895,6 +5202,7 @@ def fetch_channel_latest_video_api(channel_id, uploads_playlist_id=None):
                 "video_title": "",
                 "published_iso": "",
                 "published_utc": None,
+                "recent_videos": [],
                 "error": "Không xác định được uploads playlist của kênh",
             }
 
@@ -4902,7 +5210,7 @@ def fetch_channel_latest_video_api(channel_id, uploads_playlist_id=None):
             return yt.playlistItems().list(
                 part="snippet,contentDetails",
                 playlistId=playlist_id,
-                maxResults=1,
+                maxResults=AUDIT_RECENT_VIDEOS_LIMIT,
             ).execute()
 
         resp = execute_api_request(_call, action_desc=f"fetch_latest_video {cid}")
@@ -4915,6 +5223,7 @@ def fetch_channel_latest_video_api(channel_id, uploads_playlist_id=None):
                 "video_title": "",
                 "published_iso": "",
                 "published_utc": None,
+                "recent_videos": [],
                 "error": "Response từ YouTube API không đúng cấu trúc",
             }
 
@@ -4928,6 +5237,7 @@ def fetch_channel_latest_video_api(channel_id, uploads_playlist_id=None):
                 "video_title": "",
                 "published_iso": "",
                 "published_utc": None,
+                "recent_videos": [],
                 "error": "Kênh chưa có video công khai nào trong playlist",
             }
 
@@ -4955,8 +5265,15 @@ def fetch_channel_latest_video_api(channel_id, uploads_playlist_id=None):
                 "video_title": vtitle,
                 "published_iso": pub_iso,
                 "published_utc": None,
+                "recent_videos": [],
                 "error": "Không trích xuất được timestamp xuất bản hợp lệ từ video",
             }
+
+        recent_videos: List[Dict[str, Any]] = []
+        for entry in items[:AUDIT_RECENT_VIDEOS_LIMIT]:
+            parsed = _extract_playlist_item_info(entry)
+            if parsed is not None:
+                recent_videos.append(parsed)
 
         return {
             "channel_id": cid,
@@ -4966,6 +5283,7 @@ def fetch_channel_latest_video_api(channel_id, uploads_playlist_id=None):
             "video_title": vtitle,
             "published_iso": pub_iso,
             "published_utc": pub_utc,
+            "recent_videos": recent_videos,
             "error": "",
         }
     except Exception as e:
@@ -4979,6 +5297,7 @@ def fetch_channel_latest_video_api(channel_id, uploads_playlist_id=None):
             "video_title": "",
             "published_iso": "",
             "published_utc": None,
+            "recent_videos": [],
             "error": err_msg,
         }
 
@@ -5005,10 +5324,16 @@ def format_time_ago(seconds: Optional[float]) -> str:
     return f"{months} tháng trước"
 
 
-def evaluate_channel_activity(meta: dict, now_utc: Optional[float] = None, threshold_hours: float = 48.0) -> dict:
+def evaluate_channel_activity(
+    meta: dict,
+    now_utc: Optional[float] = None,
+    threshold_hours: float = 48.0,
+    max_video_seconds: Optional[float] = None,
+) -> dict:
     """
-    Đánh giá độ tích cực ra video của một kênh dựa trên dữ liệu quan sát.
-    - Phân loại: "IN_THRESHOLD" (bình thường), "EXCEEDED_THRESHOLD" (quá hạn), "NO_DATA" (chưa có mốc thời gian).
+    Đánh giá độ tích cực ra video và mức độ đạt chuẩn đăng tải của một kênh dựa trên dữ liệu quan sát.
+    - Phân loại ra video: "IN_THRESHOLD" (bình thường), "EXCEEDED_THRESHOLD" (quá hạn), "NO_DATA" (chưa có mốc thời gian).
+    - Phân loại chuẩn đăng tải: "ELIGIBLE_IN_THRESHOLD", "INELIGIBLE_EXCEEDED", "NO_DURATION_DATA".
     - Ngưỡng threshold_hours mặc định 48.0 giờ.
     - Nhận biết kênh mới thêm (0 <= now_utc - added_epoch < threshold_seconds) để tránh cảnh báo nhầm.
     """
@@ -5085,6 +5410,112 @@ def evaluate_channel_activity(meta: dict, now_utc: Optional[float] = None, thres
         if 0.0 <= added_age < threshold_seconds:
             is_recently_added = True
 
+    # Đánh giá chuẩn đăng tải dựa trên các video gần nhất đã quét thời lượng
+    if max_video_seconds is None:
+        max_sec = float(get_max_video_seconds())
+    else:
+        try:
+            max_sec = max(0.0, float(max_video_seconds))
+        except (ValueError, TypeError):
+            max_sec = float(get_max_video_seconds())
+
+    process_short = bool(meta.get("process_short", True))
+    raw_short_min = meta.get("short_min_duration")
+    if raw_short_min is None or isinstance(raw_short_min, bool):
+        short_min = get_default_short_min_duration()
+    else:
+        try:
+            short_min = float(raw_short_min)
+            if not math.isfinite(short_min) or short_min < 1.0 or short_min >= SHORT_SLOW_MAX_DURATION:
+                short_min = get_default_short_min_duration()
+        except (ValueError, TypeError):
+            short_min = get_default_short_min_duration()
+
+    raw_recent = meta.get("recent_observed_videos") or []
+    sanitized_recent = _sanitize_recent_observed_videos(raw_recent)
+    sorted_recent = sorted(
+        sanitized_recent,
+        key=lambda v: float(v.get("published_utc") or 0.0),
+        reverse=True,
+    )
+    probed_recent = [
+        v for v in sorted_recent
+        if bool(v.get("is_live_or_upcoming")) or v.get("duration_seconds") is not None
+    ]
+
+    compliance_category = "NO_DURATION_DATA"
+    compliance_display = "Chưa có video" if category == "NO_DATA" else "Chưa quét thời lượng"
+    has_recent_ineligible_only = False
+    latest_eligible_video_id = ""
+    latest_eligible_pub_utc = None
+    latest_eligible_duration = None
+    ineligible_recent_count = 0
+    ineligible_reason_summary = ""
+
+    if probed_recent:
+        evaluated_entries = []
+        for entry in probed_recent:
+            ok, reason_code, _reason_label = evaluate_video_upload_eligibility(
+                entry, process_short, short_min, max_sec
+            )
+            e_pub = entry.get("published_utc")
+            evaluated_entries.append((entry, ok, reason_code, e_pub))
+            if ok is True and latest_eligible_pub_utc is None and e_pub is not None:
+                latest_eligible_video_id = entry.get("video_id") or ""
+                latest_eligible_pub_utc = float(e_pub)
+                latest_eligible_duration = entry.get("duration_seconds")
+
+        ineligible_in_window = [
+            (entry, reason_code)
+            for entry, ok, reason_code, e_pub in evaluated_entries
+            if ok is False and e_pub is not None and max(0.0, now_utc - float(e_pub)) <= threshold_seconds
+        ]
+        ineligible_all = [
+            (entry, reason_code)
+            for entry, ok, reason_code, _e_pub in evaluated_entries
+            if ok is False
+        ]
+        ineligible_recent_count = len(ineligible_in_window)
+
+        reason_source = ineligible_in_window if ineligible_in_window else ineligible_all
+        if reason_source:
+            counts_by_code: Dict[str, int] = {}
+            for _entry, rcode in reason_source:
+                counts_by_code[rcode] = counts_by_code.get(rcode, 0) + 1
+            reason_parts: List[str] = []
+            max_min_lbl = max(1, int(round(max_sec / 60.0))) if max_sec > 0.0 else 0
+            if counts_by_code.get("TOO_SHORT"):
+                reason_parts.append(f"{counts_by_code['TOO_SHORT']} quá ngắn (<{short_min:g}s)")
+            if counts_by_code.get("TOO_LONG"):
+                reason_parts.append(f"{counts_by_code['TOO_LONG']} quá dài (>{max_min_lbl}p)")
+            live_cnt = counts_by_code.get("LIVE_OR_UPCOMING", 0) + counts_by_code.get("ZERO_DURATION", 0)
+            if live_cnt:
+                reason_parts.append(f"{live_cnt} Live/0s")
+            ineligible_reason_summary = ", ".join(reason_parts)
+
+        if latest_eligible_pub_utc is not None and max(0.0, now_utc - latest_eligible_pub_utc) <= threshold_seconds:
+            elig_age = max(0.0, now_utc - latest_eligible_pub_utc)
+            compliance_category = "ELIGIBLE_IN_THRESHOLD"
+            compliance_display = f"🟢 {format_time_ago(elig_age)} ({format_duration_compact(latest_eligible_duration)})"
+            has_recent_ineligible_only = False
+        else:
+            compliance_category = "INELIGIBLE_EXCEEDED"
+            has_recent_ineligible_only = (category == "IN_THRESHOLD")
+            if latest_eligible_pub_utc is not None:
+                elig_age = max(0.0, now_utc - latest_eligible_pub_utc)
+                if has_recent_ineligible_only and ineligible_reason_summary:
+                    compliance_display = (
+                        f"⚠ Quá {threshold_hours_val:g}h chuẩn ({format_time_ago(elig_age)}) — {ineligible_reason_summary}"
+                    )
+                else:
+                    compliance_display = (
+                        f"⚠ Quá {threshold_hours_val:g}h ({format_time_ago(elig_age)}, "
+                        f"{format_duration_compact(latest_eligible_duration)})"
+                    )
+            else:
+                suffix = f" — {ineligible_reason_summary}" if ineligible_reason_summary else ""
+                compliance_display = f"⚠ 0/{len(probed_recent)} đạt chuẩn{suffix}"
+
     return {
         "channel_id": meta.get("channel_id") or "",
         "title": meta.get("title") or meta.get("channel_id") or "",
@@ -5103,6 +5534,14 @@ def evaluate_channel_activity(meta: dict, now_utc: Optional[float] = None, thres
         "audit_error": meta.get("last_api_audit_error") or "",
         "last_api_audit_at": meta.get("last_api_audit_at"),
         "last_api_audit_success_at": meta.get("last_api_audit_success_at"),
+        "compliance_category": compliance_category,
+        "compliance_display": compliance_display,
+        "has_recent_ineligible_only": has_recent_ineligible_only,
+        "latest_eligible_video_id": latest_eligible_video_id,
+        "latest_eligible_pub_utc": latest_eligible_pub_utc,
+        "latest_eligible_duration": latest_eligible_duration,
+        "ineligible_recent_count": ineligible_recent_count,
+        "ineligible_reason_summary": ineligible_reason_summary,
     }
 
 
@@ -5266,6 +5705,7 @@ def audit_channels_activity_data_api(
                     res["last_api_audit_success_at"] = prior_success_at
 
                 if st == "OK":
+                    recent_kw = {"recent_videos": res.get("recent_videos")} if "recent_videos" in res else {}
                     channels_store.update_observed_audit(
                         target_cid,
                         video_id=res.get("video_id", ""),
@@ -5274,6 +5714,7 @@ def audit_channels_activity_data_api(
                         status="OK",
                         error="",
                         audit_time=audit_time,
+                        **recent_kw,
                     )
                     ok_count += 1
                 elif st == "EMPTY":
@@ -5321,6 +5762,14 @@ def audit_channels_activity_data_api(
                     "audit_error": str(proc_err),
                     "last_api_audit_at": audit_time,
                     "last_api_audit_success_at": prior_success_fallback,
+                    "compliance_category": "NO_DURATION_DATA",
+                    "compliance_display": "Lỗi nội bộ",
+                    "has_recent_ineligible_only": False,
+                    "latest_eligible_video_id": "",
+                    "latest_eligible_pub_utc": None,
+                    "latest_eligible_duration": None,
+                    "ineligible_recent_count": 0,
+                    "ineligible_reason_summary": "",
                 }
 
             results.append(res)
@@ -5343,6 +5792,63 @@ def audit_channels_activity_data_api(
                 executor.shutdown(wait=False)
         else:
             executor.shutdown(wait=True)
+
+    # Phase 2: Batch-fetch durations for collected recent videos (when not cancelled)
+    if not is_cancelled:
+        ids_to_probe: List[str] = []
+        ok_results_to_enrich: List[dict] = []
+        for res_item in results:
+            if res_item.get("status") != "OK":
+                continue
+            r_list = res_item.get("recent_videos")
+            if not isinstance(r_list, list) or not r_list:
+                continue
+            needs_probe = any(
+                v.get("video_id") and v.get("duration_seconds") is None and not v.get("is_live_or_upcoming")
+                for v in r_list
+                if isinstance(v, dict)
+            )
+            if needs_probe:
+                ok_results_to_enrich.append(res_item)
+                for v in r_list:
+                    if isinstance(v, dict) and v.get("video_id"):
+                        ids_to_probe.append(str(v["video_id"]))
+
+        if ids_to_probe:
+            duration_map = fetch_videos_durations_api(ids_to_probe, cancellation_event=cancellation_event)
+            if duration_map:
+                for res_item in ok_results_to_enrich:
+                    target_cid = res_item.get("channel_id") or ""
+                    enriched_recent: List[Dict[str, Any]] = []
+                    for v in (res_item.get("recent_videos") or []):
+                        if not isinstance(v, dict):
+                            continue
+                        v_copy = dict(v)
+                        vid_key = str(v_copy.get("video_id") or "").strip()
+                        if vid_key and vid_key in duration_map:
+                            d_info = duration_map[vid_key]
+                            v_copy["duration_seconds"] = d_info.get("duration_seconds")
+                            v_copy["is_live_or_upcoming"] = bool(d_info.get("is_live_or_upcoming", False))
+                        enriched_recent.append(v_copy)
+                    res_item["recent_videos"] = enriched_recent
+                    try:
+                        channels_store.update_observed_audit(
+                            target_cid,
+                            video_id=res_item.get("video_id", ""),
+                            video_title=res_item.get("video_title", ""),
+                            pub_utc=res_item.get("published_utc"),
+                            status="OK",
+                            error="",
+                            audit_time=audit_time,
+                            recent_videos=enriched_recent,
+                        )
+                        channel_meta = channels_store.get_meta(target_cid) or {}
+                        res_item["evaluation"] = evaluate_channel_activity(
+                            dict(channel_meta, channel_id=target_cid),
+                            now_utc=audit_time,
+                        )
+                    except Exception as enrich_err:
+                        log(f"[Audit] Lỗi cập nhật thời lượng kênh {target_cid}: {enrich_err}")
 
     try:
         channels_store.save_now()

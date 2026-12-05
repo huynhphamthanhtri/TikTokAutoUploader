@@ -92,7 +92,7 @@ class TestYouTubeUIContract(unittest.TestCase):
         self.assertIn("🌐 Mở kênh trên YouTube", menu_labels)
         self.assertIn("📁 Mở thư mục lưu video", menu_labels)
         self.assertIn("⚡ Bật/Tắt theo dõi kênh", menu_labels)
-        self.assertIn("✂️ Bật/Tắt điều chỉnh 40-60s", menu_labels)
+        self.assertIn("✂️ Bật/Tắt xử lý Shorts", menu_labels)
         self.assertIn("🔄 Đổi Profile đích...", menu_labels)
         self.assertIn("🗑️ Xóa kênh khỏi danh sách", menu_labels)
 

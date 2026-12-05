@@ -44,15 +44,19 @@ class CheckInfoResult:
     identity_source: str = "none"  # "studio" | "setting" | "none"
     checked_at: str = ""
     error: Optional[str] = None
+    analytics: Dict[str, Any] = field(default_factory=dict)
 
     def to_tiktok_account_dict(self) -> Dict[str, Any]:
         """Format thành JSON lưu trữ profiles.db / config."""
-        return {
+        out = {
             "user": self.user,
             "stats": self.stats,
             "auth_state": self.auth_state,
             "last_error": self.error,
         }
+        if self.analytics:
+            out["analytics"] = self.analytics
+        return out
 
 
 def parse_studio_user_response(data: Any) -> Optional[Dict[str, Any]]:

@@ -15,7 +15,7 @@ PUBLIC_ITEM_LIST_URL = "https://www.tiktok.com/api/post/item_list/"
 ANALYTICS_REFERER = "https://www.tiktok.com/creator-center/analytics"
 ITEM_LIST_PAGE_SIZE = 35
 ITEM_LIST_MAX_PAGES = 100
-RAW_VIEW_SOURCES = {"STUDIO_ITEM_LIST", "BROWSER_STUDIO_ITEM_LIST"}
+RAW_VIEW_SOURCES = {"STUDIO_ITEM_LIST", "BROWSER_STUDIO_ITEM_LIST", "HTTP_STUDIO_ANALYTICS"}
 
 
 def _as_non_negative_int(value: Any) -> Optional[int]:
@@ -48,11 +48,28 @@ class TikTokAnalyticsClient(TikTokMonetizationClient):
             "primary_state": "NOT_ATTEMPTED",
             "fallback_state": "NOT_ATTEMPTED",
             "follower_count": None,
+            "following_count": None,
             "views_30d": None,
+            "views_28d": None,
+            "views_7d": None,
+            "views_60d": None,
+            "views_365d": None,
+            "total_views": None,
+            "total_views_videos": None,
+            "total_views_source": "none",
+            "total_views_truncated": False,
+            "total_views_cache": None,
             "likes_30d": None,
             "comments_30d": None,
             "shares_30d": None,
             "videos_30d": None,
+            "video_count": None,
+            "video_count_total": None,
+            "uid": "",
+            "unique_id": "",
+            "nickname": "",
+            "region": "",
+            "is_private": None,
             "avg_daily_views": None,
             "fyp_views": None,
             "fyp_percent": None,
@@ -87,6 +104,96 @@ class TikTokAnalyticsClient(TikTokMonetizationClient):
         headers = self._get_headers()
         headers["Referer"] = referer
         return headers
+
+    def _fetch_http_primary(self, result: Dict[str, Any]) -> bool:
+        """Lấy ID, Follow, Views 30D (chính xác 30 ngày) và Tổng Views qua HTTP Studio API (không mở browser)."""
+        try:
+            from check_features.services.studio_metrics_client import TikTokStudioMetricsClient
+        except Exception:
+            return False
+
+        client = TikTokStudioMetricsClient(self.profile_name, self.config)
+        if not client.has_sessionid():
+            return False
+
+        try:
+            metrics = client.fetch_metrics(
+                include_totals=True,
+                cached_total_views=self.config.get("total_views_cache"),
+            )
+        except Exception:
+            return False
+
+        if metrics.get("auth_state") == "EXPIRED":
+            result.update(
+                primary_state="LOGIN_REQUIRED",
+                error_code="STUDIO_SESSION_EXPIRED",
+                error_message="Session Studio hết hạn; mở Chrome để đăng nhập lại.",
+            )
+            return False
+
+        if metrics.get("uid"):
+            result["uid"] = metrics["uid"]
+        if metrics.get("unique_id"):
+            result["unique_id"] = metrics["unique_id"]
+        if metrics.get("nickname"):
+            result["nickname"] = metrics["nickname"]
+        if metrics.get("region"):
+            result["region"] = metrics["region"]
+        if metrics.get("is_private") is not None:
+            result["is_private"] = metrics["is_private"]
+
+        follower_val = _as_non_negative_int(metrics.get("follower_count"))
+        follower_ok = follower_val is not None
+        if follower_ok:
+            result["follower_count"] = follower_val
+            result["following_count"] = _as_non_negative_int(metrics.get("following_count"))
+            result["follower_state"] = "SUCCESS"
+
+        for field in (
+            "views_28d", "views_7d", "views_60d", "views_365d",
+            "total_views", "total_views_videos", "video_count", "video_count_total",
+        ):
+            val = _as_non_negative_int(metrics.get(field))
+            if val is not None:
+                result[field] = val
+
+        if metrics.get("total_views_source"):
+            result["total_views_source"] = metrics["total_views_source"]
+        result["total_views_truncated"] = bool(metrics.get("total_views_truncated"))
+        if metrics.get("total_views_cache") is not None:
+            result["total_views_cache"] = metrics["total_views_cache"]
+
+        views_30d = _as_non_negative_int(metrics.get("views_30d"))
+        if views_30d is None:
+            return False
+
+        likes = _as_non_negative_int(metrics.get("likes_30d")) or 0
+        comments = _as_non_negative_int(metrics.get("comments_30d")) or 0
+        shares = _as_non_negative_int(metrics.get("shares_30d")) or 0
+        engagements = likes + comments + shares
+        result.update(
+            primary_state="SUCCESS",
+            views_state="SUCCESS",
+            views_30d=views_30d,
+            videos_30d=_as_non_negative_int(metrics.get("video_count")) or 0,
+            likes_30d=likes,
+            comments_30d=comments,
+            shares_30d=shares,
+            avg_daily_views=round(views_30d / 30),
+            engagement_rate=round(engagements * 100 / views_30d, 2) if views_30d else 0.0,
+            days_count=30,
+            calculation_source="HTTP_STUDIO_ANALYTICS",
+            auth_source="HTTP_COOKIE_SQLITE",
+            source={
+                "followers": "studio_http" if follower_ok else "public_profile",
+                "views": "studio_http_analytics",
+                "total_views": metrics.get("total_views_source") or "none",
+            },
+            error_code="",
+            error_message="",
+        )
+        return True
 
     def _fetch_primary(self, result: Dict[str, Any]) -> bool:
         from browser_patchright_glue import (
@@ -314,7 +421,8 @@ class TikTokAnalyticsClient(TikTokMonetizationClient):
 
     def fetch_analytics(self) -> Dict[str, Any]:
         result = self._base_result()
-        primary_success = self._fetch_primary(result)
+        http_success = self._fetch_http_primary(result)
+        primary_success = http_success or self._fetch_primary(result)
         if result.get("follower_state") != "SUCCESS":
             sec_uid = self._fetch_public_profile(result)
         else:

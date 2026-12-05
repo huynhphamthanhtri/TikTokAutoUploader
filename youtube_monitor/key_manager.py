@@ -16,8 +16,23 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
+build = None
+HttpError = None
+
+
+def _get_google_build():
+    global build
+    if build is None:
+        from googleapiclient.discovery import build as _build
+        build = _build
+    return build
+
+
+def _is_google_http_error(exc: BaseException) -> bool:
+    if HttpError is not None:
+        return isinstance(exc, HttpError)
+    cls = type(exc)
+    return cls.__name__ == "HttpError" and "googleapiclient" in (getattr(cls, "__module__", "") or "")
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +48,7 @@ def _redact_key(msg: str, key: Optional[str] = None) -> str:
     return msg
 
 
-def _parse_google_http_error(exc: HttpError) -> Tuple[int, str, List[str], List[str]]:
+def _parse_google_http_error(exc: Any) -> Tuple[int, str, List[str], List[str]]:
     """Phân tích phòng thủ payload lỗi của Google HttpError.
 
     Trả về:
@@ -230,7 +245,7 @@ class ApiKeyManager:
         if client is not None:
             return client
 
-        client = build("youtube", "v3", developerKey=chosen_key, cache_discovery=False)
+        client = _get_google_build()("youtube", "v3", developerKey=chosen_key, cache_discovery=False)
         cache[chosen_key] = client
         with self._lock:
             self._client_cache[chosen_key] = client
@@ -247,7 +262,7 @@ class ApiKeyManager:
             now = time.time()
             info.consecutive_errors += 1
 
-            if isinstance(exc, HttpError):
+            if _is_google_http_error(exc):
                 status_code, primary_reason, all_reasons, all_messages = _parse_google_http_error(exc)
 
                 is_invalid_key = (
@@ -393,26 +408,27 @@ class ApiKeyManager:
                         self.handle_api_error(chosen_key, net_err)
                         break
 
-                except HttpError as http_err:
-                    last_error = http_err
-                    err_type = self.handle_api_error(chosen_key, http_err)
-                    if err_type in ("QUOTA_EXCEEDED", "RATE_LIMITED", "INVALID", "DISABLED"):
-                        logger.warning(
-                            f"[ApiKeyManager] Key ...{chosen_key[-4:]} bị {err_type} khi {action_desc}. "
-                            f"Đang tự động xoay sang key kế tiếp trong pool..."
-                        )
-                        break
-                    elif err_type == "SERVER_ERROR":
-                        if network_retries_left > 0:
-                            network_retries_left -= 1
-                            time.sleep(0.5)
-                            continue
-                        break
-                    else:
-                        # BadRequest (400) hoặc lỗi caller: ném ngay lập tức, không xoay key mù quáng
-                        raise
-
                 except Exception as unk_err:
+                    if _is_google_http_error(unk_err):
+                        http_err = unk_err
+                        last_error = http_err
+                        err_type = self.handle_api_error(chosen_key, http_err)
+                        if err_type in ("QUOTA_EXCEEDED", "RATE_LIMITED", "INVALID", "DISABLED"):
+                            logger.warning(
+                                f"[ApiKeyManager] Key ...{chosen_key[-4:]} bị {err_type} khi {action_desc}. "
+                                f"Đang tự động xoay sang key kế tiếp trong pool..."
+                            )
+                            break
+                        elif err_type == "SERVER_ERROR":
+                            if network_retries_left > 0:
+                                network_retries_left -= 1
+                                time.sleep(0.5)
+                                continue
+                            break
+                        else:
+                            # BadRequest (400) hoặc lỗi caller: ném ngay lập tức, không xoay key mù quáng
+                            raise
+
                     last_error = unk_err
                     err_str = str(unk_err).lower()
                     if any(term in err_str for term in ("10054", "connection aborted", "forcibly closed", "reset by peer")):
@@ -435,7 +451,7 @@ class ApiKeyManager:
         if not key:
             return False, "Key rỗng"
         try:
-            yt = build("youtube", "v3", developerKey=key, cache_discovery=False)
+            yt = _get_google_build()("youtube", "v3", developerKey=key, cache_discovery=False)
             yt.channels().list(part="id", id="UC_x5XG1OV2P6uZZ5FSM9Ttw").execute()
             with self._lock:
                 if key in self._keys_map:
@@ -443,7 +459,9 @@ class ApiKeyManager:
                     self._keys_map[key].last_error_message = ""
                     self._keys_map[key].consecutive_errors = 0
             return True, "API Key hợp lệ và hoạt động tốt."
-        except HttpError as e:
+        except Exception as e:
+            if not _is_google_http_error(e):
+                return False, f"Lỗi kiểm tra key: {e}"
             status_code, primary_reason, all_reasons, all_messages = _parse_google_http_error(e)
             if status_code == 403 and any(r in ("quotaExceeded", "dailyLimitExceeded") for r in all_reasons):
                 with self._lock:

@@ -516,6 +516,32 @@ def build_inspection_result(profile_name, fetched, *, checked_at="", sources=())
     if not reward_ok:
         warnings.append("reward_analytics trả lỗi/không có dữ liệu; bỏ qua số liệu kiếm tiền")
 
+    analytics_info = AnalyticsInfo()
+    raw_analytics = to_plain(fetched.get("analytics")) if isinstance(fetched.get("analytics"), Mapping) else {}
+    raw_insights = to_plain(fetched.get("/tiktok/v1/analytics/insights/")) if isinstance(fetched.get("/tiktok/v1/analytics/insights/"), Mapping) else {}
+    if raw_analytics:
+        analytics_info = AnalyticsInfo(
+            total_views=raw_analytics.get("total_views") if raw_analytics.get("total_views") is not None else raw_analytics.get("views_365d"),
+            views_30d=raw_analytics.get("views_30d"),
+            followers_30d=raw_analytics.get("followers_30d"),
+            profile_views_30d=raw_analytics.get("profile_views_30d"),
+            likes_30d=raw_analytics.get("likes_30d"),
+            videos_30d=raw_analytics.get("videos_30d"),
+            partial=bool(raw_analytics.get("partial", False)),
+        )
+    elif raw_insights:
+        try:
+            from check_features.services.studio_metrics_client import parse_analytics_insights, compute_total_views_option_a
+            parsed_ins = parse_analytics_insights(raw_insights)
+            tot_val, _ = compute_total_views_option_a(None, parsed_ins.get("views_365d"))
+            analytics_info = AnalyticsInfo(
+                total_views=tot_val,
+                views_30d=parsed_ins.get("views_30d"),
+                likes_30d=parsed_ins.get("likes_30d"),
+            )
+        except Exception:
+            pass
+
     capability_specs = (
         ("/tiktok/v1/creator/incentives/analytics/dashboard_overview", adapt_dashboard),
         ("/webcast/api/money/creator_earnings/v1/payout_summary", adapt_balance),
@@ -571,6 +597,7 @@ def build_inspection_result(profile_name, fetched, *, checked_at="", sources=())
         state=state,
         checked_at=checked_at,
         identity=identity,
+        analytics=analytics_info,
         monetization=monetization,
         capabilities=AccountCapabilities(tuple(capability_results)),
         sources=tuple(endpoint_records),

@@ -24,11 +24,6 @@ from ui_components import (
     SummaryCard,
     UIThemeTokens,
 )
-from ui_guide import build_guide_workspace
-from ui_statistics import build_statistics_workspace
-from youtube_monitor.activity_view import ActivityLogView
-from youtube_monitor.batch_view import BatchDownloadView
-from youtube_monitor.ui import YouTubeMonitorView
 
 
 TABLE_PRESETS = {
@@ -1026,21 +1021,28 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     widgets["pagination_btn_last"] = btn_last
 
     # --------------------------------------------------------------------------
-    # WORKSPACE SCHEDULE: AUTO SCHEDULE WORKSPACE (LỊCH ĐĂNG TỰ ĐỘNG)
+    # WORKSPACE SCHEDULE: AUTO SCHEDULE WORKSPACE (LAZY-BUILT ON FIRST VISIT)
     # --------------------------------------------------------------------------
     schedule_workspace = ctk.CTkFrame(workspace_container, fg_color="transparent")
     schedule_workspace.grid(row=0, column=0, sticky="nsew")
     schedule_workspace.grid_remove()
     schedule_workspace.grid_rowconfigure(0, weight=1)
     schedule_workspace.grid_columnconfigure(0, weight=1)
+    widgets["schedule_view"] = None
 
-    if "schedule_view_builder" in handlers and callable(handlers["schedule_view_builder"]):
-        schedule_view = handlers["schedule_view_builder"](schedule_workspace)
-        schedule_view.pack(fill="both", expand=True)
-        widgets["schedule_view"] = schedule_view
+    def _ensure_schedule_view():
+        existing = widgets.get("schedule_view")
+        if existing is not None:
+            return existing
+        if "schedule_view_builder" in handlers and callable(handlers["schedule_view_builder"]):
+            view = handlers["schedule_view_builder"](schedule_workspace)
+            view.pack(fill="both", expand=True)
+            widgets["schedule_view"] = view
+            return view
+        return None
 
     # --------------------------------------------------------------------------
-    # WORKSPACE 2: YOUTUBE STUDIO (UNIFIED WORKSPACE WITH 3 SUB-TABS)
+    # WORKSPACE 2: YOUTUBE STUDIO (UNIFIED WORKSPACE WITH LAZY SUB-TABS)
     # --------------------------------------------------------------------------
     youtube_workspace = ctk.CTkFrame(workspace_container, fg_color="transparent")
     youtube_workspace.grid(row=0, column=0, sticky="nsew")
@@ -1057,6 +1059,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
         ("monitor", "📡 Giám Sát Tự Động"),
         ("batch", "📦 Tải Hàng Loạt"),
         ("history", "📜 Lịch Sử Video"),
+        ("api_polling", "⚡ API & Quét Video"),
     ]
 
     # Sub-tab Content Container
@@ -1065,47 +1068,63 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     yt_content_container.grid_rowconfigure(0, weight=1)
     yt_content_container.grid_columnconfigure(0, weight=1)
 
-    # Sub-tab 1: Monitor View
     subtab_monitor_frame = ctk.CTkFrame(yt_content_container, fg_color="transparent")
     subtab_monitor_frame.grid(row=0, column=0, sticky="nsew")
-    youtube_monitor_view = YouTubeMonitorView(subtab_monitor_frame, handlers.get('youtube_monitor', {}))
-    youtube_monitor_view.pack(fill="both", expand=True)
-    widgets["youtube_monitor_view"] = youtube_monitor_view
 
-    # Sub-tab 2: Batch View
     subtab_batch_frame = ctk.CTkFrame(yt_content_container, fg_color="transparent")
     subtab_batch_frame.grid(row=0, column=0, sticky="nsew")
     subtab_batch_frame.grid_remove()
-    batch_download_view = BatchDownloadView(subtab_batch_frame, handlers.get('youtube_monitor', {}))
-    batch_download_view.pack(fill="both", expand=True)
-    widgets["batch_download_view"] = batch_download_view
 
-    # Sub-tab 3: History View
     subtab_history_frame = ctk.CTkFrame(yt_content_container, fg_color="transparent")
     subtab_history_frame.grid(row=0, column=0, sticky="nsew")
     subtab_history_frame.grid_remove()
-    activity_view = ActivityLogView(subtab_history_frame, handlers.get('activity', {}))
-    activity_view.pack(fill="both", expand=True)
-    widgets["activity_view"] = activity_view
 
-    from youtube_monitor.polling_ui import ApiPollingView
     subtab_api_frame = ctk.CTkFrame(yt_content_container, fg_color="transparent")
     subtab_api_frame.grid(row=0, column=0, sticky="nsew")
     subtab_api_frame.grid_remove()
-    api_polling_view = ApiPollingView(subtab_api_frame)
-    api_polling_view.pack(fill="both", expand=True)
-    widgets["api_polling_view"] = api_polling_view
-    yt_subtabs.append(("api_polling", "⚡ API & Quét Video"))
+
+    widgets["youtube_monitor_view"] = None
+    widgets["batch_download_view"] = None
+    widgets["activity_view"] = None
+    widgets["api_polling_view"] = None
+
     yt_subtab_frames = {
         "api_polling": subtab_api_frame,
         "monitor": subtab_monitor_frame,
         "batch": subtab_batch_frame,
         "history": subtab_history_frame,
     }
+    _active_yt_subtab = ["monitor"]
+
+    def _ensure_youtube_subtab(subtab_key: str) -> None:
+        if subtab_key == "monitor" and widgets.get("youtube_monitor_view") is None:
+            from youtube_monitor.ui import YouTubeMonitorView
+            yt_handlers = dict(handlers.get('youtube_monitor', {}))
+            yt_handlers["open_api_polling"] = lambda: _switch_youtube_subtab("api_polling")
+            view = YouTubeMonitorView(subtab_monitor_frame, yt_handlers)
+            view.pack(fill="both", expand=True)
+            widgets["youtube_monitor_view"] = view
+        elif subtab_key == "batch" and widgets.get("batch_download_view") is None:
+            from youtube_monitor.batch_view import BatchDownloadView
+            view = BatchDownloadView(subtab_batch_frame, handlers.get('youtube_monitor', {}))
+            view.pack(fill="both", expand=True)
+            widgets["batch_download_view"] = view
+        elif subtab_key == "history" and widgets.get("activity_view") is None:
+            from youtube_monitor.activity_view import ActivityLogView
+            view = ActivityLogView(subtab_history_frame, handlers.get('activity', {}))
+            view.pack(fill="both", expand=True)
+            widgets["activity_view"] = view
+        elif subtab_key == "api_polling" and widgets.get("api_polling_view") is None:
+            from youtube_monitor.polling_ui import ApiPollingView
+            view = ApiPollingView(subtab_api_frame)
+            view.pack(fill="both", expand=True)
+            widgets["api_polling_view"] = view
 
     def _switch_youtube_subtab(subtab_key: str) -> None:
         if subtab_key not in yt_subtab_frames:
             subtab_key = "monitor"
+        _active_yt_subtab[0] = subtab_key
+        _ensure_youtube_subtab(subtab_key)
         for key, frame in yt_subtab_frames.items():
             btn = yt_subtab_buttons.get(key)
             if key == subtab_key:
@@ -1133,8 +1152,6 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
         yt_subtab_buttons[key] = btn
 
     widgets["switch_youtube_subtab"] = _switch_youtube_subtab
-    youtube_monitor_view.handlers = dict(youtube_monitor_view.handlers)
-    youtube_monitor_view.handlers["open_api_polling"] = lambda: _switch_youtube_subtab("api_polling")
 
     # --------------------------------------------------------------------------
     # WORKSPACE 5: MONETIZATION WORKSPACE
@@ -1386,13 +1403,49 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
         "watchdog": (dedup_workspace, btn_nav_dedup),
     }
 
+    widgets["guide_view"] = None
+    widgets["stats_view"] = None
+    widgets["dedup_view"] = None
+
+    def _ensure_guide_view():
+        existing = widgets.get("guide_view")
+        if existing is not None:
+            return existing
+        from ui_guide import build_guide_workspace
+        gv = build_guide_workspace(guide_workspace, on_navigate=switch_workspace)
+        gv.pack(fill="both", expand=True, padx=6, pady=6)
+        widgets["guide_view"] = gv
+        return gv
+
+    def _ensure_stats_view():
+        existing = widgets.get("stats_view")
+        if existing is not None:
+            return existing
+        from ui_statistics import build_statistics_workspace
+        sv = build_statistics_workspace(stats_workspace, state, handlers)
+        sv.pack(fill="both", expand=True, padx=6, pady=6)
+        widgets["stats_view"] = sv
+        return sv
+
+    def _ensure_dedup_view():
+        existing = widgets.get("dedup_view")
+        if existing is not None:
+            return existing
+        if "dedup_view_builder" in handlers and callable(handlers["dedup_view_builder"]):
+            dv = handlers["dedup_view_builder"](dedup_workspace)
+            dv.pack(fill="both", expand=True, padx=6, pady=6)
+            widgets["dedup_view"] = dv
+            return dv
+        return None
+
     def switch_workspace(target_name: str) -> None:
-        # Route subtabs if needed
+        # Route & lazy-build subviews on demand
         if target_name in ("schedule", "scheduler", "auto_schedule"):
             target_key = "schedule"
-            if "schedule_view" in widgets and hasattr(widgets["schedule_view"], "_refresh_data"):
+            sv = _ensure_schedule_view()
+            if sv is not None and hasattr(sv, "_refresh_data"):
                 try:
-                    widgets["schedule_view"]._refresh_data()
+                    sv._refresh_data()
                 except Exception:
                     pass
         elif target_name in ("youtube", "monitor"):
@@ -1405,18 +1458,24 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
             _switch_youtube_subtab("history")
             target_key = "youtube"
         elif target_name == "youtube_studio":
+            _ensure_youtube_subtab(_active_yt_subtab[0])
             target_key = "youtube"
         elif target_name in ("stats", "statistics", "analytics"):
             target_key = "statistics"
+            sv = _ensure_stats_view()
             try:
-                stats_view.reload_data(force=False)
+                sv.reload_data(force=False)
             except Exception:
                 pass
+        elif target_name == "guide":
+            target_key = "guide"
+            _ensure_guide_view()
         elif target_name in ("dedup", "watchdog"):
             target_key = "dedup"
-            if "dedup_view" in widgets and hasattr(widgets["dedup_view"], "refresh_data"):
+            dv = _ensure_dedup_view()
+            if dv is not None and hasattr(dv, "refresh_data"):
                 try:
-                    widgets["dedup_view"].refresh_data()
+                    dv.refresh_data()
                 except Exception:
                     pass
         else:
@@ -1439,22 +1498,6 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
             else:
                 ws_frame.grid_remove()
                 nav_btn.set_active(False)
-
-    # Initialize guide view with interactive navigation callback
-    guide_view = build_guide_workspace(guide_workspace, on_navigate=switch_workspace)
-    guide_view.pack(fill="both", expand=True, padx=6, pady=6)
-    widgets["guide_view"] = guide_view
-
-    # Initialize statistics workspace view
-    stats_view = build_statistics_workspace(stats_workspace, state, handlers)
-    stats_view.pack(fill="both", expand=True, padx=6, pady=6)
-    widgets["stats_view"] = stats_view
-
-    # Initialize dedup watchdog workspace view if builder provided
-    if "dedup_view_builder" in handlers and callable(handlers["dedup_view_builder"]):
-        dedup_view = handlers["dedup_view_builder"](dedup_workspace)
-        dedup_view.pack(fill="both", expand=True, padx=6, pady=6)
-        widgets["dedup_view"] = dedup_view
 
     btn_nav_profiles.configure(command=lambda: switch_workspace("profiles"))
     btn_nav_schedule.configure(command=lambda: switch_workspace("schedule"))

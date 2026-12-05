@@ -120,6 +120,7 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
         self.stat_exceeded_var = ctk.StringVar(value="⚠ Quá 48h: 0")
         self.stat_nodata_var = ctk.StringVar(value="⚪ Chưa có video: 0")
         self.stat_paused_var = ctk.StringVar(value="⏸ Tạm dừng: 0")
+        self.stat_ineligible_var = ctk.StringVar(value="🚫 Không đạt chuẩn: 0")
         self.selected_count_var = ctk.StringVar(value="Đã chọn: 0 kênh")
 
         # In-memory channels data & evaluations
@@ -317,6 +318,18 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
         )
         lbl_paused.pack(side="left", padx=(0, 8))
 
+        lbl_ineligible = ctk.CTkLabel(
+            stat_row,
+            textvariable=self.stat_ineligible_var,
+            font=UIThemeTokens.FONT_BADGE,
+            fg_color="#fff7ed",
+            text_color="#c2410c",
+            corner_radius=6,
+            padx=10,
+            pady=3,
+        )
+        lbl_ineligible.pack(side="left", padx=(0, 8))
+
         # -------------------------------------------------------------
         # 2. FILTER & TOOLBAR CARD
         # -------------------------------------------------------------
@@ -335,7 +348,7 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
         # Category Filter Segmented Button
         self.seg_filter = ctk.CTkSegmentedButton(
             filter_inner,
-            values=["Tất Cả", "⚠ Quá Ngưỡng", "🟢 Trong Ngưỡng", "⚪ Chưa Có Video", "⏸ Đang Tạm Dừng"],
+            values=["Tất Cả", "⚠ Quá Ngưỡng", "🚫 Không Đạt Chuẩn", "🟢 Trong Ngưỡng", "⚪ Chưa Có Video", "⏸ Đang Tạm Dừng"],
             font=UIThemeTokens.FONT_BUTTON,
             height=28,
             command=self._on_filter_changed,
@@ -387,7 +400,7 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
         table_card.grid_rowconfigure(0, weight=1)
         table_card.grid_columnconfigure(0, weight=1)
 
-        cols = ("select", "profile", "channel", "latest_video", "age", "status", "audit")
+        cols = ("select", "profile", "channel", "latest_video", "age", "status", "upload_ready", "audit")
         self.tree = ttk.Treeview(
             table_card,
             style="Modern.Treeview",
@@ -397,13 +410,14 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
         )
 
         cols_cfg = [
-            ("select", "Chọn", 46, "center", False),
-            ("profile", "Profile", 110, "w", False),
-            ("channel", "Kênh YouTube (Tên / ID)", 250, "w", True),
-            ("latest_video", "Video Mới Nhất", 340, "w", True),
-            ("age", "Thời Điểm Ra Video", 160, "center", False),
-            ("status", "Theo Dõi", 95, "center", False),
-            ("audit", "API Quét", 85, "center", False),
+            ("select", "Chọn", 44, "center", False),
+            ("profile", "Profile", 95, "w", False),
+            ("channel", "Kênh YouTube (Tên / ID)", 200, "w", True),
+            ("latest_video", "Video Mới Nhất", 220, "w", True),
+            ("age", "Thời Điểm Ra Video", 140, "center", False),
+            ("status", "Theo Dõi", 88, "center", False),
+            ("upload_ready", "Chuẩn Đăng Tải", 220, "w", True),
+            ("audit", "API Quét", 75, "center", False),
         ]
         for col_id, col_text, col_w, col_anchor, col_stretch in cols_cfg:
             self.tree.heading(col_id, text=col_text, anchor=col_anchor)
@@ -419,6 +433,7 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
 
         # Tag Styles
         self.tree.tag_configure("tag_exceeded", foreground="#b45309", background="#fffbeb")  # Amber/Yellow warn
+        self.tree.tag_configure("tag_ineligible", foreground="#c2410c", background="#fff7ed")  # Orange non-compliant warn
         self.tree.tag_configure("tag_in_threshold", foreground="#15803d")                     # Green normal
         self.tree.tag_configure("tag_nodata", foreground="#64748b")                           # Slate muted
         self.tree.tag_configure("tag_paused", foreground="#94a3b8")                           # Disabled muted
@@ -453,6 +468,17 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
             hover_color=UIThemeTokens.BORDER_LIGHT,
             text_color=UIThemeTokens.TEXT_PRIMARY,
             command=self._select_all_exceeded,
+        ).pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            footer_inner,
+            text="☑ Chọn Không Đạt Chuẩn",
+            font=UIThemeTokens.FONT_BUTTON,
+            height=30,
+            fg_color="#fff7ed",
+            hover_color="#fed7aa",
+            text_color="#c2410c",
+            command=self._select_all_ineligible,
         ).pack(side="left", padx=(0, 6))
 
         ctk.CTkButton(
@@ -565,6 +591,7 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
         exceeded_cnt = 0
         nodata_cnt = 0
         paused_cnt = 0
+        ineligible_cnt = 0
 
         for ch in self._channels_list:
             cid = ch.get("channel_id")
@@ -580,11 +607,15 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
             else:
                 nodata_cnt += 1
 
+            if ev.get("compliance_category") == "INELIGIBLE_EXCEEDED":
+                ineligible_cnt += 1
+
         self.stat_total_var.set(f"Tổng: {total}")
         self.stat_in_var.set(f"🟢 Trong hạn: {in_cnt}")
         self.stat_exceeded_var.set(f"⚠ Quá {th_hours:g}h: {exceeded_cnt}")
         self.stat_nodata_var.set(f"⚪ Chưa rõ: {nodata_cnt}")
         self.stat_paused_var.set(f"⏸ Tạm dừng: {paused_cnt}")
+        self.stat_ineligible_var.set(f"🚫 Không đạt chuẩn: {ineligible_cnt}")
         self.selected_count_var.set(f"Đã chọn: {len(self._selected_cids)} kênh")
 
     def _matches_current_filter(self, ch: dict, ev: dict) -> bool:
@@ -592,9 +623,12 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
         filter_cat = self.seg_filter.get()
         search_kw = (self.search_var.get() or "").strip().lower()
         cat = ev.get("category", "NO_DATA")
+        comp_cat = ev.get("compliance_category", "NO_DURATION_DATA")
         is_active = bool(ch.get("active", True))
 
         if filter_cat == "⚠ Quá Ngưỡng" and cat != "EXCEEDED_THRESHOLD":
+            return False
+        if filter_cat == "🚫 Không Đạt Chuẩn" and comp_cat != "INELIGIBLE_EXCEEDED":
             return False
         if filter_cat == "🟢 Trong Ngưỡng" and cat != "IN_THRESHOLD":
             return False
@@ -608,15 +642,60 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
             cid = str(ch.get("channel_id") or "").lower()
             prof = str(ch.get("profile_name") or "").lower()
             vtitle = str(ev.get("latest_video_title") or "").lower()
+            comp_disp = str(ev.get("compliance_display") or "").lower()
             if (
                 search_kw not in title
                 and search_kw not in cid
                 and search_kw not in prof
                 and search_kw not in vtitle
+                and search_kw not in comp_disp
             ):
                 return False
 
         return True
+
+    @staticmethod
+    def _format_row_presentation(ch: dict, ev: dict, is_selected: bool, default_audit: str = "CACHED") -> Tuple[Tuple[str, ...], str]:
+        """Compute Treeview tuple values and row tag uniformly for render and live sync."""
+        cid = ch.get("channel_id", "")
+        cat = ev.get("category", "NO_DATA")
+        comp_cat = ev.get("compliance_category", "NO_DURATION_DATA")
+        is_active = bool(ch.get("active", True))
+
+        if not is_active:
+            tag = "tag_paused"
+            status_display = "⏸ Tạm dừng"
+        elif cat == "EXCEEDED_THRESHOLD":
+            tag = "tag_exceeded"
+            status_display = "🟢 Đang chạy"
+        elif cat == "IN_THRESHOLD":
+            tag = "tag_ineligible" if comp_cat == "INELIGIBLE_EXCEEDED" else "tag_in_threshold"
+            status_display = "🟢 Đang chạy"
+        else:
+            tag = "tag_nodata"
+            status_display = "🟢 Đang chạy"
+
+        ast = ev.get("audit_status") or default_audit
+        if ast == "OK":
+            audit_display = "✓ OK"
+        elif ast == "EMPTY":
+            audit_display = "Trống"
+        elif ast == "ERROR":
+            audit_display = "⚠ Lỗi"
+        else:
+            audit_display = "Bộ nhớ đệm"
+
+        row_vals = (
+            "☑" if is_selected else "☐",
+            ch.get("profile_name") or "-",
+            f"{ch.get('title') or cid} ({cid})",
+            ev.get("latest_video_title") or "(Chưa có video)",
+            ev.get("age_display") or "Chưa có dữ liệu",
+            status_display,
+            ev.get("compliance_display") or "Chưa quét thời lượng",
+            audit_display,
+        )
+        return row_vals, tag
 
     def _render_table(self):
         """Render các hàng trong Treeview dựa trên bộ lọc danh mục và từ khóa tìm kiếm."""
@@ -637,51 +716,14 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
             if not self._matches_current_filter(ch, ev):
                 continue
 
-            cat = ev.get("category", "NO_DATA")
-            is_active = bool(ch.get("active", True))
-
-            is_sel = cid in self._selected_cids
-            sel_mark = "☑" if is_sel else "☐"
-
-            if not is_active:
-                tag = "tag_paused"
-                status_display = "⏸ Tạm dừng"
-            elif cat == "EXCEEDED_THRESHOLD":
-                tag = "tag_exceeded"
-                status_display = "🟢 Đang chạy"
-            elif cat == "IN_THRESHOLD":
-                tag = "tag_in_threshold"
-                status_display = "🟢 Đang chạy"
-            else:
-                tag = "tag_nodata"
-                status_display = "🟢 Đang chạy"
-
-            ast = ev.get("audit_status") or "CACHED"
-            if ast == "OK":
-                audit_display = "✓ OK"
-            elif ast == "EMPTY":
-                audit_display = "Trống"
-            elif ast == "ERROR":
-                audit_display = "⚠ Lỗi"
-            else:
-                audit_display = "Bộ nhớ đệm"
-
-            channel_display = f"{ch.get('title') or cid} ({cid})"
-            video_display = ev.get("latest_video_title") or "(Chưa có video)"
-
+            row_vals, tag = self._format_row_presentation(
+                ch, ev, is_selected=(cid in self._selected_cids), default_audit="CACHED"
+            )
             self.tree.insert(
                 "",
                 "end",
                 iid=cid,
-                values=(
-                    sel_mark,
-                    ch.get("profile_name") or "-",
-                    channel_display,
-                    video_display,
-                    ev.get("age_display") or "Chưa có dữ liệu",
-                    status_display,
-                    audit_display,
-                ),
+                values=row_vals,
                 tags=(tag,),
             )
 
@@ -738,12 +780,20 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
 
     def _select_all_exceeded(self):
         """Chọn tất cả kênh quá ngưỡng đang hiển thị trong bảng."""
-        count_added = 0
         for item_id in self.tree.get_children():
             ev = self._evaluations.get(item_id) or {}
             if ev.get("category") == "EXCEEDED_THRESHOLD":
                 self._selected_cids.add(item_id)
-                count_added += 1
+
+        self._render_table()
+        self.selected_count_var.set(f"Đã chọn: {len(self._selected_cids)} kênh")
+
+    def _select_all_ineligible(self):
+        """Chọn tất cả kênh đang hiển thị có trạng thái không đạt chuẩn đăng tải."""
+        for item_id in self.tree.get_children():
+            ev = self._evaluations.get(item_id) or {}
+            if ev.get("compliance_category") == "INELIGIBLE_EXCEEDED":
+                self._selected_cids.add(item_id)
 
         self._render_table()
         self.selected_count_var.set(f"Đã chọn: {len(self._selected_cids)} kênh")
@@ -980,10 +1030,13 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
                             merged_meta["latest_observed_video_id"] = ""
                             merged_meta["latest_observed_video_title"] = ""
                             merged_meta["latest_observed_pub_utc"] = None
+                            merged_meta["recent_observed_videos"] = []
                         elif res_item.get("video_id"):
                             merged_meta["latest_observed_video_id"] = res_item.get("video_id")
                             merged_meta["latest_observed_video_title"] = res_item.get("video_title", "")
                             merged_meta["latest_observed_pub_utc"] = res_item.get("published_utc")
+                            if "recent_videos" in res_item:
+                                merged_meta["recent_observed_videos"] = res_item.get("recent_videos") or []
 
                         merged_meta["last_api_audit_status"] = st
                         merged_meta["last_api_audit_error"] = res_item.get("error", "")
@@ -1043,43 +1096,8 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
                 self.tree.delete(cid)
             return
 
-        cat = ev.get("category", "NO_DATA")
-        is_active = bool(ch.get("active", True))
-
-        if not is_active:
-            tag = "tag_paused"
-            status_display = "⏸ Tạm dừng"
-        elif cat == "EXCEEDED_THRESHOLD":
-            tag = "tag_exceeded"
-            status_display = "🟢 Đang chạy"
-        elif cat == "IN_THRESHOLD":
-            tag = "tag_in_threshold"
-            status_display = "🟢 Đang chạy"
-        else:
-            tag = "tag_nodata"
-            status_display = "🟢 Đang chạy"
-
-        ast = ev.get("audit_status") or "OK"
-        if ast == "OK":
-            audit_display = "✓ OK"
-        elif ast == "EMPTY":
-            audit_display = "Trống"
-        elif ast == "ERROR":
-            audit_display = "⚠ Lỗi"
-        else:
-            audit_display = "Bộ nhớ đệm"
-
-        is_sel = cid in self._selected_cids
-        sel_mark = "☑" if is_sel else "☐"
-
-        row_vals = (
-            sel_mark,
-            ch.get("profile_name") or "-",
-            f"{ch.get('title') or cid} ({cid})",
-            ev.get("latest_video_title") or "(Chưa có video)",
-            ev.get("age_display") or "Chưa có dữ liệu",
-            status_display,
-            audit_display,
+        row_vals, tag = self._format_row_presentation(
+            ch, ev, is_selected=(cid in self._selected_cids), default_audit="OK"
         )
 
         if self.tree.exists(cid):
@@ -1122,10 +1140,21 @@ class ChannelActivityReviewDialog(ctk.CTkToplevel):
             exceeded_cnt = sum(
                 1 for ev in self._evaluations.values() if ev.get("category") == "EXCEEDED_THRESHOLD"
             )
-            if exceeded_cnt > 0:
+            recent_ineligible_cnt = sum(
+                1 for ev in self._evaluations.values() if ev.get("has_recent_ineligible_only")
+            )
+            if exceeded_cnt > 0 or recent_ineligible_cnt > 0:
+                warn_lines = []
+                if exceeded_cnt > 0:
+                    warn_lines.append(f"• {exceeded_cnt} kênh đã quá {th_hours:g} giờ không ra video nào.")
+                if recent_ineligible_cnt > 0:
+                    warn_lines.append(
+                        f"• {recent_ineligible_cnt} kênh vẫn ra video trong {th_hours:g}h nhưng chưa đạt chuẩn đăng tải (quá ngắn hoặc quá dài)."
+                    )
                 messagebox.showwarning(
-                    "Cảnh Báo Kênh Ngừng Ra Video",
-                    f"Phát hiện {exceeded_cnt} kênh đã quá {th_hours:g} giờ không ra video nào!\n\nBạn có thể nhấn nút 'Chọn Tất Cả Quá Ngưỡng' để tạm dừng hoặc xóa các kênh này.",
+                    "Cảnh Báo Kênh Ngừng Ra Video / Không Đạt Chuẩn",
+                    "\n".join(warn_lines)
+                    + "\n\nBạn có thể nhấn 'Chọn Tất Cả Quá Ngưỡng' hoặc 'Chọn Không Đạt Chuẩn' để tạm dừng hoặc xóa.",
                     parent=self,
                 )
 

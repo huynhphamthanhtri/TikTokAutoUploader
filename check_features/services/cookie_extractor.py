@@ -17,6 +17,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
@@ -31,6 +32,35 @@ DEFAULT_FALLBACK_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 )
+
+_CHROMIUM_EPOCH_OFFSET_SECONDS = 11644473600
+
+
+def _is_chromium_cookie_expired(expires_utc: Any, now_ts: Optional[float] = None) -> bool:
+    """Kiểm tra cookie Chromium có hết hạn chưa (expires_utc <= 0 là session cookie hợp lệ)."""
+    if expires_utc is None or isinstance(expires_utc, bool):
+        return False
+    try:
+        exp_int = int(expires_utc)
+    except (TypeError, ValueError):
+        return False
+    if exp_int <= 0:
+        return False
+    current_unix = time.time() if now_ts is None else float(now_ts)
+    now_chromium_us = int((current_unix + _CHROMIUM_EPOCH_OFFSET_SECONDS) * 1_000_000)
+    return exp_int < now_chromium_us
+
+
+def _tiktok_domain_priority(host_key: str) -> int:
+    """Ưu tiên domain chính www.tiktok.com / .tiktok.com lên trước .tiktokw.us / .tiktokw.eu."""
+    host = str(host_key or "").strip().lower()
+    if host in ("www.tiktok.com", ".www.tiktok.com"):
+        return 0
+    if host in (".tiktok.com", "tiktok.com"):
+        return 1
+    if host.endswith(".tiktok.com"):
+        return 2
+    return 3
 
 
 class DATA_BLOB(ctypes.Structure):
@@ -176,33 +206,68 @@ class CookieExtractor:
         return ""
 
     @classmethod
-    def extract_cookies(cls, profile_config: Dict[str, Any]) -> Tuple[bool, str, Dict[str, str], str]:
-        """
-        Trích xuất cookie TikTok trực tiếp từ SQLite Cookies của profile mà KHÔNG mở trình duyệt.
-        Trả về (success, cookie_header, cookies_map, error_message).
-        """
-        profile_dir, user_data_root = cls.resolve_profile_dirs(profile_config)
-        if not profile_dir:
-            # Fallback: kiểm tra xem trong profile_config đã có cookie_str sẵn chưa
-            saved_cookie = profile_config.get("cookie_str") or profile_config.get("cookies") or ""
-            if saved_cookie:
-                cookies_map = cls.parse_cookie_header(str(saved_cookie))
-                return True, str(saved_cookie), cookies_map, "Sử dụng cookie đã lưu trong cấu hình."
-            return False, "", {}, "Không tìm thấy thư mục profile dữ liệu trình duyệt."
+    def _parse_cookie_payload_entries(cls, saved_cookie: Any) -> List[Dict[str, Any]]:
+        """Chuyển cookie_str / JSON cookie list / dict thành danh sách entries có domain & path."""
+        entries: List[Dict[str, Any]] = []
+        if not saved_cookie:
+            return entries
 
+        if isinstance(saved_cookie, str):
+            trimmed = saved_cookie.strip()
+            if (trimmed.startswith("[") and trimmed.endswith("]")) or (trimmed.startswith("{") and trimmed.endswith("}")):
+                try:
+                    return cls._parse_cookie_payload_entries(json.loads(trimmed))
+                except Exception:
+                    pass
+            for k, v in cls.parse_cookie_header(trimmed).items():
+                entries.append({
+                    "domain": ".tiktok.com",
+                    "name": k,
+                    "path": "/",
+                    "value": v,
+                    "expires_utc": 0,
+                })
+            return entries
+
+        if isinstance(saved_cookie, dict):
+            if "cookies" in saved_cookie and isinstance(saved_cookie["cookies"], list):
+                return cls._parse_cookie_payload_entries(saved_cookie["cookies"])
+            for k, v in saved_cookie.items():
+                if k and v is not None:
+                    entries.append({
+                        "domain": ".tiktok.com",
+                        "name": str(k).strip(),
+                        "path": "/",
+                        "value": str(v),
+                        "expires_utc": 0,
+                    })
+            return entries
+
+        if isinstance(saved_cookie, list):
+            for item in saved_cookie:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                val = item.get("value")
+                if name and val is not None and str(val) != "":
+                    entries.append({
+                        "domain": str(item.get("domain") or item.get("host_key") or ".tiktok.com").strip() or ".tiktok.com",
+                        "name": name,
+                        "path": str(item.get("path") or "/").strip() or "/",
+                        "value": str(val),
+                        "expires_utc": item.get("expires_utc") or 0,
+                    })
+        return entries
+
+    @classmethod
+    def _read_sqlite_cookie_entries(cls, profile_dir: Path, user_data_root: Optional[Path]) -> Tuple[bool, List[Dict[str, Any]], bool, str]:
+        """Đọc danh sách cookie còn hạn kèm (domain, path, expires_utc) từ SQLite Cookies."""
         cookies_db = cls.locate_cookies_db(profile_dir)
         if not cookies_db:
-            # Fallback nếu đã có cookie lưu sẵn
-            saved_cookie = profile_config.get("cookie_str") or profile_config.get("cookies") or ""
-            if saved_cookie:
-                cookies_map = cls.parse_cookie_header(str(saved_cookie))
-                return True, str(saved_cookie), cookies_map, "Sử dụng cookie đã lưu trong cấu hình."
-            return False, "", {}, f"Không tìm thấy file cơ sở dữ liệu Cookies tại {profile_dir}."
+            return False, [], False, f"Không tìm thấy file cơ sở dữ liệu Cookies tại {profile_dir}."
 
-        # Đọc khóa giải mã AES từ Local State (nếu cần)
         aes_key = cls.get_aes_key_from_local_state(user_data_root)
 
-        # Xử lý SQLite: Thử mở trực tiếp, nếu bị khóa (WAL), tạo bản sao an toàn vào %TEMP%
         temp_dir = None
         db_to_open = cookies_db
         try:
@@ -210,7 +275,6 @@ class CookieExtractor:
             temp_db = temp_dir / "Cookies"
             shutil.copy2(cookies_db, temp_db)
 
-            # Sao chép cả WAL, SHM và journal nếu có
             wal_file = cookies_db.parent / (cookies_db.name + "-wal")
             shm_file = cookies_db.parent / (cookies_db.name + "-shm")
             journal_file = cookies_db.parent / (cookies_db.name + "-journal")
@@ -226,16 +290,16 @@ class CookieExtractor:
             logger.debug(f"Không thể tạo bản sao tạm, mở trực tiếp: {e}")
             db_to_open = cookies_db
 
-        cookies_map: Dict[str, str] = {}
+        entries: List[Dict[str, Any]] = []
         has_v20_encryption = False
+        now_ts = time.time()
 
         try:
-            # Mở kết nối SQLite read-only với timeout ngắn
             conn = sqlite3.connect(f"file:{db_to_open.resolve()}?mode=ro", uri=True, timeout=5.0)
             cur = conn.cursor()
 
             query = (
-                "SELECT name, value, encrypted_value, host_key "
+                "SELECT name, value, encrypted_value, host_key, path, expires_utc "
                 "FROM cookies "
                 "WHERE host_key LIKE '%.tiktok%'"
             )
@@ -243,23 +307,30 @@ class CookieExtractor:
             rows = cur.fetchall()
             conn.close()
 
-            for name, val, enc_val, host_key in rows:
+            for name, val, enc_val, host_key, path, expires_utc in rows:
+                if _is_chromium_cookie_expired(expires_utc, now_ts=now_ts):
+                    continue
+
                 final_val = ""
-                # 1. Plaintext ưu tiên (Antidetect patch)
                 if val:
                     final_val = val
-                # 2. Giải mã nhị phân
                 elif enc_val:
                     if isinstance(enc_val, bytes) and enc_val.startswith(b"v20"):
                         has_v20_encryption = True
                     final_val = cls.decrypt_cookie_value(enc_val, aes_key)
 
                 if final_val:
-                    cookies_map[name] = final_val
+                    entries.append({
+                        "domain": str(host_key or ".tiktok.com"),
+                        "name": str(name),
+                        "path": str(path or "/"),
+                        "value": str(final_val),
+                        "expires_utc": expires_utc,
+                    })
 
         except Exception as e:
             logger.warning(f"Lỗi truy vấn SQLite Cookies: {e}")
-            return False, "", {}, f"Lỗi đọc cơ sở dữ liệu cookie: {e}"
+            return False, [], False, f"Lỗi đọc cơ sở dữ liệu cookie: {e}"
         finally:
             if temp_dir and temp_dir.exists():
                 try:
@@ -267,10 +338,76 @@ class CookieExtractor:
                 except Exception:
                     pass
 
-        if not cookies_map:
+        return True, entries, has_v20_encryption, ""
+
+    @classmethod
+    def extract_cookie_entries(cls, profile_config: Dict[str, Any]) -> Tuple[bool, List[Dict[str, Any]], str]:
+        """
+        Trích xuất danh sách cookie TikTok giữ nguyên (domain, path, expires_utc) và lọc cookie hết hạn.
+        Trả về (success, entries, message).
+        """
+        profile_dir, user_data_root = cls.resolve_profile_dirs(profile_config)
+        saved_cookie = profile_config.get("cookie_str") or profile_config.get("cookies") or ""
+
+        if not profile_dir:
+            entries = cls._parse_cookie_payload_entries(saved_cookie)
+            if entries:
+                return True, entries, "Sử dụng cookie đã lưu trong cấu hình."
+            return False, [], "Không tìm thấy thư mục profile dữ liệu trình duyệt."
+
+        db_ok, entries, has_v20_encryption, db_err = cls._read_sqlite_cookie_entries(profile_dir, user_data_root)
+        if not db_ok:
+            if db_err.startswith("Không tìm thấy file cơ sở dữ liệu Cookies"):
+                fallback_entries = cls._parse_cookie_payload_entries(saved_cookie)
+                if fallback_entries:
+                    return True, fallback_entries, "Sử dụng cookie đã lưu trong cấu hình."
+            return False, [], db_err
+
+        if not entries:
+            if has_v20_encryption:
+                return False, [], "UNSUPPORTED_ENCRYPTION: Profile sử dụng Chrome App-Bound Encryption (v20)."
+            return False, [], "Không tìm thấy cookie TikTok nào trong profile."
+
+        has_sid = any(e.get("name") == "sessionid" and e.get("value") for e in entries)
+        if not has_sid:
+            return True, entries, "Đã đọc cookie TikTok (Cảnh báo: Thiếu sessionid đăng nhập)."
+        return True, entries, "Đã trích xuất cookie TikTok thành công."
+
+    @classmethod
+    def extract_cookies(cls, profile_config: Dict[str, Any]) -> Tuple[bool, str, Dict[str, str], str]:
+        """
+        Trích xuất cookie TikTok trực tiếp từ SQLite Cookies của profile mà KHÔNG mở trình duyệt.
+        Trả về (success, cookie_header, cookies_map, error_message).
+        """
+        profile_dir, user_data_root = cls.resolve_profile_dirs(profile_config)
+        saved_cookie = profile_config.get("cookie_str") or profile_config.get("cookies") or ""
+
+        if not profile_dir:
+            if saved_cookie:
+                entries = cls._parse_cookie_payload_entries(saved_cookie)
+                cookies_map: Dict[str, str] = {}
+                for entry in sorted(entries, key=lambda e: _tiktok_domain_priority(e.get("domain", "")), reverse=True):
+                    cookies_map[entry["name"]] = entry["value"]
+                header = "; ".join(f"{k}={v}" for k, v in cookies_map.items()) if cookies_map else str(saved_cookie)
+                return True, header, cookies_map, "Sử dụng cookie đã lưu trong cấu hình."
+            return False, "", {}, "Không tìm thấy thư mục profile dữ liệu trình duyệt."
+
+        db_ok, entries, has_v20_encryption, db_err = cls._read_sqlite_cookie_entries(profile_dir, user_data_root)
+        if not db_ok:
+            if db_err.startswith("Không tìm thấy file cơ sở dữ liệu Cookies") and saved_cookie:
+                cookies_map = cls.parse_cookie_header(str(saved_cookie))
+                return True, str(saved_cookie), cookies_map, "Sử dụng cookie đã lưu trong cấu hình."
+            return False, "", {}, db_err
+
+        if not entries:
             if has_v20_encryption:
                 return False, "", {}, "UNSUPPORTED_ENCRYPTION: Profile sử dụng Chrome App-Bound Encryption (v20)."
             return False, "", {}, "Không tìm thấy cookie TikTok nào trong profile."
+
+        # Sắp xếp ưu tiên tăng dần cuối cùng (reverse=True => priority thấp hơn như www.tiktok.com ghi đè sau cùng và thắng)
+        cookies_map: Dict[str, str] = {}
+        for entry in sorted(entries, key=lambda e: _tiktok_domain_priority(e.get("domain", "")), reverse=True):
+            cookies_map[entry["name"]] = entry["value"]
 
         # Xây dựng Cookie Header RFC
         parts = [f"{k}={v}" for k, v in cookies_map.items()]
