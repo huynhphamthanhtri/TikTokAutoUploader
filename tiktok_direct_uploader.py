@@ -208,7 +208,7 @@ def run_direct_upload(
                 },
             )
 
-        # 6. Xuất bản bài viết (Bước 5)
+        # 6. Xuất bản bài viết (Bước 5) — tái sử dụng proxy_session đang keep-alive từ VOD uploader
         publish_client = TikTokPublishClient(
             session_cookies=cookies,
             proxy_cfg=proxy_cfg,
@@ -216,6 +216,7 @@ def run_direct_upload(
             user_agent=user_agent,
             tz_name=tz_name,
             status_callback=_log_status,
+            proxy_session=getattr(vod_uploader, "proxy_session", None),
         )
 
         # Đọc bổ trợ metadata MP4 để tối ưu và tránh thiếu thông số

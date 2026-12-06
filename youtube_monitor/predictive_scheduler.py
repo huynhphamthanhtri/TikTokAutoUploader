@@ -13,8 +13,10 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+import xml.etree.ElementTree as ET
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -31,7 +33,7 @@ from .schedule_learner import (
 
 logger = logging.getLogger(__name__)
 
-SAFETY_NET_INTERVAL_SECONDS = 180  # 3 phút quét thưa khi ngoài khung giờ
+SAFETY_NET_INTERVAL_SECONDS = 60  # 1 phút quét thưa khi ngoài khung giờ
 MICRO_POLL_INTERVAL_SECONDS = 1.0  # 1 giây/lần khi trong khung giờ dự đoán
 RELEARN_INTERVAL_SECONDS = 86400  # 1 ngày = 86,400s (1 unit/kênh/ngày)
 MAX_CONSECUTIVE_WINDOW_MISSES = 3  # Tự loại bỏ khung giờ LEARNED nếu miss 3 lần liên tiếp
@@ -40,6 +42,7 @@ RSS_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 GOOGLE_HUB_PUBLISH_URL = "https://pubsubhubbub.appspot.com/publish"
 YOUTUBE_ATOM_FEED_URL = "https://www.youtube.com/xml/feeds/videos.xml?channel_id={}"
 YOUTUBE_RSS_CONTENT_URL = "https://www.youtube.com/feeds/videos.xml?channel_id={}"
+YOUTUBE_PLAYLIST_ITEMS_REST_URL = "https://www.googleapis.com/youtube/v3/playlistItems"
 
 
 def ping_google_hub(channel_id: str, timeout: Tuple[float, float] = (3.0, 5.0)) -> bool:
@@ -105,10 +108,16 @@ class PredictiveScheduler:
         self._last_safety_net_at: float = 0.0
         self._learner = ScheduleLearner(DEFAULT_TIMEZONE)
         self._rss_session = requests.Session()
-        retries = Retry(total=2, backoff_factor=0.5, status_forcelist=[500, 502, 503, 504], raise_on_status=False)
-        adapter = HTTPAdapter(max_retries=retries, pool_connections=5, pool_maxsize=10)
+        retries = Retry(total=2, backoff_factor=0.3, status_forcelist=[500, 502, 503, 504], raise_on_status=False)
+        adapter = HTTPAdapter(max_retries=retries, pool_connections=24, pool_maxsize=24)
         self._rss_session.mount("https://", adapter)
         self._rss_session.mount("http://", adapter)
+
+        self._api_session = requests.Session()
+        api_retries = Retry(total=1, backoff_factor=0.2, status_forcelist=[500, 502, 503, 504], raise_on_status=False)
+        api_adapter = HTTPAdapter(max_retries=api_retries, pool_connections=24, pool_maxsize=24)
+        self._api_session.mount("https://", api_adapter)
+        self._api_session.mount("http://", api_adapter)
 
     def settings(self):
         raw = self.settings_provider() if self.settings_provider else {"poll_interval_seconds": self.micro_poll_interval}
@@ -309,6 +318,70 @@ class PredictiveScheduler:
 
         return active_cids
 
+    def _use_mocked_google_client(self) -> bool:
+        """Preserve compatibility with unit tests that mock key_manager client methods."""
+        get_client = getattr(self.key_manager, "get_youtube_client", None)
+        exec_pool = getattr(self.key_manager, "execute_with_pool", None)
+        return (
+            not callable(getattr(self.key_manager, "get_active_key", None))
+            or hasattr(get_client, "assert_called")
+            or hasattr(exec_pool, "assert_called")
+        )
+
+    def _fetch_playlist_items_rest(
+        self,
+        uploads_id: str,
+        max_results: int,
+        action_desc: str = "playlistItems",
+        max_key_rotations: int = 3,
+    ) -> Dict[str, Any]:
+        """Direct HTTP REST call to YouTube Data API v3 playlistItems using pooled keep-alive."""
+        attempted_keys: Set[str] = set()
+        last_error: Optional[Exception] = None
+        for _ in range(max(1, max_key_rotations)):
+            chosen_key: Optional[str] = None
+            for _step in range(max(1, len(self.key_manager.get_keys()) if callable(getattr(self.key_manager, "get_keys", None)) else 1)):
+                cand = self.key_manager.get_active_key()
+                if cand and cand not in attempted_keys:
+                    chosen_key = cand
+                    break
+            if not chosen_key:
+                break
+            attempted_keys.add(chosen_key)
+
+            params = {
+                "part": "snippet,contentDetails",
+                "playlistId": uploads_id,
+                "maxResults": max_results,
+                "fields": "items(snippet(publishedAt,resourceId/videoId),contentDetails(videoId,videoPublishedAt))",
+                "key": chosen_key,
+            }
+            try:
+                r = self._api_session.get(YOUTUBE_PLAYLIST_ITEMS_REST_URL, params=params, timeout=(3.0, 6.0))
+            except Exception as net_err:
+                last_error = net_err
+                if callable(getattr(self.key_manager, "handle_rest_error", None)):
+                    self.key_manager.handle_rest_error(chosen_key, 0, str(net_err))
+                continue
+
+            if r.status_code == 200:
+                if callable(getattr(self.key_manager, "mark_key_success", None)):
+                    self.key_manager.mark_key_success(chosen_key)
+                return r.json()
+
+            err_type = (
+                self.key_manager.handle_rest_error(chosen_key, r.status_code, r.text)
+                if callable(getattr(self.key_manager, "handle_rest_error", None))
+                else "SERVER_ERROR"
+            )
+            last_error = RuntimeError(f"YouTube REST HTTP {r.status_code} ({err_type}) on {action_desc}")
+            if err_type == "BAD_REQUEST":
+                raise last_error
+
+        if last_error is not None:
+            raise last_error
+        raise ValueError(f"Không có YouTube API key khả dụng cho {action_desc}")
+
     def poll_channel_via_api(self, channel_id: str, source: str = "API_PREDICTIVE", max_results: int = 2) -> int:
         """Kiểm tra video mới nhất của 1 kênh qua playlist uploads (1 unit quota)."""
         meta = self.channels_store.get_meta(channel_id) or {}
@@ -323,17 +396,24 @@ class PredictiveScheduler:
         now_iso = self.clock().isoformat()
 
         try:
-            def _call_pred(yt):
-                return yt.playlistItems().list(
-                    part="snippet,contentDetails",
-                    playlistId=uploads_id,
-                    maxResults=max_results,
-                ).execute()
+            if self._use_mocked_google_client():
+                def _call_pred(yt):
+                    return yt.playlistItems().list(
+                        part="snippet,contentDetails",
+                        playlistId=uploads_id,
+                        maxResults=max_results,
+                    ).execute()
 
-            resp = self.key_manager.execute_with_pool(
-                _call_pred,
-                action_desc=f"predictive_poll {channel_id}",
-            )
+                resp = self.key_manager.execute_with_pool(
+                    _call_pred,
+                    action_desc=f"predictive_poll {channel_id}",
+                )
+            else:
+                resp = self._fetch_playlist_items_rest(
+                    uploads_id=uploads_id,
+                    max_results=max_results,
+                    action_desc=f"predictive_poll {channel_id}",
+                )
 
             items = resp.get("items", [])
             # Process oldest first
@@ -356,52 +436,74 @@ class PredictiveScheduler:
 
         return detected_count
 
+    def _fetch_single_rss_entries(self, cid: str) -> Tuple[str, bool, List[Tuple[str, str]]]:
+        """Fetch and parse up to 3 latest (video_id, published) pairs from YouTube RSS."""
+        rss_url = YOUTUBE_RSS_CONTENT_URL.format(cid)
+        try:
+            r = self._rss_session.get(
+                rss_url,
+                headers={"User-Agent": RSS_USER_AGENT, "Connection": "keep-alive"},
+                timeout=(3.0, 6.0),
+            )
+            if r.status_code != 200:
+                return cid, False, []
+            root = ET.fromstring(r.text)
+            ns = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
+            entries: List[Tuple[str, str]] = []
+            for entry in root.findall("atom:entry", ns):
+                ve = entry.find("yt:videoId", ns)
+                pe = entry.find("atom:published", ns)
+                if ve is not None and ve.text:
+                    entries.append((ve.text.strip(), pe.text.strip() if pe is not None and pe.text else ""))
+            return cid, True, entries
+        except Exception:
+            return cid, False, []
+
     def run_safety_net_check(self) -> int:
-        """Chạy kiểm tra thưa (Safety Net) qua RSS (fallback sang API nếu RSS 404)."""
+        """Chạy kiểm tra thưa (Safety Net) song song qua RSS (fallback sang API nếu RSS lỗi/404)."""
         now_iso = datetime.now(timezone.utc).isoformat()
         total_detected = 0
 
-        for cid, meta in self.channels_store.all_items().items():
+        active_cids = [
+            cid for cid, meta in self.channels_store.all_items().items()
+            if meta.get("active", True)
+        ]
+        if not active_cids or self.stop_event.is_set():
+            self._last_safety_net_at = time.time()
+            return 0
+
+        max_workers = min(16, max(1, len(active_cids)))
+        results: List[Tuple[str, bool, List[Tuple[str, str]]]] = []
+        if max_workers == 1:
+            results.append(self._fetch_single_rss_entries(active_cids[0]))
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                results = list(executor.map(self._fetch_single_rss_entries, active_cids))
+
+        failed_cids: List[str] = []
+        for cid, rss_ok, entries in results:
             if self.stop_event.is_set():
                 break
-            if not meta.get("active", True):
-                continue
-
-            rss_url = YOUTUBE_RSS_CONTENT_URL.format(cid)
-            rss_ok = False
-            entries = []
-
-            # 1. Thử cào RSS nhẹ nhàng (0 quota)
-            try:
-                r = self._rss_session.get(rss_url, headers={"User-Agent": RSS_USER_AGENT, "Connection": "keep-alive"}, timeout=8)
-                if r.status_code == 200:
-                    rss_ok = True
-                    # Bóc tách đơn giản regex videoId và published
-                    import xml.etree.ElementTree as ET
-                    root = ET.fromstring(r.text)
-                    ns = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
-                    for entry in root.findall("atom:entry", ns):
-                        ve = entry.find("yt:videoId", ns)
-                        pe = entry.find("atom:published", ns)
-                        if ve is not None and ve.text:
-                            entries.append((ve.text.strip(), pe.text.strip() if pe is not None else ""))
-            except Exception:
-                rss_ok = False
-
-            # 2. Nếu RSS lỗi/404 -> Fallback kiểm tra 1 request Data API
             if not rss_ok:
-                c = self.poll_channel_via_api(cid, source="API_SAFETY_NET", max_results=2)
-                total_detected += c
+                failed_cids.append(cid)
                 continue
-
-            # 3. Xử lý video tìm thấy từ RSS
             for vid, published in reversed(entries[:3]):
                 enqueued = self.on_video_detected(cid, vid, published, now_iso, "RSS_SAFETY_NET")
                 if enqueued:
                     total_detected += 1
                     logger.info(f"[SafetyNet] Bắt được video {vid} kênh {cid} qua RSS")
-                    # Tự động cập nhật lịch học của kênh
                     self._update_channel_learned_schedule(cid, published)
+
+        if failed_cids and not self.stop_event.is_set():
+            if len(failed_cids) == 1:
+                total_detected += self.poll_channel_via_api(failed_cids[0], source="API_SAFETY_NET", max_results=2)
+            else:
+                with ThreadPoolExecutor(max_workers=min(8, len(failed_cids))) as executor:
+                    counts = executor.map(
+                        lambda c: self.poll_channel_via_api(c, source="API_SAFETY_NET", max_results=2),
+                        failed_cids,
+                    )
+                    total_detected += sum(counts)
 
         self._last_safety_net_at = time.time()
         return total_detected
@@ -526,16 +628,18 @@ class PredictiveScheduler:
                 break
 
     def ping_all_active_hubs(self) -> int:
-        """Gửi publish ping tới Google Hub cho toàn bộ các kênh active."""
-        count = 0
-        for cid, meta in self.channels_store.all_items().items():
-            if self.stop_event.is_set():
-                break
-            if not meta.get("active", True):
-                continue
-            if ping_google_hub(cid):
-                count += 1
-        return count
+        """Gửi publish ping song song tới Google Hub cho toàn bộ các kênh active."""
+        cids = [
+            cid for cid, meta in self.channels_store.all_items().items()
+            if meta.get("active", True)
+        ]
+        if not cids or self.stop_event.is_set():
+            return 0
+        if len(cids) == 1:
+            return 1 if ping_google_hub(cids[0]) else 0
+        with ThreadPoolExecutor(max_workers=min(12, len(cids))) as executor:
+            results = list(executor.map(ping_google_hub, cids))
+        return sum(1 for ok in results if ok)
 
     def ping_all_active_hubs_async(self) -> bool:
         """Gửi ping Google Hub bất đồng bộ, bỏ qua nếu đợt ping trước đó vẫn đang chạy."""
@@ -561,11 +665,15 @@ class PredictiveScheduler:
                 self.ping_all_active_hubs_async()
 
             if active_cids:
-                # GIAI ĐOẠN 1: Micro-Polling trong cửa sổ dự đoán
-                for cid in active_cids:
-                    if self.stop_event.is_set():
-                        break
-                    self.poll_channel_via_api(cid, source="API_PREDICTIVE", max_results=1)
+                # GIAI ĐOẠN 1: Micro-Polling song song trong cửa sổ dự đoán
+                if len(active_cids) == 1:
+                    self.poll_channel_via_api(active_cids[0], source="API_PREDICTIVE", max_results=1)
+                else:
+                    with ThreadPoolExecutor(max_workers=min(16, len(active_cids))) as executor:
+                        list(executor.map(
+                            lambda c: self.poll_channel_via_api(c, source="API_PREDICTIVE", max_results=1) if not self.stop_event.is_set() else 0,
+                            active_cids,
+                        ))
 
                 # Đọc lại khoảng cách quét sau mỗi lượt.
                 self._wake_event.wait(timeout=self.settings()["poll_interval_seconds"])

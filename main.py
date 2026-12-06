@@ -3453,8 +3453,33 @@ def _prewarm_browser(profile_name, lifecycle_gen, cancel_event):
         raise
 
 
+_api_prewarm_inflight: set = set()
+_api_prewarm_lock = threading.Lock()
+
+
+def _submit_api_prewarm(profile_name: str) -> None:
+    """Kick off background API prewarm (STS + Step 2 Apply + Node Signer) once per profile."""
+    if not profile_name:
+        return
+    with _api_prewarm_lock:
+        if profile_name in _api_prewarm_inflight:
+            return
+        _api_prewarm_inflight.add(profile_name)
+
+    def _worker():
+        try:
+            _prewarm_profile_by_name(profile_name)
+        except Exception as err:
+            logger.debug(f"[API Prewarm] {profile_name}: {err}")
+        finally:
+            with _api_prewarm_lock:
+                _api_prewarm_inflight.discard(profile_name)
+
+    threading.Thread(target=_worker, name=f"api-prewarm-{profile_name}", daemon=True).start()
+
+
 def _on_video_detected(intent):
-    """WebSub detection callback: schedule a fast browser prewarm for the target profile."""
+    """WebSub detection callback: schedule fast browser or API prewarm for the target profile."""
     profile_name = getattr(intent, 'profile_name', '') or ''
     if not profile_name or profile_name not in profiles:
         return
@@ -3465,7 +3490,8 @@ def _on_video_detected(intent):
         return
     upload_mode = str(profiles[profile_name].get('config', {}).get('upload_mode', 'auto') or 'auto').strip().lower()
     if upload_mode in ('auto', 'api'):
-        # Mặc định đăng qua API, không prewarm browser để tiết kiệm tài nguyên
+        # Mặc định đăng qua API: không mở browser, pre-warm STS/Apply/Signer song song lúc tải YouTube
+        _submit_api_prewarm(profile_name)
         return
     _preparation_coordinator.submit(profile_name, lc.generation, _prewarm_browser)
 
@@ -6309,6 +6335,28 @@ def apply_speed_optimal_defaults(cfg: Dict[str, Any], preserve_api_mode: bool = 
     return cfg
 
 
+def _extract_vod_runtime_inputs(cfg: Dict[str, Any]):
+    """Read (cookies, proxy_cfg, user_agent) for TikTok Direct API helpers."""
+    from tiktok_cookie_extractor import get_profile_tiktok_cookies
+    from tiktok_signer_bridge import read_profile_fingerprint
+
+    cookies = get_profile_tiktok_cookies(cfg)
+    if not cookies or not cookies.get("sessionid"):
+        return None, None, None
+    pdir_str = str(cfg.get("browser_profile_path") or cfg.get("chrome_profile") or "")
+    fp = read_profile_fingerprint(Path(pdir_str)) if pdir_str else None
+    ua = (
+        (fp or {}).get("user_agent")
+        or ((fp or {}).get("navigator") or {}).get("userAgent")
+    )
+    proxy_cfg = {
+        "use_proxy": cfg.get("use_proxy", False) or bool(cfg.get("proxy_string")),
+        "proxy_string": cfg.get("proxy_string", ""),
+        "proxy_type": cfg.get("proxy_type", "http"),
+    }
+    return cookies, proxy_cfg, ua
+
+
 def warmup_single_profile(
     name: str,
     cfg: Dict[str, Any],
@@ -6336,8 +6384,7 @@ def warmup_single_profile(
             if before != after:
                 save_configs()
 
-        from tiktok_cookie_extractor import get_profile_tiktok_cookies
-        from tiktok_signer_bridge import read_profile_fingerprint, warmup_signer_daemon
+        from tiktok_signer_bridge import warmup_signer_daemon
         from tiktok_vod_uploader import warmup_vod_session
 
         try:
@@ -6345,17 +6392,9 @@ def warmup_single_profile(
         except Exception as exc:
             logger.warning(f"[Warmup] Signer daemon lỗi cho {name}: {exc}")
 
-        cookies = get_profile_tiktok_cookies(cfg)
-        if not cookies or not cookies.get("sessionid"):
+        cookies, proxy_cfg, ua = _extract_vod_runtime_inputs(cfg)
+        if not cookies:
             return "no_cookie"
-        pdir_str = str(cfg.get("browser_profile_path") or cfg.get("chrome_profile") or "")
-        fp = read_profile_fingerprint(Path(pdir_str)) if pdir_str else None
-        ua = ((fp or {}).get("navigator") or {}).get("userAgent")
-        proxy_cfg = {
-            "use_proxy": cfg.get("use_proxy", False) or bool(cfg.get("proxy_string")),
-            "proxy_string": cfg.get("proxy_string", ""),
-            "proxy_type": cfg.get("proxy_type", "http"),
-        }
         warmup_vod_session(
             session_cookies=cookies,
             proxy_cfg=proxy_cfg,
@@ -6377,7 +6416,21 @@ def _prewarm_profile_by_name(profile_name: str) -> None:
     mode = str(cfg.get("upload_mode", "auto") or "auto").strip().lower()
     if mode not in ("api", "auto"):
         return
-    warmup_single_profile(profile_name, cfg, force_refresh=False, apply_defaults=False)
+    res = warmup_single_profile(profile_name, cfg, force_refresh=False, apply_defaults=False)
+    if res == "warmed":
+        try:
+            from tiktok_vod_uploader import prefetch_vod_apply
+
+            cookies, proxy_cfg, ua = _extract_vod_runtime_inputs(cfg)
+            if cookies:
+                prefetch_vod_apply(
+                    session_cookies=cookies,
+                    proxy_cfg=proxy_cfg,
+                    user_agent=ua,
+                    force_refresh_auth=False,
+                )
+        except Exception as err:
+            logger.debug(f"[Warmup] Prefetch Step 2 lỗi cho {profile_name}: {err}")
 
 
 def run_periodic_warmup_cycle() -> int:

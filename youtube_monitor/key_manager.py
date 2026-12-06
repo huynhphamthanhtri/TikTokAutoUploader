@@ -48,26 +48,74 @@ def _redact_key(msg: str, key: Optional[str] = None) -> str:
     return msg
 
 
-def _parse_google_http_error(exc: Any) -> Tuple[int, str, List[str], List[str]]:
-    """Phân tích phòng thủ payload lỗi của Google HttpError.
+def _classify_google_api_error(
+    info: "ApiKeyInfo",
+    key: str,
+    status_code: int,
+    primary_reason: str,
+    all_reasons: List[str],
+    all_messages: List[str],
+    sanitized_msg: str,
+) -> str:
+    """Apply consistent Google YouTube Data API v3 error classification to ApiKeyInfo."""
+    now = time.time()
+    is_invalid_key = (
+        any(r in ("keyInvalid", "API_KEY_INVALID") for r in all_reasons)
+        or any("api key not valid" in m.lower() or "key not valid" in m.lower() for m in all_messages)
+    )
+    info.last_error_message = f"[{status_code} {primary_reason}] {sanitized_msg}"[:200]
 
-    Trả về:
-        (status_code, primary_reason, all_reasons, all_messages)
-    """
-    status_code = getattr(exc.resp, "status", 0) if hasattr(exc, "resp") else 0
+    # 1. Hết Quota ngày
+    if status_code == 403 and any(r in ("quotaExceeded", "dailyLimitExceeded") for r in all_reasons):
+        info.status = "QUOTA_EXCEEDED"
+        info.quota_resets_at = _next_midnight_utc()
+        info.retry_after = 0.0
+        logger.warning(f"[ApiKeyManager] Key ...{key[-6:]} hết quota ngày, tạm ngưng đến 00:00 UTC")
+        return "QUOTA_EXCEEDED"
+
+    # 2. Rate Limit ngắn hạn
+    if (status_code in (403, 429) and any(r in ("rateLimitExceeded", "userRateLimitExceeded") for r in all_reasons)) or status_code == 429:
+        info.status = "RATE_LIMITED"
+        info.retry_after = now + 60.0  # cooldown 1 phút
+        logger.warning(f"[ApiKeyManager] Key ...{key[-6:]} bị rate-limit, cooldown 60s")
+        return "RATE_LIMITED"
+
+    # 3. Key không hợp lệ (400 badRequest với API key not valid, 400 keyInvalid, hoặc 401)
+    if (status_code == 400 and is_invalid_key) or status_code == 401:
+        info.status = "INVALID"
+        info.quota_resets_at = 0.0
+        info.retry_after = 0.0
+        logger.error(f"[ApiKeyManager] Key ...{key[-6:]} không hợp lệ hoặc đã bị vô hiệu hóa bởi Google ({status_code} {primary_reason})")
+        return "INVALID"
+
+    # 4. API chưa được bật hoặc bị từ chối quyền dịch vụ trên Google Cloud
+    if status_code == 403 and (
+        any(r in ("accessNotConfigured", "forbidden") for r in all_reasons)
+        or any("permission denied on the service" in str(m).lower() for m in all_messages)
+    ):
+        info.status = "DISABLED"
+        info.quota_resets_at = 0.0
+        info.retry_after = 0.0
+        logger.error(f"[ApiKeyManager] Project của key ...{key[-6:]} chưa bật hoặc bị từ chối YouTube Data API v3 ({primary_reason})")
+        return "DISABLED"
+
+    # 5. Server error từ Google (500, 502, 503, 504)
+    if 500 <= status_code < 600:
+        logger.warning(f"[ApiKeyManager] Google 5xx ({status_code}) trên key ...{key[-6:]}, giữ key để retry")
+        return "SERVER_ERROR"
+
+    # 6. Các lỗi client khác (400 tham số caller, 404 không tìm thấy)
+    if 400 <= status_code < 500:
+        logger.warning(f"[ApiKeyManager] Lỗi client ({status_code} {primary_reason}) trên key ...{key[-6:]}: {sanitized_msg}")
+        return "BAD_REQUEST"
+
+    return "NETWORK_ERROR"
+
+
+def _parse_google_error_json(content_str: str) -> Tuple[str, List[str], List[str]]:
+    """Parse Google JSON error body into (primary_reason, all_reasons, all_messages)."""
     all_reasons: List[str] = []
-    all_messages: List[str] = [str(exc)]
-
-    content_str = ""
-    try:
-        raw = getattr(exc, "content", b"")
-        if isinstance(raw, (bytes, bytearray)):
-            content_str = raw.decode("utf-8", errors="replace")
-        elif raw:
-            content_str = str(raw)
-    except Exception:
-        content_str = ""
-
+    all_messages: List[str] = []
     if content_str:
         all_messages.append(content_str)
         try:
@@ -94,8 +142,29 @@ def _parse_google_http_error(exc: Any) -> Tuple[int, str, List[str], List[str]]:
                                     all_messages.append(str(m))
         except Exception:
             pass
-
     primary_reason = all_reasons[0] if all_reasons else "unknown"
+    return primary_reason, all_reasons, all_messages
+
+
+def _parse_google_http_error(exc: Any) -> Tuple[int, str, List[str], List[str]]:
+    """Phân tích phòng thủ payload lỗi của Google HttpError.
+
+    Trả về:
+        (status_code, primary_reason, all_reasons, all_messages)
+    """
+    status_code = getattr(exc.resp, "status", 0) if hasattr(exc, "resp") else 0
+    content_str = ""
+    try:
+        raw = getattr(exc, "content", b"")
+        if isinstance(raw, (bytes, bytearray)):
+            content_str = raw.decode("utf-8", errors="replace")
+        elif raw:
+            content_str = str(raw)
+    except Exception:
+        content_str = ""
+
+    primary_reason, all_reasons, json_msgs = _parse_google_error_json(content_str)
+    all_messages: List[str] = [str(exc)] + json_msgs
     return status_code, primary_reason, all_reasons, all_messages
 
 
@@ -251,6 +320,36 @@ class ApiKeyManager:
             self._client_cache[chosen_key] = client
         return client
 
+    def mark_key_success(self, key: str) -> None:
+        """Đặt lại bộ đếm lỗi liên tiếp sau khi gọi API thành công."""
+        key = str(key or "").strip()
+        if not key:
+            return
+        with self._lock:
+            info = self._keys_map.get(key)
+            if info:
+                info.consecutive_errors = 0
+
+    def handle_rest_error(self, key: str, status_code: int, response_text: str) -> str:
+        """Phân tích lỗi HTTP REST từ YouTube Data API v3 và cập nhật trạng thái key."""
+        key = str(key or "").strip()
+        with self._lock:
+            info = self._keys_map.get(key)
+            if not info:
+                return "Key không tồn tại trong pool"
+            info.consecutive_errors += 1
+            primary_reason, all_reasons, all_messages = _parse_google_error_json(str(response_text or ""))
+            sanitized_msg = _redact_key(str(response_text or "")[:200], key)
+            return _classify_google_api_error(
+                info=info,
+                key=key,
+                status_code=int(status_code or 0),
+                primary_reason=primary_reason,
+                all_reasons=all_reasons,
+                all_messages=all_messages,
+                sanitized_msg=sanitized_msg,
+            )
+
     def handle_api_error(self, key: str, exc: Exception) -> str:
         """Phân tích lỗi từ Google API và cập nhật trạng thái của key."""
         key = str(key or "").strip()
@@ -259,63 +358,20 @@ class ApiKeyManager:
             if not info:
                 return "Key không tồn tại trong pool"
 
-            now = time.time()
             info.consecutive_errors += 1
 
             if _is_google_http_error(exc):
                 status_code, primary_reason, all_reasons, all_messages = _parse_google_http_error(exc)
-
-                is_invalid_key = (
-                    any(r in ("keyInvalid", "API_KEY_INVALID") for r in all_reasons)
-                    or any("api key not valid" in m.lower() or "key not valid" in m.lower() for m in all_messages)
-                )
-
                 sanitized_msg = _redact_key(str(exc), key)
-                info.last_error_message = f"[{status_code} {primary_reason}] {sanitized_msg}"[:200]
-
-                # 1. Hết Quota ngày
-                if status_code == 403 and any(r in ("quotaExceeded", "dailyLimitExceeded") for r in all_reasons):
-                    info.status = "QUOTA_EXCEEDED"
-                    info.quota_resets_at = _next_midnight_utc()
-                    info.retry_after = 0.0
-                    logger.warning(f"[ApiKeyManager] Key ...{key[-6:]} hết quota ngày, tạm ngưng đến 00:00 UTC")
-                    return "QUOTA_EXCEEDED"
-
-                # 2. Rate Limit ngắn hạn
-                if (status_code in (403, 429) and any(r in ("rateLimitExceeded", "userRateLimitExceeded") for r in all_reasons)) or status_code == 429:
-                    info.status = "RATE_LIMITED"
-                    info.retry_after = now + 60.0  # cooldown 1 phút
-                    logger.warning(f"[ApiKeyManager] Key ...{key[-6:]} bị rate-limit, cooldown 60s")
-                    return "RATE_LIMITED"
-
-                # 3. Key không hợp lệ (400 badRequest với API key not valid, 400 keyInvalid, hoặc 401)
-                if (status_code == 400 and is_invalid_key) or status_code == 401:
-                    info.status = "INVALID"
-                    info.quota_resets_at = 0.0
-                    info.retry_after = 0.0
-                    logger.error(f"[ApiKeyManager] Key ...{key[-6:]} không hợp lệ hoặc đã bị vô hiệu hóa bởi Google ({status_code} {primary_reason})")
-                    return "INVALID"
-
-                # 4. API chưa được bật hoặc bị từ chối quyền dịch vụ trên Google Cloud
-                if status_code == 403 and (
-                    any(r in ("accessNotConfigured", "forbidden") for r in all_reasons)
-                    or any("permission denied on the service" in str(m).lower() for m in all_messages)
-                ):
-                    info.status = "DISABLED"
-                    info.quota_resets_at = 0.0
-                    info.retry_after = 0.0
-                    logger.error(f"[ApiKeyManager] Project của key ...{key[-6:]} chưa bật hoặc bị từ chối YouTube Data API v3 ({primary_reason})")
-                    return "DISABLED"
-
-                # 5. Server error từ Google (500, 502, 503, 504) -> Giữ nguyên key, không xoay vô tội vạ
-                if 500 <= status_code < 600:
-                    logger.warning(f"[ApiKeyManager] Google 5xx ({status_code}) trên key ...{key[-6:]}, giữ key để retry")
-                    return "SERVER_ERROR"
-
-                # 6. Các lỗi client khác (400 tham số caller, 404 không tìm thấy) -> Không đánh đồng với lỗi mạng/socket
-                if 400 <= status_code < 500:
-                    logger.warning(f"[ApiKeyManager] Lỗi client ({status_code} {primary_reason}) trên key ...{key[-6:]}: {sanitized_msg}")
-                    return "BAD_REQUEST"
+                return _classify_google_api_error(
+                    info=info,
+                    key=key,
+                    status_code=status_code,
+                    primary_reason=primary_reason,
+                    all_reasons=all_reasons,
+                    all_messages=all_messages,
+                    sanitized_msg=sanitized_msg,
+                )
 
             # Lỗi mạng / timeout / connection reset (socket exception thực tế)
             self.invalidate_thread_client(key)

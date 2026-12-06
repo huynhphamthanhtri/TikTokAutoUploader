@@ -283,6 +283,7 @@ class TikTokPublishClient:
         user_agent: Optional[str] = None,
         tz_name: str = "America/New_York",
         status_callback: Optional[Callable[[str], Any]] = None,
+        proxy_session: Optional[Any] = None,
     ):
         self.session_cookies = session_cookies
         self.proxy_cfg = proxy_cfg
@@ -298,7 +299,11 @@ class TikTokPublishClient:
         self.tz_name = tz_str or "America/New_York"
         self.status_callback = status_callback or (lambda _: None)
 
-        self.proxy_session = TLSSessionWrapper(proxy_cfg=self.proxy_cfg, timeout=45.0)
+        self.proxy_session = (
+            proxy_session
+            if proxy_session is not None
+            else TLSSessionWrapper(proxy_cfg=self.proxy_cfg, timeout=45.0)
+        )
 
     def check_schedule_capability(self) -> ScheduleCapabilityResult:
         """Kiểm tra tài khoản có quyền lên lịch đăng bài trên TikTok hay không."""

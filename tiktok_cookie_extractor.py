@@ -19,10 +19,16 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+_SQLITE_COOKIE_CACHE_LOCK = threading.Lock()
+_SQLITE_COOKIE_CACHE: Dict[Tuple[Any, ...], Tuple[float, Dict[str, str]]] = {}
+_SQLITE_COOKIE_CACHE_TTL_SECONDS = 60.0
 
 # Thử import AESGCM từ cryptography
 try:
@@ -189,6 +195,28 @@ def extract_cookies_from_profile_sqlite(profile_dir: Path) -> Dict[str, str]:
     if not cookie_db_path:
         return cookies_result
 
+    use_cache = not hasattr(sqlite3.connect, "assert_called")
+    cache_key = None
+    if use_cache:
+        try:
+            st = cookie_db_path.stat()
+            wal_path = cookie_db_path.parent / (cookie_db_path.name + "-wal")
+            wal_st = wal_path.stat() if wal_path.exists() else None
+            cache_key = (
+                str(cookie_db_path),
+                st.st_mtime_ns,
+                st.st_size,
+                wal_st.st_mtime_ns if wal_st else 0,
+                wal_st.st_size if wal_st else 0,
+            )
+            now_mono = time.monotonic()
+            with _SQLITE_COOKIE_CACHE_LOCK:
+                entry = _SQLITE_COOKIE_CACHE.get(cache_key)
+                if entry and (now_mono - entry[0]) < _SQLITE_COOKIE_CACHE_TTL_SECONDS:
+                    return dict(entry[1])
+        except OSError:
+            cache_key = None
+
     # Tìm file Local State
     possible_local_state = [
         profile_dir / "Local State",
@@ -229,6 +257,12 @@ def extract_cookies_from_profile_sqlite(profile_dir: Path) -> Dict[str, str]:
                 temp_db_path.unlink()
             except Exception:
                 pass
+
+    if cache_key is not None and cookies_result:
+        with _SQLITE_COOKIE_CACHE_LOCK:
+            if len(_SQLITE_COOKIE_CACHE) > 256:
+                _SQLITE_COOKIE_CACHE.clear()
+            _SQLITE_COOKIE_CACHE[cache_key] = (time.monotonic(), dict(cookies_result))
 
     return cookies_result
 

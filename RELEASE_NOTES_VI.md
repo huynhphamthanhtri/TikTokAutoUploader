@@ -1,3 +1,21 @@
+# Phiên bản 1.5.0
+
+## Điểm mới
+- **Kho 10 Outro Điện Tử Logo TikTok Tự Động Cho Short Thiếu `≤ 4s` (Zero-Text Universal)**:
+  - Tự động bổ sung thời lượng cho các YouTube Short dài `57–60.9s` (thiếu tối đa `4.0s`) lên chuẩn `≥ 61s` bằng cách chọn ngẫu nhiên không lặp lại từ 10 mẫu outro đồ họa điện tử + âm thanh tổng hợp riêng biệt (`720×1280`, không chữ, phù hợp mọi quốc gia), tránh lỗi lặp video/nguyên tác.
+  - Chuẩn hóa và pre-cache ngầm toàn bộ 10 biến thể outro sang định dạng MPEG-TS (`-cq 28 / 96k`) ngay lần đầu gặp thông số video mới, giúp nối ghép bằng `concat -c copy` (`0%` re-encode) chỉ trong ~`0.4–1.4s`.
+  - Video Short thiếu trên `4.0s` tiếp tục tự động xử lý làm chậm tốc độ cao bằng `-itsscale` (zero re-encode cho clip `≥ 40s`) hoặc `h264_nvenc` / `libx264`.
+
+## Cải thiện
+- **Tăng Tốc Toàn Quy Trình Phát Hiện → Tải → Upload TikTok Direct API (Nhanh Gấp Nhiều Lần)**:
+  - **Giai đoạn 1 (Quét Kênh)**: Quét song song RSS đa luồng và gọi Direct REST `playlistItems` kèm xoay vòng Key Pool thông minh thay thế thư viện tuần tự chậm.
+  - **Giai đoạn 2 (Tải YouTube & Xử Lý Video)**: Giữ nóng phiên `yt-dlp` theo luồng (`_YTDLP_POOL`), tối ưu tải mảnh song song và lược bỏ bước remux `+faststart` dư thừa.
+  - **Giai đoạn 3 (VOD Upload & Xuất Bản)**:
+    - Pre-fetch ngầm Bước 1 (STS Auth) và Bước 2 (`ApplyUploadInner`) ngay khi phát hiện video mới đang tải; gộp chờ phiên đang khởi tạo (`_PREFETCH_INFLIGHT`) tránh bắn trùng Bước 1; làm ấm trước 4 socket HTTP/1.1 tới CDN ở background.
+    - Bật truyền đa luồng `4–6` workers HTTP/1.1 Multi-TCP cho video Short dải `2–16 MB` và tái sử dụng trực tiếp phiên kết nối CDN sang Bước 4 Commit & Proxy session sang Bước 5 Xuất bản.
+    - Cache trích xuất Cookie SQLite theo `mtime + WAL`, giảm thời gian đọc xuống `< 10 ms`.
+- **An Toàn Lưu Trữ Khi Cập Nhật Bản Đóng Gói**: Tự động lưu cache `.ts` của outro ra `%LOCALAPPDATA%\TikTokAutoUploader\outro_cache` thay vì ghi vào trong thư mục `_internal/`, bảo toàn cache qua các lần nâng cấp phiên bản.
+
 # Phiên bản 1.4.1
 
 ## Sửa lỗi (Hotfix)

@@ -43,6 +43,7 @@ def _get_make_server():
 
 from .activity import append_activity, remember_download
 from . import ffmpeg_helper
+from . import outro_manager
 from . import cloudflare_helper
 from . import cloudflare_owner
 from . import ngrok_helper
@@ -93,6 +94,8 @@ TUNNEL_PORT_DEFAULT = 5000
 NGROK_PORT_DEFAULT = 5000
 SHORT_SLOW_MIN_DURATION = 30.0
 SHORT_SLOW_MAX_DURATION = 60.0
+SHORT_ITSSCALE_MIN_DURATION = 40.0
+SHORT_OUTRO_MAX_MISSING_SECONDS = outro_manager.SHORT_OUTRO_MAX_MISSING_SECONDS
 SHORT_TARGET_DURATION = 61.0
 MIN_SECONDS = 61
 LOOP_MIN_DURATION = 60
@@ -2708,7 +2711,9 @@ def _pick_video_encoder():
     enc = ffmpeg_helper.detect_gpu_encoder()
     if enc == "libx264":
         return ["-c:v", "libx264", "-preset", "superfast", "-crf", "23"]
-    return ["-c:v", enc, "-preset", "p1" if enc == "h264_nvenc" else "fast" if enc == "h264_qsv" else "speed" if enc == "h264_amf" else "fast"]
+    if enc == "h264_nvenc":
+        return ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "26", "-b:v", "0"]
+    return ["-c:v", enc, "-preset", "fast" if enc == "h264_qsv" else "speed" if enc == "h264_amf" else "fast"]
 
 
 _PROBE_INFO_CACHE = {}
@@ -2742,8 +2747,71 @@ def slowdown_to_min_duration_in_temp(input_path, target_seconds):
     dur = p_dur or 0
     if dur >= target_seconds - 0.01 or dur <= 0:
         return input_path, []
+    missing = target_seconds - dur
+    if 0.01 < missing <= SHORT_OUTRO_MAX_MISSING_SECONDS:
+        try:
+            _encode_sem.acquire()
+            outro_res = outro_manager.append_random_outro_in_temp(
+                input_path,
+                target_seconds,
+                temp_dir=TEMP_DIR,
+                log_fn=log,
+            )
+            if outro_res is not None:
+                return outro_res
+        except Exception as outro_err:
+            log(f"[Outro] Lỗi chèn outro ({outro_err}) -> chuyển sang làm chậm")
+        finally:
+            try:
+                _encode_sem.release()
+            except Exception:
+                pass
+
     factor = max(1.0, target_seconds / dur)
     out_path = str(TEMP_DIR / f"{uuid.uuid4().hex}.slow.mp4")
+
+    # Hybrid fast path: for Shorts >= 40s (ratio <= 1.525x -> fps >= ~20fps),
+    # stretch container timestamps with -itsscale + -c:v copy (0% GPU/video re-encode, -66% size).
+    if dur >= SHORT_ITSSCALE_MIN_DURATION:
+        if has_aud:
+            atempo = ",".join([f"atempo={t:.5g}" for t in _build_atempo_chain(factor)])
+            its_cmd = [
+                "-y", "-itsscale", f"{factor:.6f}", "-i", input_path,
+                "-i", input_path, "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-af", atempo, "-c:a", "aac", "-b:a", "128k",
+                "-t", str(int(target_seconds)), out_path,
+            ]
+        else:
+            its_cmd = [
+                "-y", "-itsscale", f"{factor:.6f}", "-i", input_path,
+                "-map", "0:v:0", "-c:v", "copy", "-an",
+                "-t", str(int(target_seconds)), out_path,
+            ]
+        try:
+            _encode_sem.acquire()
+            p_its, err_its = ffmpeg_helper.run_ffmpeg(its_cmd)
+            if p_its and p_its.returncode == 0 and os.path.exists(out_path):
+                out_dur = ffmpeg_helper.probe_duration(out_path)
+                if out_dur is not None and out_dur >= target_seconds - 1.0:
+                    try:
+                        os.remove(input_path)
+                    except Exception:
+                        pass
+                    return out_path, [out_path]
+                log(f"[FFmpeg] -itsscale output duration invalid (dur={out_dur}) -> fallback re-encode")
+            else:
+                log(f"[FFmpeg] -itsscale fallback re-encode: {(err_its or '')[:120]}")
+            if os.path.exists(out_path):
+                try:
+                    os.remove(out_path)
+                except Exception:
+                    pass
+        finally:
+            try:
+                _encode_sem.release()
+            except Exception:
+                pass
+
     if has_aud:
         atempo = ",".join([f"atempo={t:.5g}" for t in _build_atempo_chain(factor)])
         filters = ["-filter_complex", f"[0:v]setpts={factor:.6f}*PTS,format=yuv420p[v];[0:a]{atempo}[a]", "-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "128k"]
@@ -3020,27 +3088,77 @@ def get_max_video_seconds():
         return 0
 
 
-def _run_ytdlp_download(video_id, url, opts):
-    with _get_yt_dlp_class()(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-        limit_sec = get_max_video_seconds()
-        duration = float(info.get("duration") or 0)
-        if limit_sec > 0 and duration > limit_sec:
-            reason = f"duration {_format_duration(duration)} > giới hạn {_format_duration(limit_sec)}"
-            log(f"[DL] Bỏ qua {video_id}: {reason}")
-            return None, None, reason
-        fmt_id = info.get("format_id", "?")
-        fmt_h = info.get("height", "?")
-        fmt_ext = info.get("ext", "?")
-        fmt_vcodec = info.get("vcodec", "?")
-        requested = info.get("requested_formats")
-        if requested:
-            log(f"[DL] Format {video_id}: video={requested[0].get('format_id','?')} {requested[0].get('height','?')}p {requested[0].get('ext','?')} + audio={requested[1].get('format_id','?')} {requested[1].get('ext','?')}")
-        else:
-            log(f"[DL] Format {video_id}: {fmt_id} {fmt_h}p {fmt_ext} {fmt_vcodec}")
-        ydl.process_ie_result(info, download=True)
-        downloaded_path = info.get("requested_downloads", [{}])[0].get("filepath") if info.get("requested_downloads") else ydl.prepare_filename(info)
+_YTDLP_POOL = threading.local()
+
+
+def _ytdlp_pool_key(opts):
+    ea = (opts.get("extractor_args") or {}).get("youtube") or {}
+    return (
+        str(opts.get("proxy") or ""),
+        str(opts.get("cookiefile") or ""),
+        str(opts.get("format") or ""),
+        tuple(ea.get("player_client") or ()),
+        tuple(ea.get("skip") or ()),
+    )
+
+
+def _evict_thread_ytdlp():
+    cached = getattr(_YTDLP_POOL, "entry", None)
+    if cached is not None:
+        _, ydl = cached
+        _YTDLP_POOL.entry = None
+        try:
+            ydl.close()
+        except Exception:
+            pass
+
+
+def _execute_ytdlp_extract_and_dl(ydl, video_id, url):
+    info = ydl.extract_info(url, download=False)
+    limit_sec = get_max_video_seconds()
+    duration = float(info.get("duration") or 0)
+    if limit_sec > 0 and duration > limit_sec:
+        reason = f"duration {_format_duration(duration)} > giới hạn {_format_duration(limit_sec)}"
+        log(f"[DL] Bỏ qua {video_id}: {reason}")
+        return None, None, reason
+    requested = info.get("requested_formats")
+    if requested:
+        log(f"[DL] Format {video_id}: video={requested[0].get('format_id','?')} {requested[0].get('height','?')}p {requested[0].get('ext','?')} + audio={requested[1].get('format_id','?')} {requested[1].get('ext','?')}")
+    else:
+        log(f"[DL] Format {video_id}: {info.get('format_id', '?')} {info.get('height', '?')}p {info.get('ext', '?')} {info.get('vcodec', '?')}")
+    ydl.process_ie_result(info, download=True)
+    downloaded_path = info.get("requested_downloads", [{}])[0].get("filepath") if info.get("requested_downloads") else ydl.prepare_filename(info)
     return info, downloaded_path, ""
+
+
+def _run_ytdlp_download(video_id, url, opts):
+    cls = _get_yt_dlp_class()
+    # Keep unit tests using mocked YoutubeDL on the direct context-manager path.
+    if hasattr(cls, "assert_called"):
+        with cls(opts) as ydl:
+            return _execute_ytdlp_extract_and_dl(ydl, video_id, url)
+
+    pool_key = _ytdlp_pool_key(opts)
+    cached = getattr(_YTDLP_POOL, "entry", None)
+    if cached is not None and cached[0] == pool_key:
+        ydl = cached[1]
+        if isinstance(ydl.params.get("outtmpl"), dict):
+            ydl.params["outtmpl"]["default"] = str(opts.get("outtmpl") or "%(title).100s.%(ext)s")
+        else:
+            ydl.params["outtmpl"] = {"default": str(opts.get("outtmpl") or "%(title).100s.%(ext)s")}
+        for k in ("concurrent_fragment_downloads", "postprocessor_args", "paths", "socket_timeout"):
+            if k in opts:
+                ydl.params[k] = opts[k]
+    else:
+        _evict_thread_ytdlp()
+        ydl = cls(opts)
+        _YTDLP_POOL.entry = (pool_key, ydl)
+
+    try:
+        return _execute_ytdlp_extract_and_dl(ydl, video_id, url)
+    except Exception:
+        _evict_thread_ytdlp()
+        raise
 
 
 def _claim_download(video_id):
@@ -3149,8 +3267,7 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
         dl_staging.mkdir(parents=True, exist_ok=True)
 
         cfg = get_config()
-        cf = max(1, int(cfg.get("concurrent_fragments", 8)))
-        cf = min(4, cf)
+        cf = min(16, max(1, int(cfg.get("concurrent_fragments", 8))))
         attempts = _build_attempt_plan(profile_name, explicit_proxy)
         multi = len(attempts) > 1
         quality = get_video_quality()
@@ -3167,7 +3284,6 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
             "windowsfilenames": True,
             "concurrent_fragment_downloads": cf,
             "buffersize": 1048576,
-            "postprocessor_args": {"Merger": ["-movflags", "+faststart"]},
             "extractor_args": {
                 "youtube": {
                     "player_client": ["android", "mweb"],

@@ -31,6 +31,7 @@ log_backup.txt
 updater_config.json
 upload_benchmarks.jsonl
 monetization_cache.json
+outros/.cache/
 patchright_diagnostics/
 youtube_monitor_ngrok/
 captured_*
