@@ -122,6 +122,40 @@ class TestCookieExtractor(unittest.TestCase):
         ua3, _ = CookieExtractor.extract_user_agent_and_fingerprint(cfg3)
         self.assertEqual(ua3, DEFAULT_FALLBACK_UA)
 
+    def test_extract_chromium_v24_sha256_prefixed_aes_gcm_cookies(self):
+        """Chromium 130+ (meta.version=24) chèn 32 byte SHA256(host_key) đầu cookie — phải cắt sạch để không dính control chars."""
+        import hashlib
+        from unittest.mock import patch
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        aes_key = b"K" * 32
+        aesgcm = AESGCM(aes_key)
+
+        def encrypt_v24(host_key: str, plain: bytes) -> bytes:
+            nonce = b"N" * 12
+            payload = hashlib.sha256(host_key.encode("utf-8")).digest() + plain
+            return b"v10" + nonce + aesgcm.encrypt(nonce, payload, None)
+
+        sample_cookies = [
+            {"host_key": ".tiktok.com", "name": "sessionid", "value": "", "encrypted_value": encrypt_v24(".tiktok.com", b"real_sid_v24")},
+            {"host_key": "www.tiktok.com", "name": "tt_csrf_token", "value": "", "encrypted_value": encrypt_v24("www.tiktok.com", b"real_csrf_v24")},
+        ]
+        self._create_sample_cookies_db(sample_cookies)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR)")
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('version', '24')")
+        conn.commit()
+        conn.close()
+
+        cfg = {"browser_profile_path": str(self.temp_dir)}
+        with patch.object(CookieExtractor, "get_aes_key_from_local_state", return_value=aes_key):
+            ok, header, cookies_map, _ = CookieExtractor.extract_cookies(cfg)
+
+        self.assertTrue(ok)
+        self.assertEqual(cookies_map.get("sessionid"), "real_sid_v24")
+        self.assertEqual(cookies_map.get("tt_csrf_token"), "real_csrf_v24")
+        self.assertTrue(all(32 <= ord(ch) <= 126 for ch in header))
+
     def test_parse_cookie_header(self):
         """Kiểm tra parse chuỗi Cookie Header thành dict."""
         raw = "sessionid=12345; tt_csrf_token=abc; country=vn"

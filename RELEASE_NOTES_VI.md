@@ -1,3 +1,11 @@
+# Phiên bản 1.5.1
+
+## Sửa lỗi (Hotfix)
+- **Khắc phục triệt để lỗi `Bước 1 thất bại: HTTP 400 - Reference #253 (errors.edgesuite.net)` khi đăng bài / chạy Lịch đăng (`AutoSchedule`)**:
+  - Tự động cắt bỏ chính xác 32 byte tiền tố `SHA256(host_key)` của cơ sở dữ liệu Cookie Chromium 130+ (`meta.version ≥ 24`) khi giải mã AES-GCM (`v10`/`v11`), loại bỏ hoàn toàn các byte điều khiển nhị phân bị Akamai Edge từ chối.
+  - Bỏ qua an toàn các cookie mã hóa `v20` (Chrome App-Bound Encryption) thay vì giải mã thành byte rác, cho phép tự động fallback sang `cookie_str` sạch lưu trong cấu hình profile.
+  - Lọc sạch toàn bộ byte điều khiển ẩn (`0x00–0x1F`, `0x7F`) và ký tự ngoài ASCII chuẩn trên cả `Cookie` lẫn `User-Agent`, đồng thời hỗ trợ đọc chuỗi cookie dán nhiều dòng và định dạng `Netscape 7 cột`.
+
 # Phiên bản 1.5.0
 
 ## Điểm mới

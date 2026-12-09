@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import requests
 from requests.adapters import HTTPAdapter
 
-from tiktok_cookie_extractor import cookies_to_header_str
+from tiktok_cookie_extractor import cookies_to_header_str, sanitize_http_header_value
 from tiktok_sigv4 import sign_vod_request
 from tls_client_engine import TLSSessionWrapper, format_proxy_url
 
@@ -258,8 +258,12 @@ class TikTokVodUploader:
             raise VodUploadError("Tiến trình upload video đã bị hủy bỏ bởi người dùng.")
 
     def _get_common_headers(self) -> Dict[str, str]:
+        safe_ua = sanitize_http_header_value(self.user_agent) or (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        )
         raw = {
-            "User-Agent": self.user_agent,
+            "User-Agent": safe_ua,
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "en-US,en;q=0.9",
             "Referer": "https://www.tiktok.com/tiktokstudio/upload?from=webapp",
@@ -267,7 +271,7 @@ class TikTokVodUploader:
             "Cookie": cookies_to_header_str(self.session_cookies),
         }
         return {
-            str(k).encode("latin-1", "ignore").decode("latin-1"): str(v).encode("latin-1", "ignore").decode("latin-1")
+            sanitize_http_header_value(k): sanitize_http_header_value(v)
             for k, v in raw.items()
         }
 

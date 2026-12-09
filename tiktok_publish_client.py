@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from tiktok_cookie_extractor import cookies_to_header_str
+from tiktok_cookie_extractor import cookies_to_header_str, sanitize_http_header_value
 from tiktok_signer_bridge import sign_tiktok_url
 from tls_client_engine import TLSSessionWrapper
 
@@ -90,7 +90,10 @@ def check_schedule_capability(
     url = f"https://www.tiktok.com/api/v1/web/project/get/ab/?browser=chrome&ab_param={urllib.parse.quote(ab_param_val)}"
     
     headers = {
-        "User-Agent": str(ua).encode("latin-1", "ignore").decode("latin-1"),
+        "User-Agent": sanitize_http_header_value(ua) or (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": "https://www.tiktok.com/tiktokstudio/upload?from=creator_center&tab=video",
@@ -324,7 +327,10 @@ class TikTokPublishClient:
         """Xác nhận điều khoản lưu trữ video hẹn giờ (POST /api/v1/post_schedule/ack/?ack_type=2&aid=1988)."""
         url = "https://www.tiktok.com/api/v1/post_schedule/ack/?ack_type=2&aid=1988"
         headers = {
-            "User-Agent": str(self.user_agent).encode("latin-1", "ignore").decode("latin-1"),
+            "User-Agent": sanitize_http_header_value(self.user_agent) or (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "en-US,en;q=0.9",
             "Referer": "https://www.tiktok.com/tiktokstudio/upload?from=creator_center&tab=video",
@@ -517,7 +523,10 @@ class TikTokPublishClient:
         final_url = f"{POST_API_BASE}?{urllib.parse.urlencode(final_params)}"
 
         headers = {
-            "User-Agent": str(self.user_agent).encode("latin-1", "ignore").decode("latin-1"),
+            "User-Agent": sanitize_http_header_value(self.user_agent) or (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "en-US,en;q=0.9",
             "Referer": "https://www.tiktok.com/tiktokstudio/upload?from=creator_center&tab=video",

@@ -14,12 +14,15 @@ import json
 import logging
 import os
 from pathlib import Path
+import hashlib
 import shutil
 import sqlite3
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
+
+from tiktok_cookie_extractor import cookies_to_header_str, sanitize_http_header_value
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -171,7 +174,13 @@ class CookieExtractor:
         return None
 
     @classmethod
-    def decrypt_cookie_value(cls, encrypted_blob: bytes, aes_key: Optional[bytes]) -> str:
+    def decrypt_cookie_value(
+        cls,
+        encrypted_blob: bytes,
+        aes_key: Optional[bytes],
+        host_key: str = "",
+        db_meta_version: int = 0,
+    ) -> str:
         """Giải mã một giá trị cookie nhị phân Chromium Windows."""
         if not encrypted_blob:
             return ""
@@ -190,7 +199,12 @@ class CookieExtractor:
                 ciphertext = encrypted_blob[15:]
                 aesgcm = AESGCM(aes_key)
                 decrypted = aesgcm.decrypt(nonce, ciphertext, None)
-                return decrypted.decode("utf-8", errors="replace")
+                if len(decrypted) >= 32:
+                    if host_key and decrypted[:32] == hashlib.sha256(str(host_key).encode("utf-8")).digest():
+                        decrypted = decrypted[32:]
+                    elif int(db_meta_version or 0) >= 24:
+                        decrypted = decrypted[32:]
+                return sanitize_http_header_value(decrypted.decode("utf-8", errors="ignore"))
             except Exception as e:
                 logger.debug(f"Lỗi giải mã AESGCM cookie: {e}")
                 return ""
@@ -199,7 +213,12 @@ class CookieExtractor:
         try:
             decrypted = win32_crypt_unprotect_data(encrypted_blob)
             if decrypted:
-                return decrypted.decode("utf-8", errors="replace")
+                if len(decrypted) >= 32:
+                    if host_key and decrypted[:32] == hashlib.sha256(str(host_key).encode("utf-8")).digest():
+                        decrypted = decrypted[32:]
+                    elif int(db_meta_version or 0) >= 24:
+                        decrypted = decrypted[32:]
+                return sanitize_http_header_value(decrypted.decode("utf-8", errors="ignore"))
         except Exception:
             pass
 
@@ -298,6 +317,14 @@ class CookieExtractor:
             conn = sqlite3.connect(f"file:{db_to_open.resolve()}?mode=ro", uri=True, timeout=5.0)
             cur = conn.cursor()
 
+            db_meta_version = 0
+            try:
+                ver_row = cur.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
+                if ver_row and ver_row[0] is not None:
+                    db_meta_version = int(ver_row[0])
+            except Exception:
+                db_meta_version = 0
+
             query = (
                 "SELECT name, value, encrypted_value, host_key, path, expires_utc "
                 "FROM cookies "
@@ -313,11 +340,16 @@ class CookieExtractor:
 
                 final_val = ""
                 if val:
-                    final_val = val
+                    final_val = sanitize_http_header_value(val)
                 elif enc_val:
                     if isinstance(enc_val, bytes) and enc_val.startswith(b"v20"):
                         has_v20_encryption = True
-                    final_val = cls.decrypt_cookie_value(enc_val, aes_key)
+                    final_val = cls.decrypt_cookie_value(
+                        enc_val,
+                        aes_key,
+                        host_key=str(host_key or ""),
+                        db_meta_version=db_meta_version,
+                    )
 
                 if final_val:
                     entries.append({
@@ -388,7 +420,7 @@ class CookieExtractor:
                 cookies_map: Dict[str, str] = {}
                 for entry in sorted(entries, key=lambda e: _tiktok_domain_priority(e.get("domain", "")), reverse=True):
                     cookies_map[entry["name"]] = entry["value"]
-                header = "; ".join(f"{k}={v}" for k, v in cookies_map.items()) if cookies_map else str(saved_cookie)
+                header = cookies_to_header_str(cookies_map) if cookies_map else sanitize_http_header_value(saved_cookie)
                 return True, header, cookies_map, "Sử dụng cookie đã lưu trong cấu hình."
             return False, "", {}, "Không tìm thấy thư mục profile dữ liệu trình duyệt."
 
@@ -396,7 +428,7 @@ class CookieExtractor:
         if not db_ok:
             if db_err.startswith("Không tìm thấy file cơ sở dữ liệu Cookies") and saved_cookie:
                 cookies_map = cls.parse_cookie_header(str(saved_cookie))
-                return True, str(saved_cookie), cookies_map, "Sử dụng cookie đã lưu trong cấu hình."
+                return True, cookies_to_header_str(cookies_map), cookies_map, "Sử dụng cookie đã lưu trong cấu hình."
             return False, "", {}, db_err
 
         if not entries:
@@ -409,9 +441,8 @@ class CookieExtractor:
         for entry in sorted(entries, key=lambda e: _tiktok_domain_priority(e.get("domain", "")), reverse=True):
             cookies_map[entry["name"]] = entry["value"]
 
-        # Xây dựng Cookie Header RFC
-        parts = [f"{k}={v}" for k, v in cookies_map.items()]
-        cookie_header = "; ".join(parts)
+        # Xây dựng Cookie Header RFC (đã lọc sạch ký tự điều khiển)
+        cookie_header = cookies_to_header_str(cookies_map)
 
         # Kiểm tra sự hiện diện của sessionid
         if "sessionid" not in cookies_map:
@@ -456,6 +487,7 @@ class CookieExtractor:
                 except Exception:
                     pass
 
+        ua = sanitize_http_header_value(ua)
         if not ua:
             ua = DEFAULT_FALLBACK_UA
 

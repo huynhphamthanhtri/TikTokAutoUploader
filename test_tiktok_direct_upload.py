@@ -164,6 +164,97 @@ class TestCookieExtractor(unittest.TestCase):
             ok_empty, msg_empty, _ = check_profile_api_readiness({"browser_profile_path": str(Path(tmp_dir) / "nonexistent")})
             self.assertFalse(ok_empty)
 
+    def test_chromium_v24_sha256_prefix_stripped_cleanly(self):
+        """Chromium 130+ (meta.version=24) chèn 32 byte SHA256(host_key) trước giá trị thật; phải bóc sạch để không gây Akamai HTTP 400 #253."""
+        import hashlib
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from tiktok_cookie_extractor import _SQLITE_COOKIE_CACHE
+
+        _SQLITE_COOKIE_CACHE.clear()
+        aes_key = b"M" * 32
+        aesgcm = AESGCM(aes_key)
+
+        def encrypt_v24(host_key: str, plain: bytes) -> bytes:
+            nonce = b"1" * 12
+            payload = hashlib.sha256(host_key.encode("utf-8")).digest() + plain
+            return b"v10" + nonce + aesgcm.encrypt(nonce, payload, None)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            pdir = Path(tmp_dir)
+            net_dir = pdir / "Default" / "Network"
+            net_dir.mkdir(parents=True)
+            db_path = net_dir / "Cookies"
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR)")
+            conn.execute("INSERT INTO meta VALUES ('version', '24')")
+            conn.execute("CREATE TABLE cookies (creation_utc INTEGER, host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT)")
+            conn.execute("INSERT INTO cookies VALUES (1, '.tiktok.com', 'sessionid', '', ?, '/')", (encrypt_v24(".tiktok.com", b"real_sid_v24"),))
+            conn.execute("INSERT INTO cookies VALUES (2, 'www.tiktok.com', 'tt_csrf_token', '', ?, '/')", (encrypt_v24("www.tiktok.com", b"real_csrf_v24"),))
+            conn.commit()
+            conn.close()
+
+            with patch("tiktok_cookie_extractor.get_master_key", return_value=aes_key):
+                extracted = extract_cookies_from_profile_sqlite(pdir)
+
+            self.assertEqual(extracted.get("sessionid"), "real_sid_v24")
+            self.assertEqual(extracted.get("tt_csrf_token"), "real_csrf_v24")
+            hdr = cookies_to_header_str(extracted)
+            self.assertTrue(all(32 <= ord(c) <= 126 for c in hdr))
+
+    def test_v20_app_bound_ciphertext_discarded_for_fallback(self):
+        """Cookie v20 App-Bound Encryption không giải mã được phải bị bỏ qua để fallback sang cookie_str sạch."""
+        from tiktok_cookie_extractor import _SQLITE_COOKIE_CACHE
+
+        _SQLITE_COOKIE_CACHE.clear()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            pdir = Path(tmp_dir)
+            net_dir = pdir / "Default" / "Network"
+            net_dir.mkdir(parents=True)
+            db_path = net_dir / "Cookies"
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE cookies (creation_utc INTEGER, host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT)")
+            conn.execute("INSERT INTO cookies VALUES (1, '.tiktok.com', 'sessionid', '', ?, '/')", (b"v20\x01\x0b\x0e\x7f_app_bound_cipher",))
+            conn.execute("INSERT INTO cookies VALUES (2, '.tiktok.com', 'ttwid', '', ?, '/')", (b"\x01\x02\x7f_binary_junk",))
+            conn.commit()
+            conn.close()
+
+            extracted = get_profile_tiktok_cookies({
+                "browser_profile_path": str(pdir),
+                "cookie_str": "sessionid=clean_fallback_sid; tt_csrf_token=clean_tok",
+            })
+            self.assertEqual(extracted.get("sessionid"), "clean_fallback_sid")
+            self.assertEqual(extracted.get("tt_csrf_token"), "clean_tok")
+            self.assertNotIn("ttwid", extracted)
+
+    def test_dirty_multiline_netscape_control_chars_sanitized_before_headers(self):
+        """Multi-line, Netscape 7 cột, byte điều khiển (0x01-0x1F, 0x7F) và Latin-1 >0x7E phải được làm sạch trước khi dựng header."""
+        netscape = (
+            "# Netscape HTTP Cookie File\n"
+            "#HttpOnly_.tiktok.com\tTRUE\t/\tTRUE\t1800000000\tsessionid\tns_sid_ok\x01\x7f\n"
+            ".tiktok.com\tTRUE\t/\tTRUE\t1800000000\ttt_csrf_token\tns_csrf\xe9_ok\r\n"
+        )
+        parsed_ns = parse_cookie_string(netscape)
+        self.assertEqual(parsed_ns.get("sessionid"), "ns_sid_ok")
+        self.assertEqual(parsed_ns.get("tt_csrf_token"), "ns_csrf_ok")
+
+        multiline_raw = "sessionid=line1_sid\x0b\x0e\nuid_tt=778899\x7f\r\nbad=\xe9\x1f"
+        parsed_ml = parse_cookie_string(multiline_raw)
+        self.assertEqual(parsed_ml.get("sessionid"), "line1_sid")
+        self.assertEqual(parsed_ml.get("uid_tt"), "778899")
+
+        uploader = TikTokVodUploader(
+            session_cookies={"sessionid": "abc\x01\x7fdef\xe9", "ttwid": "123\nghi"},
+            user_agent="Mozilla/5.0\nEvil\x07UA\xe9Chrome/124",
+            use_session_pool=False,
+        )
+        hdrs = uploader._get_common_headers()
+        for k, v in hdrs.items():
+            self.assertTrue(all(32 <= ord(c) <= 126 for c in k), f"Dirty key: {k!r}")
+            self.assertTrue(all(32 <= ord(c) <= 126 for c in v), f"Dirty value for {k}: {v!r}")
+        self.assertEqual(hdrs["Cookie"], "sessionid=abcdef; ttwid=123ghi")
+
 
 
 class TestHashtagAndMarkupFormatter(unittest.TestCase):

@@ -12,6 +12,7 @@ Hỗ trợ chiến lược Hybrid:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -88,89 +89,176 @@ def get_master_key(local_state_path: Path) -> Optional[bytes]:
         return None
 
 
-def decrypt_cookie_value(encrypted_val: bytes, master_key: Optional[bytes]) -> str:
-    """Giải mã giá trị cookie mã hóa v10 / AES-GCM."""
+def _strip_chromium_domain_hash_prefix(
+    decrypted: bytes,
+    host_key: str = "",
+    db_meta_version: int = 0,
+) -> bytes:
+    """Loại bỏ 32 byte tiền tố SHA256(host_key) do Chromium >= 130 (DB version >= 24) chèn vào đầu cookie."""
+    if not decrypted or len(decrypted) < 32:
+        return decrypted
+    if host_key:
+        expected_prefix = hashlib.sha256(str(host_key).encode("utf-8")).digest()
+        if decrypted[:32] == expected_prefix:
+            return decrypted[32:]
+    if int(db_meta_version or 0) >= 24:
+        return decrypted[32:]
+    return decrypted
+
+
+def decrypt_cookie_value(
+    encrypted_val: bytes,
+    master_key: Optional[bytes],
+    host_key: str = "",
+    db_meta_version: int = 0,
+) -> str:
+    """Giải mã giá trị cookie mã hóa v10 / v11 (AES-GCM), bỏ qua v20 App-Bound và cắt tiền tố SHA256 Chromium >= 130."""
     if not encrypted_val:
         return ""
-    if not encrypted_val.startswith(b"v10") and not encrypted_val.startswith(b"v11"):
+    if encrypted_val.startswith(b"v20"):
+        logger.debug("Bỏ qua cookie App-Bound Encryption (v20) để tránh lọt byte nhị phân vào Cookie header.")
+        return ""
+
+    if encrypted_val.startswith(b"v10") or encrypted_val.startswith(b"v11"):
+        if not master_key or not AESGCM_AVAILABLE:
+            return ""
         try:
-            return encrypted_val.decode("utf-8", errors="ignore")
+            nonce = encrypted_val[3:15]
+            ciphertext_with_tag = encrypted_val[15:]
+            aesgcm = AESGCM(master_key)
+            decrypted = aesgcm.decrypt(nonce, ciphertext_with_tag, None)
+            decrypted = _strip_chromium_domain_hash_prefix(
+                decrypted,
+                host_key=host_key,
+                db_meta_version=db_meta_version,
+            )
+            return sanitize_http_header_value(decrypted.decode("utf-8", errors="ignore"))
         except Exception:
             return ""
 
-    if not master_key or not AESGCM_AVAILABLE:
-        return ""
+    raw_plain = _dpapi_decrypt(encrypted_val)
+    if raw_plain is not None:
+        raw_plain = _strip_chromium_domain_hash_prefix(
+            raw_plain,
+            host_key=host_key,
+            db_meta_version=db_meta_version,
+        )
+        return sanitize_http_header_value(raw_plain.decode("utf-8", errors="ignore"))
 
-    try:
-        nonce = encrypted_val[3:15]
-        ciphertext_with_tag = encrypted_val[15:]
-        aesgcm = AESGCM(master_key)
-        decrypted = aesgcm.decrypt(nonce, ciphertext_with_tag, None)
-        return decrypted.decode("utf-8", errors="ignore")
-    except Exception:
-        return ""
+    if all(32 <= b <= 126 for b in encrypted_val):
+        return sanitize_http_header_value(encrypted_val.decode("ascii", errors="ignore"))
+    return ""
+
+
+_COOKIE_KEY_FORBIDDEN = set('[]{}()<>@,:;\\"/ ?=\t\r\n')
 
 
 def parse_cookie_string(cookie_str: str) -> Dict[str, str]:
-    """Parse chuỗi cookie (hỗ trợ cả JSON Array và chuỗi HTTP header `k1=v1; k2=v2`)."""
+    """Parse chuỗi cookie (hỗ trợ JSON Array/Dict, Netscape cookies.txt 7 cột, multi-line và `k1=v1; k2=v2`)."""
     cookies: Dict[str, str] = {}
     if not cookie_str:
         return cookies
 
-    clean_str = cookie_str.strip()
+    clean_str = str(cookie_str).strip()
 
-    # 1. Thử parse dạng JSON Array: [{"name": "...", "value": "..."}, ...]
-    if clean_str.startswith("[") and clean_str.endswith("]"):
+    # 1. Thử parse dạng JSON Array hoặc JSON Object
+    if (clean_str.startswith("[") and clean_str.endswith("]")) or (
+        clean_str.startswith("{") and clean_str.endswith("}")
+    ):
         try:
-            items = json.loads(clean_str)
-            if isinstance(items, list):
-                for item in items:
+            parsed_json = json.loads(clean_str)
+            if isinstance(parsed_json, dict) and isinstance(parsed_json.get("cookies"), list):
+                parsed_json = parsed_json["cookies"]
+            if isinstance(parsed_json, list):
+                for item in parsed_json:
                     if isinstance(item, dict):
-                        k = str(item.get("name") or "").strip()
-                        v = str(item.get("value") or "").strip()
-                        if k and not any(ch in k for ch in '[]{}":;, \t\r\n'):
+                        k = sanitize_http_header_value(item.get("name") or "")
+                        v = sanitize_http_header_value(item.get("value") or "")
+                        if k and not any(ch in k for ch in _COOKIE_KEY_FORBIDDEN):
                             cookies[k] = v
+                return cookies
+            if isinstance(parsed_json, dict):
+                for k_raw, v_raw in parsed_json.items():
+                    k = sanitize_http_header_value(k_raw)
+                    v = sanitize_http_header_value("" if v_raw is None else v_raw)
+                    if k and not any(ch in k for ch in _COOKIE_KEY_FORBIDDEN):
+                        cookies[k] = v
                 return cookies
         except Exception:
             pass
 
-    # 2. Parse dạng chuỗi `k1=v1; k2=v2`
-    for part in clean_str.split(";"):
-        part = part.strip()
-        if not part or "=" not in part:
+    # 2. Hỗ trợ từng dòng (Netscape 7 cột có \t hoặc multi-line HTTP header)
+    for line in re.split(r"[\r\n]+", clean_str):
+        stripped = line.strip()
+        if not stripped:
             continue
-        key, val = part.split("=", 1)
-        k = key.strip()
-        v = val.strip()
-        # Loại bỏ các key rác chứa ký tự JSON hoặc không hợp lệ
-        if k and not any(ch in k for ch in '[]{}":;, \t\r\n'):
-            cookies[k] = v
+        if stripped.startswith("#HttpOnly_"):
+            stripped = stripped[len("#HttpOnly_"):].strip()
+        elif stripped.startswith("#"):
+            continue
+        if "\t" in stripped:
+            cols = stripped.split("\t")
+            if len(cols) >= 7:
+                k = sanitize_http_header_value(cols[5])
+                v = sanitize_http_header_value(cols[6])
+                if k and not any(ch in k for ch in _COOKIE_KEY_FORBIDDEN):
+                    cookies[k] = v
+                continue
+
+        # 3. Parse dạng chuỗi `k1=v1; k2=v2` trên từng dòng
+        for part in stripped.split(";"):
+            part = part.strip()
+            if not part or "=" not in part:
+                continue
+            key, val = part.split("=", 1)
+            k = sanitize_http_header_value(key)
+            v = sanitize_http_header_value(val)
+            if k and not any(ch in k for ch in _COOKIE_KEY_FORBIDDEN):
+                cookies[k] = v
 
     return cookies
 
 
+def sanitize_http_header_value(s: Any) -> str:
+    """Chỉ giữ ký tự ASCII in được (0x20-0x7E) nhằm ngăn Akamai HTTP 400 #253 và lỗi header."""
+    if s is None:
+        return ""
+    return "".join(ch for ch in str(s) if 32 <= ord(ch) <= 126).strip()
+
+
 def sanitize_latin1(s: str) -> str:
-    """Loại bỏ các ký tự ngoài bảng mã latin-1 (ord > 255) để tránh lỗi HTTP header encoding."""
+    """Loại bỏ ký tự điều khiển (0x00-0x1F, 0x7F) và ký tự ngoài ASCII chuẩn."""
     if not s:
         return ""
-    return str(s).encode("latin-1", "ignore").decode("latin-1")
+    return "".join(ch for ch in str(s) if 32 <= ord(ch) <= 126)
 
 
 def cookies_to_header_str(cookies: Dict[str, str]) -> str:
-    """Chuyển dict cookie thành chuỗi Cookie header HTTP hợp lệ và sạch sẽ."""
+    """Chuyển dict cookie thành chuỗi Cookie header HTTP sạch 100% (ASCII 0x20-0x7E)."""
     parts = []
     for k, v in cookies.items():
-        if not k or not v:
+        if not k or v is None or v == "":
             continue
-        clean_k = sanitize_latin1(str(k))
-        clean_v = sanitize_latin1(str(v))
+        clean_k = sanitize_http_header_value(k)
+        clean_v = sanitize_http_header_value(v).replace(";", "")
         if not clean_k or not clean_v:
             continue
-        # Bỏ qua các key rác
-        if any(ch in clean_k for ch in '[]{}":;, \t\r\n'):
+        if any(ch in clean_k for ch in _COOKIE_KEY_FORBIDDEN):
             continue
         parts.append(f"{clean_k}={clean_v}")
     return "; ".join(parts)
+
+
+def _tiktok_cookie_domain_rank(host_key: str) -> int:
+    """Ưu tiên domain chính (0 = cao nhất) khi tổng hợp từ SQLite."""
+    host = str(host_key or "").strip().lower()
+    if host in ("www.tiktok.com", ".www.tiktok.com"):
+        return 0
+    if host in (".tiktok.com", "tiktok.com"):
+        return 1
+    if host.endswith(".tiktok.com"):
+        return 2
+    return 3
 
 
 def extract_cookies_from_profile_sqlite(profile_dir: Path) -> Dict[str, str]:
@@ -230,33 +318,60 @@ def extract_cookies_from_profile_sqlite(profile_dir: Path) -> Dict[str, str]:
 
     # Copy ra temp file để tránh database is locked
     temp_dir = tempfile.gettempdir()
-    temp_db_path = Path(temp_dir) / f"tk_cookie_{os.getpid()}_{id(cookie_db_path)}.db"
+    temp_prefix = f"tk_cookie_{os.getpid()}_{id(cookie_db_path)}"
+    temp_db_path = Path(temp_dir) / f"{temp_prefix}.db"
+    temp_wal_path = Path(temp_dir) / f"{temp_prefix}.db-wal"
+    temp_shm_path = Path(temp_dir) / f"{temp_prefix}.db-shm"
     try:
         shutil.copy2(cookie_db_path, temp_db_path)
+        wal_src = cookie_db_path.parent / (cookie_db_path.name + "-wal")
+        shm_src = cookie_db_path.parent / (cookie_db_path.name + "-shm")
+        if wal_src.exists():
+            shutil.copy2(wal_src, temp_wal_path)
+        if shm_src.exists():
+            shutil.copy2(shm_src, temp_shm_path)
+
         conn = sqlite3.connect(f"file:{temp_db_path}?mode=ro", uri=True)
         cur = conn.cursor()
-        
+
+        db_meta_version = 0
+        try:
+            ver_row = cur.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
+            if ver_row and ver_row[0] is not None:
+                db_meta_version = int(ver_row[0])
+        except Exception:
+            db_meta_version = 0
+
         rows = cur.execute(
             "SELECT name, value, encrypted_value, host_key FROM cookies "
             "WHERE host_key LIKE '%.tiktok%' OR host_key LIKE '%tiktok.com%'"
         ).fetchall()
 
-        for name, plain_val, enc_val, host_key in rows:
-            val = plain_val or ""
+        # Xếp domain phụ xử lý trước để domain chính (rank=0) ghi đè cuối cùng và thắng
+        rows_sorted = sorted(rows, key=lambda r: _tiktok_cookie_domain_rank(r[3]), reverse=True)
+        for name, plain_val, enc_val, host_key in rows_sorted:
+            val = sanitize_http_header_value(plain_val) if plain_val else ""
             if not val and enc_val:
-                val = decrypt_cookie_value(enc_val, master_key)
-            if val:
-                cookies_result[name] = val
+                val = decrypt_cookie_value(
+                    enc_val,
+                    master_key,
+                    host_key=str(host_key or ""),
+                    db_meta_version=db_meta_version,
+                )
+            clean_name = sanitize_http_header_value(name)
+            if clean_name and val and not any(ch in clean_name for ch in _COOKIE_KEY_FORBIDDEN):
+                cookies_result[clean_name] = val
 
         conn.close()
     except Exception as e:
         logger.debug(f"Lỗi đọc SQLite cookies từ {cookie_db_path}: {e}")
     finally:
-        if temp_db_path.exists():
-            try:
-                temp_db_path.unlink()
-            except Exception:
-                pass
+        for tp in (temp_db_path, temp_wal_path, temp_shm_path):
+            if tp.exists():
+                try:
+                    tp.unlink()
+                except Exception:
+                    pass
 
     if cache_key is not None and cookies_result:
         with _SQLITE_COOKIE_CACHE_LOCK:
