@@ -64,7 +64,11 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
             },
             {
                 "kind": "step",
-                "text": "Kích hoạt bản quyền: Nhập License Key được cấp ở lần mở đầu tiên. Phần mềm tự động ghi nhớ và xác thực siêu tốc từ bộ nhớ đệm an toàn trên máy tính của bạn ở những lần mở sau.",
+                "text": "Tải tài nguyên lần đầu: Khi mở lần đầu (nếu thiếu bộ trình duyệt chống phát hiện hoặc công cụ hỗ trợ mạng/video), hãy bấm 'Tiếp tục' trên hộp thoại 'Tải tài nguyên' để app tự tải và cài đặt trọn bộ kèm thanh tiến trình.",
+            },
+            {
+                "kind": "step",
+                "text": "Kích hoạt bản quyền & Khởi động siêu tốc: Nhập License Key ở lần mở đầu tiên. Từ bản v1.4.7+, phần mềm ghi nhớ bản quyền an toàn và tối ưu tải bảng điều khiển giúp mở hàng trăm tài khoản chỉ trong vài giây.",
             },
             {
                 "kind": "step",
@@ -72,7 +76,7 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
             },
             {
                 "kind": "step",
-                "text": "Tự động cập nhật: Phần mềm tích hợp tính năng kiểm tra phiên bản mới từ máy chủ. Khi có bản phát hành mới, ứng dụng sẽ thông báo để bạn cập nhật chỉ với 1 click.",
+                "text": "Tự động cập nhật (1-Click): Khi có phiên bản mới, thông báo sẽ hiện ngay trong ứng dụng. Bạn chỉ cần bấm cập nhật — dữ liệu tài khoản và bộ nhớ đệm outro tự động được bảo toàn nguyên vẹn qua các lần nâng cấp.",
             },
             {
                 "kind": "warn",
@@ -160,8 +164,12 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
                 "text": "Sau khi đăng nhập thành công vào trang chủ TikTok, hãy đóng cửa sổ trình duyệt. Phần mềm sẽ tự động nhận diện và lưu phiên làm việc mới.",
             },
             {
+                "kind": "step",
+                "text": "Kiểm tra Live Cookie hàng loạt: Mở tính năng 'Kiểm tra Live Cookie' để rà soát nhanh hàng loạt tài khoản (chế độ kiểm tra nhanh qua API hoặc kiểm tra trực tiếp bằng trình duyệt).",
+            },
+            {
                 "kind": "bullet",
-                "text": "Huy hiệu trạng thái trực quan: 🟢 Cookie Sống (sẵn sàng đăng bài) | 🔴 Cookie Die (phiên hết hạn) | ⚪ Chưa Có Cookie.",
+                "text": "Huy hiệu & Tương thích Cookie đa định dạng (v1.5.1): 🟢 Cookie Sống | 🔴 Cookie Die | ⚪ Chưa Có Cookie. Hệ thống hỗ trợ đọc cả dữ liệu trình duyệt Chromium đời mới, tự động làm sạch ký tự ẩn khi dán cookie nhiều dòng / file cookie văn bản (.txt) / JSON và tự dự phòng sang cookie đã lưu nếu trình duyệt hệ thống khóa mã hóa.",
             },
             {
                 "kind": "warn",
@@ -182,11 +190,15 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
             },
             {
                 "kind": "step",
-                "text": "Bộ phân trang mượt mà: Lựa chọn hiển thị 10, 20, 50 hoặc 100 tài khoản trên mỗi trang ở góc dưới bảng điều khiển, giúp phần mềm phản hồi nhanh và cuộn mượt mà ngay cả khi quản trị hàng trăm profile.",
+                "text": "Bộ phân trang mượt mà: Mặc định hiển thị 50 dòng/trang (có thể chọn 10, 20, 50 hoặc 100 tài khoản ở góc dưới bảng), cuộn mượt mà ngay cả khi vận hành 800+ hồ sơ.",
             },
             {
                 "kind": "step",
-                "text": "Tìm kiếm nhanh: Gõ tên tài khoản, TikTok ID hoặc ghi chú vào ô tìm kiếm ở đầu bảng để lọc danh sách tức thì.",
+                "text": "Tìm kiếm nhanh & Xem lịch trên bảng: Gõ tên tài khoản, TikTok ID, ghi chú hoặc mốc lịch hẹn (cột Tiến Độ Đăng hiển thị '📅 Đến ... (X clip)') vào ô tìm kiếm ở đầu bảng để lọc tức thì.",
+            },
+            {
+                "kind": "step",
+                "text": "⚡ Check Thông Tin Nhanh (Không mở trình duyệt, v1.4.7+): Chọn 1 hoặc nhiều tài khoản rồi dùng 'Check Thông Tin' để lấy tức thì TikTok ID, số Follower, lượt xem 30 ngày gần nhất, tổng lượt xem và hỗ trợ đổi tên hiển thị (Nickname) trực tiếp.",
             },
             {
                 "kind": "step",
@@ -232,7 +244,7 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
             },
             {
                 "kind": "step",
-                "text": "Chế độ tải lên Direct API siêu tốc (v1.2.7): Mặc định phần mềm áp dụng chế độ Tự động thông minh (Auto). Video được tải lên trực tiếp qua hệ thống API ngầm, giúp đăng video siêu nhanh, không chiếm chuột/bàn phím và tiết kiệm tối đa bộ nhớ máy tính.",
+                "text": "Chế độ tải lên Direct API siêu tốc (v1.5.0+): Mặc định phần mềm khởi tạo sẵn phiên tải lên song song ngay lúc video mới vừa xuất hiện, rồi truyền file qua 4–6 luồng trực tiếp (không tốn dung lượng Proxy, lên tới 8 luồng cho file lớn) giúp đăng video nhanh gấp nhiều lần mà không chiếm chuột/bàn phím.",
             },
             {
                 "kind": "step",
@@ -244,11 +256,11 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
             },
             {
                 "kind": "bullet",
-                "text": "Tự động tối ưu: Phần mềm tự động điều chỉnh độ dài một số video ngắn khi cần thiết để phù hợp với quy định đăng video của TikTok.",
+                "text": "🎬 Tự động chèn Outro Logo TikTok & Kéo Dài Short (v1.5.0+):\n- Video Short đạt chuẩn nhưng còn thiếu ≤ 4 giây (khoảng 57–60.9 giây): Hệ thống tự động chọn ngẫu nhiên không lặp lại 1 trong 10 mẫu Outro đồ họa điện tử + âm thanh riêng (720×1280, không chữ, dùng chung mọi quốc gia) để nối lên ≥ 61 giây chỉ trong ~0.5 giây mà không làm mờ video gốc hay bị đánh lỗi lặp hình.\n- Video thiếu trên 4 giây: Tự động làm chậm mượt mà lên ≥ 61 giây giúp bảo toàn chất lượng khi đăng kiếm tiền.",
             },
             {
                 "kind": "bullet",
-                "text": "Lên lịch đăng theo giờ hẹn: Nếu bạn muốn phân bổ hàng loạt video theo các khung giờ vàng cố định trong nhiều ngày và có thể tắt máy tính hoàn toàn, hãy sử dụng tính năng Lên Lịch Đăng (Mục 6).",
+                "text": "Lên lịch đăng theo khung giờ vàng: Nếu muốn lên lịch nhiều ngày cho 800+ tài khoản theo đúng múi giờ Proxy từng kênh, hãy sử dụng Tab Lịch Đăng (Mục 6).",
             },
             {
                 "kind": "warn",
@@ -260,12 +272,12 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
         "id": "auto_schedule",
         "tag": "schedule",
         "icon": "📅",
-        "title": "6. Lên Lịch Đăng TikTok & Hẹn Giờ Server",
-        "subtitle": "1-Click lên lịch tự động, hẹn giờ máy chủ TikTok, phân bổ khung giờ vàng và chống trùng lịch",
+        "title": "6. Lên Lịch Đăng TikTok & Khung Giờ Vàng",
+        "subtitle": "1-Click lên lịch 800+ tài khoản theo múi giờ Proxy, random khung giờ vàng, chống trùng IP và đăng bù thông minh",
         "blocks": [
             {
                 "kind": "intro",
-                "text": "Tính năng Lịch Đăng giúp bạn lên lịch xuất bản hàng chục, hàng trăm video cho nhiều tài khoản TikTok cùng lúc theo các khung giờ vàng chỉ với 1 cú nhấp chuột.",
+                "text": "Hệ thống Lịch Đăng tự động hóa hoàn toàn việc phân bổ video cho hàng chục đến 800+ tài khoản qua Direct API theo đúng múi giờ địa phương của từng Proxy.",
             },
             {
                 "kind": "step",
@@ -273,35 +285,35 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
             },
             {
                 "kind": "step",
-                "text": "Nạp video: Bấm 'Chọn thư mục' để nạp toàn bộ video trong thư mục, hoặc bấm 'Chọn từng file' để nạp danh sách file video mong muốn. Hệ thống tự động phân bổ đều video cho các tài khoản theo thuật toán công bằng.",
+                "text": "Nạp video (tối đa 60 phút): Bấm '📂 Chọn Thư Mục Video' hoặc '➕ Thêm File Video' để phân bổ đều cho các tài khoản. Nếu có file không hợp lệ, bấm nút '⚠️ Video bị bỏ qua [🔍 Xem chi tiết]' để xem phân loại lỗi tiếng Việt, mở file hoặc xuất danh sách.",
             },
             {
                 "kind": "step",
-                "text": "Công thức tiêu đề thông minh: Tự động tạo tiêu đề hấp dẫn với các thẻ: {filename} (tên file gốc), {index} (số thứ tự), {date} (ngày đăng), {time} (giờ đăng), {profile} (tên hồ sơ) kèm bảng xem trước mẫu tức thì.",
+                "text": "Công thức đặt tiêu đề & Khử lặp: Dùng thẻ {filename}, {index}, {date}, {time}, {profile}. Nếu tiêu đề và tên file bị lặp từ khóa, hệ thống hiện cảnh báo ngay kèm nút '⚡ Khử Lặp' (bảo toàn 100% hashtag tiếng Việt có dấu và dấu gạch dưới).",
             },
             {
                 "kind": "step",
-                "text": "Khung giờ vàng & Độ trễ chống bot (Jitter): Lựa chọn các khung giờ vàng (Sáng 06:00-08:00, Trưa 11:00-13:00, Chiều 17:00-19:00, Tối 19:00-22:00) và cài đặt độ lệch ngẫu nhiên (ví dụ 10-15 phút) để các kênh không đăng trùng giây, tránh bị thuật toán TikTok nhận diện là hành vi máy móc.",
+                "text": "🔄 Đồng bộ giờ Proxy & Random Khung Giờ Vàng: Bấm '🔄 Đồng bộ giờ Proxy' để tự nhận diện múi giờ theo khu vực IP của từng tài khoản (hiện ở cột 'Khu Vực (Proxy)'). Chọn 'Bắt đầu: Hôm nay / Ngày mai' và tích chọn 4 khung giờ vàng: Sáng (8h-9h15), Trưa (11h45-13h), Chiều (17h30-18h45), Tối (20h-21h30) — phần mềm tự random phút ngẫu nhiên bên trong khung.",
             },
             {
                 "kind": "step",
-                "text": "☁️ Hẹn giờ trên Server TikTok: Video được tải trước lên máy chủ TikTok và ghim lịch phát hành chính thức (hẹn trước tối đa 10 ngày). Sau khi lên lịch xong, bạn có thể TẮT MÁY TÍNH HOÀN TOÀN, TikTok sẽ tự động công khai video đúng giờ hẹn.",
+                "text": "Chống trùng IP quy mô 800+ tài khoản: Cài đặt 'Số luồng đăng song song (khác Proxy)' (1–15 luồng) và 'Nghỉ giữa 2 acc chung Proxy' (mặc định tối thiểu 15 phút). Các tài khoản dùng chung một Proxy sẽ tự động được rải sang các khung giờ khác nhau để tránh đăng trùng lúc.",
             },
             {
                 "kind": "step",
-                "text": "💻 Quản lý hàng đợi trên máy tính: Video lưu trữ trên máy tính, phần mềm chạy ngầm và tự động tải video lên khi đến mốc thời gian đã định.",
+                "text": "Vận hành tự động qua hàng đợi máy & Đăng bù thông minh: Phần mềm chạy mặc định chế độ treo máy tự động đăng qua Direct API (các bản ghi Server TikTok cũ tự động chuyển vào nhóm lưu trữ). Khi mở lại máy hoặc máy thức dậy từ Sleep: trong khung 07:00–22:59 giờ Proxy sẽ đăng bù ngay 1 bài và dàn đều các bài còn lại; nếu rơi vào ban đêm (23:00–06:59) sẽ tự dời sang khung giờ vàng sáng gần nhất để tránh flop kênh.",
             },
             {
                 "kind": "step",
-                "text": "Giải quyết xung đột trùng lịch: Nếu tài khoản đã có bài chờ đăng từ trước, phần mềm sẽ hiển thị hộp thoại cảnh báo với 3 giải pháp an toàn: Nối tiếp (xếp lịch mới bắt đầu từ ngày hôm sau của lịch cũ - Khuyên dùng), Ghi đè (hủy lịch cũ, áp dụng lịch mới) hoặc Bỏ qua (chỉ lên lịch cho tài khoản còn trống).",
+                "text": "Giải quyết xung đột trùng lịch: Nếu tài khoản đã có bài chờ từ trước, chọn: Nối tiếp (khuyên dùng), Ghi đè lịch cũ hoặc Bỏ qua các profile đang bận.",
             },
             {
                 "kind": "bullet",
-                "text": "Tác vụ điều khiển tại Tab Lịch Đăng: Quản lý chi tiết toàn bộ hàng đợi bài đăng; bạn có thể bấm 'Bắt Đầu Chạy Lịch', 'Tạm Dừng', 'Đăng Ngay Lập Tức', 'Thử Lại Lỗi' hoặc 'Hủy Lịch'.",
+                "text": "Điều khiển trên Tab Lịch Đăng (đồng bộ theo Dự án đang chọn): Dùng các nút '▶ Bật Canh Giờ', '⏸ Tạm Dừng Canh Giờ', '⚡ Đăng Ngay Lập Tức', '🔄 Thử Lại Lỗi', '✕ Hủy Lịch', '🗑 Xóa Bản Ghi', '🧹 Dọn Dẹp Đã Xong' và bộ lọc 'Đang hoạt động / Đã lưu trữ'.",
             },
             {
                 "kind": "warn",
-                "text": "Đối với chế độ Hẹn giờ trên Server TikTok, thời gian hẹn cần cách thời điểm hiện tại tối thiểu 15 phút và tối đa 10 ngày theo đúng quy định của TikTok.",
+                "text": "Nhớ bấm '▶ Bật Canh Giờ' và giữ ứng dụng chạy ở khay hệ thống (Minimize) để các bài hẹn giờ được tự động đăng đúng khung giờ vàng.",
             },
             {
                 "kind": "shortcut",
@@ -315,31 +327,31 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
         "tag": "youtube",
         "icon": "📺",
         "title": "7. Tải Video YouTube & Lọc Shorts",
-        "subtitle": "Tự động bắt video mới từ YouTube, lọc thời lượng Shorts và tải hàng loạt",
+        "subtitle": "Giám sát tốc độ cao, rải kênh đa profile, kho Cookie xoay vòng, Outro thông minh và kiểm tra kênh >48h",
         "blocks": [
             {
                 "kind": "intro",
-                "text": "Hệ thống YouTube Studio tự động phát hiện khi các kênh YouTube bạn theo dõi phát hành video mới, tự tải về và chuyển vào thư mục chờ đăng của tài khoản TikTok tương ứng.",
+                "text": "Hệ thống YouTube Studio quét song song hàng chục kênh, tự động bắt video mới ngay khi xuất bản (kèm tái học giờ đăng định kỳ mỗi 3 ngày), tự xử lý độ dài Short/Outro và đẩy về đúng hồ sơ TikTok.",
             },
             {
                 "kind": "step",
-                "text": "Thêm kênh theo dõi: Dán đường link kênh YouTube cần theo dõi và sử dụng bộ tìm kiếm nhanh để chọn tài khoản TikTok nhận video.",
+                "text": "Thêm 1 kênh hoặc Rải Kênh Hàng Loạt (v1.4.4+): Dán URL/@handle vào '+ Thêm Kênh Vào Hệ Thống' cùng '🔍 Chọn' profile nhận. Khi có nhiều kênh, bấm '🔀 Rải Kênh Cho Nhiều Profile...' để phân bổ tự động theo vòng tròn (Round-Robin) hoặc ghép 1-1 cực nhanh.",
             },
             {
                 "kind": "step",
-                "text": "Thiết lập thời lượng Shorts cho từng kênh: Bạn có thể cài đặt ngưỡng thời lượng tối thiểu cho video Short (mặc định 30 giây). Các video dưới ngưỡng này sẽ tự động được chuyển vào thư mục riêng để bạn kiểm duyệt, tránh đăng video quá ngắn vi phạm chính sách kiếm tiền.",
+                "text": "Mốc Short tối thiểu & Áp dụng hàng loạt (v1.4.7+): Cài đặt 'Mốc Short tối thiểu (s)' (mặc định 30s) và 'Giới hạn video (phút)' (mặc định 60 phút) rồi bấm 'Áp dụng tất cả' để đồng bộ cho toàn bộ kênh cũ lẫn mới. Video đạt mốc Short nhưng chưa đủ 61s sẽ tự động nối 1 trong 10 Outro điện tử (nếu thiếu ≤ 4s) hoặc kéo dài mượt (nếu thiếu > 4s).",
             },
             {
                 "kind": "step",
-                "text": "Bấm 'Bắt Đầu' trong tab YouTube Studio để kích hoạt chế độ tự động nhận thông báo video mới.",
+                "text": "🔍 Kiểm Tra Kênh (>48h) & Cột 'Chuẩn Đăng Tải': Bấm nút '🔍 Kiểm Tra Kênh (>48h)' để rà nhanh 10 video mới nhất của các kênh lâu chưa có bài, giúp phân biệt chính xác kênh ngưng ra video hay do video mới không đạt điều kiện (quá ngắn dưới mốc Shorts, quá dài hoặc là Live/Phát trực tiếp) để lọc và xử lý hàng loạt.",
             },
             {
                 "kind": "step",
-                "text": "Tải Hàng Loạt (Batch Download): Khi cần tải nhiều video cùng lúc theo danh sách, chuyển sang tab Tải Hàng Loạt, dán danh sách link YouTube, chọn tài khoản nhận và bấm 'Tải'.",
+                "text": "🍪 Kho Tài Khoản YouTube (Xoay vòng tải thông minh, v1.4.0+): Mở '🍪 Quản Lý Kho Cookie' hoặc bấm '+ Đăng Nhập Nhanh' để lưu nhiều tài khoản YouTube (có thể gắn Proxy riêng từng acc). Bình thường app ưu tiên tải nhanh không cần cookie; khi YouTube đòi xác minh bot mới tự xoay vòng cookie trong Kho và tạm cách ly 5 phút nếu một cookie bị giới hạn.",
             },
             {
                 "kind": "step",
-                "text": "Khi gặp thông báo YouTube yêu cầu xác minh bot: Bấm chọn đường dẫn file cookie YouTube trong cài đặt hoặc gán proxy cho tài khoản rồi tải lại.",
+                "text": "Vận hành & Tải Hàng Loạt: Bấm '▶ Bắt Đầu Giám Sát' (hoặc '⚡ Quét Ngay' khi cần quét tức thì, dùng '🔑 Nhóm API Key' để xoay vòng quota). Ngoài ra có thể chuyển sang tab Tải Hàng Loạt để dán danh sách link YouTube tải theo yêu cầu.",
             },
             {
                 "kind": "shortcut",
@@ -488,11 +500,15 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
             },
             {
                 "kind": "step",
-                "text": "Bảo trì trình duyệt: Nếu trình duyệt gặp sự cố hiển thị hoặc chiếm nhiều dung lượng, vào menu Cài Đặt → chọn 'Reset Browser' để dọn dẹp bộ nhớ đệm an toàn mà không làm mất thông tin tài khoản.",
+                "text": "Đảm bảo gói Browser chuyên dụng đã tải đủ: Luôn dùng bộ trình duyệt chuyên dụng đi kèm từ mục 'Tải tài nguyên' để lưu cookie tương thích 100%, hạn chế mở cùng lúc quá nhiều cửa sổ hoặc dùng chung hồ sơ với Chrome cá nhân bên ngoài.",
             },
             {
                 "kind": "step",
-                "text": "Cập nhật công cụ tải: Khi việc tải video YouTube gặp trục trặc, bấm nút 'Cập nhật yt-dlp' trên giao diện YouTube Studio để nhận bản nâng cấp mới nhất.",
+                "text": "Tự động phục hồi đường truyền nhận thông báo YouTube: Khi mạng bị gián đoạn tạm thời khiến kết nối nhận video mới giảm chất lượng, hệ thống tự động kiểm tra và khởi tạo lại kênh kết nối ngầm.",
+            },
+            {
+                "kind": "step",
+                "text": "Bảo trì trình duyệt & Cập nhật công cụ: Vào Cài Đặt → 'Reset Browser' để dọn bộ nhớ đệm an toàn; bấm 'Cập nhật yt-dlp' trong tab YouTube Studio khi tải video gặp trục trặc.",
             },
         ],
     },
@@ -501,11 +517,11 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
         "tag": "errors",
         "icon": "🛠️",
         "title": "12. Xử Lý Lỗi Thường Gặp",
-        "subtitle": "Hướng dẫn xử lý nhanh 11 tình huống thực tế thường gặp theo từng bước",
+        "subtitle": "Hướng dẫn xử lý nhanh 12 tình huống thực tế thường gặp theo từng bước",
         "blocks": [
             {
                 "kind": "intro",
-                "text": "Dưới đây là các tình huống phổ biến và cách khắc phục nhanh chóng:",
+                "text": "Dưới đây là các tình huống phổ biến (đã cập nhật tới bản v1.5.1) và cách khắc phục nhanh chóng:",
             },
             {
                 "kind": "bullet",
@@ -521,7 +537,7 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
             },
             {
                 "kind": "bullet",
-                "text": "4. YouTube yêu cầu xác minh bot:\n- Dấu hiệu: Thông báo 'Sign in to confirm you're not a bot' khi tải video YouTube.\n- Cách xử lý: Thêm file cookie YouTube đã đăng nhập trong cài đặt hoặc gán proxy cho tài khoản nhận video.\n- Khi nào cần liên hệ hỗ trợ: Khi đã nạp cookie YouTube mới mà vẫn báo lỗi tương tự.",
+                "text": "4. YouTube yêu cầu xác minh bot:\n- Dấu hiệu: Thông báo 'Sign in to confirm you're not a bot' khi tải video YouTube.\n- Cách xử lý: Vào Tab YouTube Studio → bấm '🍪 Quản Lý Kho Cookie' hoặc '+ Đăng Nhập Nhanh' để thêm 1–3 tài khoản YouTube vào Kho Tài Khoản YouTube (có thể gắn Proxy riêng từng tài khoản) rồi tải lại.\n- Khi nào cần liên hệ hỗ trợ: Khi các tài khoản trong Kho đều hiển thị 'Hết hạn' dù mới đăng nhập lại.",
             },
             {
                 "kind": "bullet",
@@ -545,11 +561,15 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
             },
             {
                 "kind": "bullet",
-                "text": "10. Lỗi hẹn giờ Server TikTok:\n- Dấu hiệu: Báo lỗi 'Thời gian hẹn giờ không hợp lệ' hoặc không ghim được lịch lên TikTok.\n- Cách xử lý: Đảm bảo thời gian hẹn cách thời điểm hiện tại ít nhất 15 phút và không quá 10 ngày; kiểm tra xem múi giờ máy tính có bị lệch không.\n- Khi nào cần liên hệ hỗ trợ: Khi thời gian hẹn hợp lệ nhưng máy chủ TikTok liên tục từ chối.",
+                "text": "10. Bài lịch đăng bị dời giờ khi mở lại máy hoặc đổi múi giờ:\n- Dấu hiệu: Sau khi tắt máy qua đêm hoặc thay đổi Proxy, giờ đăng tự động dịch sang hôm sau.\n- Cách xử lý: Nếu lỡ hẹn trong khung ban đêm (23:00–06:59 giờ Proxy), hệ thống chủ động dời sang khung giờ vàng sáng hôm sau để tránh flop kênh; hãy bấm '🔄 Đồng bộ giờ Proxy' khi đổi Proxy và đảm bảo đã bấm '▶ Bật Canh Giờ'.\n- Khi nào cần liên hệ hỗ trợ: Khi đang bật Canh Giờ đúng khung hoạt động ban ngày nhưng bài không tự chạy.",
             },
             {
                 "kind": "bullet",
-                "text": "11. Tác vụ lịch đăng báo lỗi (Failed):\n- Dấu hiệu: Trong bảng Lịch Đăng, tác vụ chuyển sang màu đỏ 'FAILED' hoặc cookie hết hạn khi đến giờ hẹn.\n- Cách xử lý: Kiểm tra lại cookie của tài khoản (nếu die thì mở trình duyệt login lại); chọn dòng tác vụ lỗi rồi bấm nút 'Thử Lại Lỗi' trên thanh công cụ để đưa video trở lại hàng đợi.\n- Khi nào cần liên hệ hỗ trợ: Khi tài khoản cookie sống nhưng tác vụ liên tục báo lỗi khi đăng bài.",
+                "text": "11. Lỗi 'Bước 1 thất bại: HTTP 400 - Reference #253' hoặc hàng loạt tác vụ Lịch Đăng báo 'Đăng lỗi':\n- Dấu hiệu: Nhật ký hiện 'HTTP 400 - Reference #253 (errors.edgesuite.net)' khi đăng bài hoặc chạy Lịch Đăng.\n- Cách xử lý: Cập nhật phần mềm lên phiên bản mới nhất (v1.5.1+) để tự làm sạch cookie/header; đảm bảo đã tải đủ trình duyệt ở mục 'Tải tài nguyên' (nếu hồ sơ từng đăng nhập trên Chrome hệ thống bị khóa mã hóa thì bấm 'Login/Mở trình duyệt' đăng nhập lại 1 lần hoặc dán cookie sạch); sau đó vào Tab Lịch Đăng bấm '🔄 Thử Lại Lỗi' để chạy lại ngay toàn bộ bài bị lỗi.\n- Khi nào cần liên hệ hỗ trợ: Khi đã lên bản v1.5.1+, Cookie Sống bình thường mà vẫn báo lỗi HTTP 400.",
+            },
+            {
+                "kind": "bullet",
+                "text": "12. Kênh YouTube vẫn ra video mới nhưng phần mềm không tải về:\n- Dấu hiệu: Kiểm tra trên web thấy kênh vừa đăng clip nhưng thư mục TikTok không nhận được video.\n- Cách xử lý: Bấm '🔍 Kiểm Tra Kênh (>48h)' tại Tab YouTube Studio và xem cột 'Chuẩn Đăng Tải' để biết video mới có bị dưới 'Mốc Short tối thiểu (s)', vượt 'Giới hạn video (phút)' hay là phát trực tiếp (Live) không; đồng thời kiểm tra tình trạng API Key và bấm '▶ Bắt Đầu Giám Sát'.\n- Khi nào cần liên hệ hỗ trợ: Khi video hoàn toàn đạt chuẩn trong cột Chuẩn Đăng Tải nhưng quá 30 phút vẫn chưa tải.",
             },
             {
                 "kind": "note",
@@ -992,7 +1012,7 @@ def build_guide_workspace(
     search_entry = ctk.CTkEntry(
         intro_header,
         textvariable=search_var,
-        placeholder_text="🔍 Tìm hướng dẫn, ví dụ: đăng nhập, proxy, YouTube, KYC, thống kê, quét trùng, API, lỗi...",
+        placeholder_text="🔍 Tìm hướng dẫn: đăng nhập, rải kênh, kho cookie, giờ vàng, outro, >48h, KYC, quét trùng, #253...",
         height=32,
         corner_radius=8,
         font=("Segoe UI", 11),

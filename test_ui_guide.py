@@ -33,7 +33,7 @@ EXPECTED_TITLES = [
     "3. Đăng Nhập Và Quản Lý Cookie",
     "4. Quản Lý Danh Sách Tài Khoản, Dự Án & Check Post",
     "5. Đăng Video Tự Động Theo Thư Mục",
-    "6. Lên Lịch Đăng TikTok & Hẹn Giờ Server",
+    "6. Lên Lịch Đăng TikTok & Khung Giờ Vàng",
     "7. Tải Video YouTube & Lọc Shorts",
     "8. Thu Nhập, Quỹ Kiếm Tiền & KYC",
     "9. Thống Kê & Báo Cáo Hiệu Suất",
@@ -148,6 +148,17 @@ class TestGuideSectionsSchemaAndContent(unittest.TestCase):
             "khung giờ vàng",
             "Check Post",
             "Server TikTok",
+            "Kho Tài Khoản YouTube",
+            "Rải Kênh",
+            "Kiểm Tra Kênh (>48h)",
+            "Chuẩn Đăng Tải",
+            "Check Thông Tin",
+            "Đồng bộ giờ Proxy",
+            "Bật Canh Giờ",
+            "Thử Lại Lỗi",
+            "Khử Lặp",
+            "Outro",
+            "Reference #253",
         ]
         for term in essential_terms:
             self.assertIn(term.lower(), all_user_text.lower(), f"Thiếu từ khóa thân thiện người dùng: '{term}'")
@@ -226,6 +237,11 @@ class TestGuidePureLogic(unittest.TestCase):
         # Query "xác minh bot"
         res_bot = filter_guide_sections(GUIDE_SECTIONS, query="xác minh bot", category_tag="all")
         self.assertGreaterEqual(len(res_bot), 1)
+
+        # Queries cho tính năng mới v1.4.0 - v1.5.1
+        for kw in ("outro", "reference #253", "rải kênh"):
+            res_kw = filter_guide_sections(GUIDE_SECTIONS, query=kw, category_tag="all")
+            self.assertGreaterEqual(len(res_kw), 1, f"Không tìm thấy hướng dẫn cho '{kw}'")
 
         # Query không tồn tại
         res_empty = filter_guide_sections(GUIDE_SECTIONS, query="chuoi_khong_ton_tai_xyz_12345", category_tag="all")

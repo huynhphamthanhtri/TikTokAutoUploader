@@ -1,3 +1,10 @@
+# Phiên bản 1.5.2
+
+## Cải thiện
+- **Cập nhật toàn diện Tab Hướng Dẫn Sử Dụng (HDSD) trong ứng dụng**:
+  - Đồng bộ đầy đủ hướng dẫn thao tác và tên nút bấm thực tế cho các tính năng mới: `Check Thông Tin` nhanh không mở trình duyệt, `🔀 Rải Kênh Cho Nhiều Profile...`, `🔍 Kiểm Tra Kênh (>48h)` & cột `Chuẩn Đăng Tải`, `🍪 Kho Tài Khoản YouTube (Xoay vòng tải)`, `Mốc Short tối thiểu (s)` hàng loạt, tự động ghép **10 mẫu Outro điện tử Logo TikTok** (`≤ 4s`) và lên lịch `800+` tài khoản theo múi giờ Proxy (`🔄 Đồng bộ giờ Proxy`, `⚡ Khử Lặp`, `▶ Bật Canh Giờ`).
+  - Nâng cấp mục **Xử Lý Lỗi Thường Gặp** lên 12 tình huống thực tế (bổ sung cách xử lý nhanh lỗi `HTTP 400 - Reference #253` kết hợp nút `🔄 Thử Lại Lỗi` và cách kiểm tra kênh YouTube ra video nhưng bị lọc bỏ).
+
 # Phiên bản 1.5.1
 
 ## Sửa lỗi (Hotfix)
