@@ -1,3 +1,12 @@
+# Phiên bản 1.5.3
+
+## Sửa lỗi
+- **Khắc phục lỗi tải YouTube `format_unavailable` (`Requested format is not available`) do YouTube SABR-only**: Bỏ ép cứng `player_client=["android", "mweb"]` trong cấu hình tải mặc định (chuyển sang chuỗi client mặc định của `yt-dlp`), đồng thời bổ sung trigger `format_unavailable` để chuỗi fallback đi tiếp sang `direct-alt-client` (`visionos`/`android_vr` với bộ chọn `compat_fmt`) và nhánh cookie fallback thay vì dừng sớm ở `[2/3]`.
+
+## Cải thiện
+- **Nâng cấp `yt-dlp` lên `2026.12.06`**: Hỗ trợ client `visionos` kháng SABR mới nhất cho luồng tải ẩn danh và fallback.
+- **Chống spam log `[WebSub] POST verified bytes=412`**: Lọc sớm các thông báo WebSub `0 entries` (như thông báo xóa/ẩn video `<at:deleted-entry>`), vẫn trả `200 OK` cho Google Hub nhưng không đưa vào queue xử lý và gộp log tối đa 1 dòng mỗi 60 giây.
+
 # Phiên bản 1.5.2
 
 ## Cải thiện

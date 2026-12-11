@@ -932,7 +932,7 @@ def _ytdlp_alternate_client():
         available = set(INNERTUBE_CLIENTS.keys())
     except Exception:
         return ""
-    for candidate in ("mweb", "android", "ios", "web_embedded", "web_safari"):
+    for candidate in ("visionos", "android_vr", "ios", "web_safari", "web_embedded", "mweb", "android"):
         if candidate in available:
             return candidate
     return ""
@@ -1062,10 +1062,10 @@ def _build_attempt_plan(profile_name, explicit_proxy=None):
     alt_client = _ytdlp_alternate_client()
     if alt_client:
         attempts.append(YtdlpAttempt(
-            "direct-alt-client", "direct", "", False, fast_fmt,
-            "403/block/reload -> alternate client",
+            "direct-alt-client", "direct", "", False, compat_fmt,
+            "403/format/block/reload -> alternate client",
             player_client=alt_client,
-            triggers=(FAILURE_HTTP_403, FAILURE_YOUTUBE_BLOCK, FAILURE_AUTH_REQUIRED, FAILURE_RETRY),
+            triggers=(FAILURE_HTTP_403, FAILURE_FORMAT_UNAVAILABLE, FAILURE_YOUTUBE_BLOCK, FAILURE_AUTH_REQUIRED, FAILURE_RETRY),
         ))
     if use_cookies and not cookie_first:
         resolved_fb = _resolve_cookies_file()
@@ -1073,7 +1073,7 @@ def _build_attempt_plan(profile_name, explicit_proxy=None):
             attempts.append(YtdlpAttempt(
                 "direct-cookies", "direct", "", True, fast_fmt,
                 "auth/403 -> cookies",
-                triggers=(FAILURE_HTTP_403, FAILURE_AUTH_REQUIRED, FAILURE_YOUTUBE_BLOCK, FAILURE_RETRY),
+                triggers=(FAILURE_HTTP_403, FAILURE_FORMAT_UNAVAILABLE, FAILURE_AUTH_REQUIRED, FAILURE_YOUTUBE_BLOCK, FAILURE_RETRY),
                 cookies_path=resolved_fb,
             ))
             attempts.append(YtdlpAttempt(
@@ -1966,6 +1966,25 @@ channels_store = ChannelsStore(CHANNELS_JSON)
 channels_store.load()
 flask_app = None
 _flask_app_lock = threading.Lock()
+_websub_empty_lock = threading.Lock()
+_websub_empty_count = 0
+_websub_empty_last_log_ts = 0.0
+WEBSUB_EMPTY_LOG_INTERVAL_SEC = 60.0
+
+
+def _record_empty_websub_post(byte_len):
+    """Throttle logging for 0-entry WebSub POSTs (e.g. deleted-entry tombstones)."""
+    global _websub_empty_count, _websub_empty_last_log_ts
+    now = time.monotonic()
+    should_log_count = 0
+    with _websub_empty_lock:
+        _websub_empty_count += 1
+        if _websub_empty_last_log_ts == 0.0 or (now - _websub_empty_last_log_ts) >= WEBSUB_EMPTY_LOG_INTERVAL_SEC:
+            should_log_count = _websub_empty_count
+            _websub_empty_count = 0
+            _websub_empty_last_log_ts = now
+    if should_log_count:
+        log(f"[WebSub] Bỏ qua {should_log_count} thông báo rỗng/xóa video (0 entries, bytes={byte_len})")
 
 
 def _get_flask_app():
@@ -2026,15 +2045,18 @@ def _get_flask_app():
                 return "Invalid signature", 401
             data = payload.decode("utf-8", errors="ignore")
             last_callback_post_time = datetime.now(timezone.utc).isoformat()
-            websub_payload_queue.put((data, last_callback_post_time))
-            if _predictive_scheduler:
-                try:
-                    entries = _parse_websub_xml(data)
-                    for vid, cid, pub in entries:
-                        _predictive_scheduler.trigger_immediate_poll(cid)
-                except Exception:
-                    pass
-            log(f"[WebSub] POST verified bytes={len(data)}")
+            entries = _parse_websub_xml(data)
+            if entries:
+                websub_payload_queue.put((data, last_callback_post_time))
+                if _predictive_scheduler:
+                    try:
+                        for vid, cid, pub in entries:
+                            _predictive_scheduler.trigger_immediate_poll(cid)
+                    except Exception:
+                        pass
+                log(f"[WebSub] POST verified bytes={len(data)}")
+            else:
+                _record_empty_websub_post(len(data))
             return "", 200
 
         @app.route("/youtube_health")
@@ -3284,11 +3306,6 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
             "windowsfilenames": True,
             "concurrent_fragment_downloads": cf,
             "buffersize": 1048576,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["android", "mweb"],
-                }
-            },
             "check_formats": False,
             "merge_output_format": "mp4",
             "nopart": True,

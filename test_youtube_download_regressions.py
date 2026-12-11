@@ -845,5 +845,124 @@ class TestVideoQualityConfigAndPlans(unittest.TestCase):
         self.assertEqual(proxy_1080.format_selector, core.FORMAT_FAST_1080P)
 
 
+class TestSabrFixAndWebsubThrottle(unittest.TestCase):
+    def test_download_base_opts_does_not_force_android_mweb(self):
+        from youtube_monitor.core import _download_one_result
+        captured_opts = []
+        with tempfile.TemporaryDirectory() as folder:
+            def fake_run(video_id, url, opts):
+                captured_opts.append(opts)
+                d = os.path.dirname(opts["outtmpl"])
+                path = os.path.join(d, "ok.mp4")
+                with open(path, "wb") as f:
+                    f.write(b"x")
+                return {"title": "T", "duration": 30}, path, ""
+
+            cfg = dict(CONFIG_BASE)
+            with patch.multiple(
+                "youtube_monitor.core",
+                _claim_download=MagicMock(return_value=True),
+                channels_store=MagicMock(
+                    get_meta=MagicMock(return_value={"folder": folder, "profile_name": "", "process_short": False}),
+                    mark_seen_only=MagicMock(),
+                ),
+                get_config=MagicMock(return_value=cfg),
+                get_video_quality=MagicMock(return_value="720p"),
+                _resolve_cookies_file=MagicMock(return_value=None),
+                _ytdlp_alternate_client=MagicMock(return_value="android_vr"),
+                _proxy_for_profile=MagicMock(return_value=None),
+                append_activity=MagicMock(),
+                append_csv_log=MagicMock(),
+                remember_download=MagicMock(),
+            ):
+                with patch("youtube_monitor.core._run_ytdlp_download", side_effect=fake_run):
+                    with patch("youtube_monitor.core._finalize_video", side_effect=lambda p, o, t, v: p):
+                        outcome = _download_one_result("c", "TESpjE4gVTA")
+        self.assertTrue(outcome.ok)
+        self.assertEqual(len(captured_opts), 1)
+        ea_yt = (captured_opts[0].get("extractor_args") or {}).get("youtube") or {}
+        self.assertNotIn("player_client", ea_yt)
+
+    def test_format_unavailable_advances_to_alt_client_and_cookies(self):
+        from youtube_monitor.core import (
+            FAILURE_FORMAT_UNAVAILABLE,
+            FORMAT_COMPAT_720P,
+            _build_attempt_plan,
+            _select_next_attempt,
+        )
+        cfg = dict(CONFIG_BASE)
+        with patch("youtube_monitor.core.get_config", return_value=cfg), \
+             patch("youtube_monitor.core.get_video_quality", return_value="720p"), \
+             patch("youtube_monitor.core._ytdlp_alternate_client", return_value="android_vr"), \
+             patch("youtube_monitor.core._resolve_cookies_file", return_value="c:/tmp/c.txt"), \
+             patch("youtube_monitor.core._proxy_for_profile", return_value=None):
+            attempts = _build_attempt_plan("P1")
+
+        visited = [attempts[0]]
+        idx = 0
+        while True:
+            nxt = _select_next_attempt(attempts, idx, FAILURE_FORMAT_UNAVAILABLE)
+            if nxt is None:
+                break
+            visited.append(attempts[nxt])
+            idx = nxt
+
+        visited_names = [a.name for a in visited]
+        self.assertEqual(visited_names[:4], ["direct-primary", "direct-alt-format", "direct-alt-client", "direct-cookies"])
+        alt_client_attempt = visited[2]
+        self.assertEqual(alt_client_attempt.format_selector, FORMAT_COMPAT_720P)
+        self.assertEqual(alt_client_attempt.player_client, "android_vr")
+
+    def test_alternate_client_prefers_sabr_resilient_client(self):
+        from youtube_monitor.core import _ytdlp_alternate_client
+        client = _ytdlp_alternate_client()
+        self.assertIn(client, ("visionos", "android_vr"))
+
+    def test_websub_empty_deleted_entry_post_throttled_and_not_enqueued(self):
+        import queue as _q
+        import youtube_monitor.core as core
+
+        deleted_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<feed xmlns:at="http://purl.org/atompub/tombstones/1.0" xmlns="http://www.w3.org/2005/Atom">'
+            b'<at:deleted-entry ref="yt:video:SXXaOiLRM5U" when="2026-12-11T11:38:21+00:00">'
+            b'<link href="https://www.youtube.com/watch?v=SXXaOiLRM5U"/>'
+            b'<at:by><name>Test</name></at:by>'
+            b'</at:deleted-entry></feed>'
+        )
+        valid_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">'
+            b'<entry><yt:videoId>TESpjE4gVTA</yt:videoId><yt:channelId>UChLDrcDOQ_Glt1o0tS0k05A</yt:channelId>'
+            b'<published>2026-12-11T13:04:39+00:00</published></entry></feed>'
+        )
+
+        isolated_q = _q.Queue()
+        logs = []
+        app = core._get_flask_app()
+        client = app.test_client()
+
+        with patch.object(core, "websub_payload_queue", isolated_q), \
+             patch.object(core, "_verify_websub_signature", return_value=True), \
+             patch.object(core, "_callback_owner_token", ""), \
+             patch.object(core, "_predictive_scheduler", None), \
+             patch.object(core, "_websub_empty_count", 0), \
+             patch.object(core, "_websub_empty_last_log_ts", 0.0), \
+             patch.object(core, "log", side_effect=logs.append):
+            for _ in range(5):
+                resp = client.post("/youtube_callback", data=deleted_xml)
+                self.assertEqual(resp.status_code, 200)
+
+            self.assertTrue(isolated_q.empty())
+            self.assertEqual(len(logs), 1)
+            self.assertIn("0 entries", logs[0])
+
+            resp_valid = client.post("/youtube_callback", data=valid_xml)
+            self.assertEqual(resp_valid.status_code, 200)
+            self.assertEqual(isolated_q.qsize(), 1)
+            self.assertEqual(len(logs), 2)
+            self.assertIn("[WebSub] POST verified bytes=", logs[1])
+
+
 if __name__ == "__main__":
     unittest.main()
