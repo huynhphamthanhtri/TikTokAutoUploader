@@ -436,5 +436,126 @@ class PatchrightBrowserTests(unittest.TestCase):
         self.assertEqual(self.browser.status().profile_paths, ())
 
 
+class DriverDisconnectRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.profile = self.temp_dir.name
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _make_raising_playwright(self, error_cls, message):
+        pw = FakePlaywright()
+
+        async def _fail_launch(**_kwargs):
+            raise error_cls(message)
+
+        pw.chromium.launch_persistent_context = _fail_launch
+        return pw
+
+    def test_driver_disconnect_resets_runtime_and_retries_open_once(self):
+        pw1 = self._make_raising_playwright(Exception, "Connection closed while reading from the driver")
+        pw2 = FakePlaywright()
+        created = []
+
+        def factory():
+            pw = pw1 if not created else pw2
+            created.append(pw)
+            return FakeManager(pw)
+
+        runtime = BrowserRuntime(factory)
+        browser = PatchrightBrowser(runtime)
+        try:
+            res = browser.open_session(BrowserSessionConfig(self.profile)).result(5)
+            self.assertEqual(len(created), 2)
+            self.assertIs(created[0], pw1)
+            self.assertIs(created[1], pw2)
+            self.assertIsNotNone(pw1.stop_thread)
+            self.assertEqual(len(pw2.chromium.launches), 1)
+            self.assertEqual(res.page_count, 1)
+            self.assertEqual(browser.status().active_sessions, 1)
+        finally:
+            browser.shutdown(timeout=5)
+            runtime.shutdown()
+
+    def test_driver_disconnect_retries_at_most_once_when_second_also_fails(self):
+        pw1 = self._make_raising_playwright(Exception, "Connection closed while reading from the driver")
+        pw2 = self._make_raising_playwright(Exception, "Connection closed while reading from the driver")
+        created = []
+
+        def factory():
+            pw = pw1 if not created else pw2
+            created.append(pw)
+            return FakeManager(pw)
+
+        runtime = BrowserRuntime(factory)
+        browser = PatchrightBrowser(runtime)
+        try:
+            with self.assertRaisesRegex(Exception, "Connection closed while reading from the driver"):
+                browser.open_session(BrowserSessionConfig(self.profile)).result(5)
+            self.assertEqual(len(created), 2)
+            status = browser.status()
+            self.assertEqual(status.active_sessions, 0)
+            self.assertEqual(status.opening_sessions, 0)
+            self.assertEqual(status.profile_paths, ())
+        finally:
+            browser.shutdown(timeout=5)
+            runtime.shutdown()
+
+    def test_normal_browser_closed_error_does_not_reset_driver(self):
+        pw1 = self._make_raising_playwright(Exception, "Target page, context or browser has been closed")
+        created = []
+
+        def factory():
+            created.append(pw1)
+            return FakeManager(pw1)
+
+        runtime = BrowserRuntime(factory)
+        browser = PatchrightBrowser(runtime)
+        try:
+            with self.assertRaisesRegex(Exception, "Target page, context or browser has been closed"):
+                browser.open_session(BrowserSessionConfig(self.profile)).result(5)
+            self.assertEqual(len(created), 1)
+            self.assertIsNone(pw1.stop_thread)
+        finally:
+            browser.shutdown(timeout=5)
+            runtime.shutdown()
+
+    def test_dead_driver_clears_stale_sessions_before_recovery(self):
+        with tempfile.TemporaryDirectory() as other_dir:
+            pw1 = FakePlaywright()
+            pw2 = FakePlaywright()
+            created = []
+
+            def factory():
+                pw = pw1 if not created else pw2
+                created.append(pw)
+                return FakeManager(pw)
+
+            runtime = BrowserRuntime(factory)
+            browser = PatchrightBrowser(runtime)
+            try:
+                first = browser.open_session(BrowserSessionConfig(other_dir)).result(5)
+                self.assertEqual(browser.status().active_sessions, 1)
+
+                # Simulate pw1's Node.js driver dying right before the next launch on self.profile
+                async def _dead_launch(**_kwargs):
+                    raise Exception("Connection closed while reading from the driver")
+
+                pw1.chromium.launch_persistent_context = _dead_launch
+                recovered = browser.open_session(BrowserSessionConfig(self.profile)).result(5)
+                self.assertEqual(len(created), 2)
+                self.assertNotEqual(first.handle.session_id, recovered.handle.session_id)
+
+                # Dead session on other_dir was wiped so reopening other_dir on pw2 does NOT hit ProfileInUseError
+                reopened = browser.open_session(BrowserSessionConfig(other_dir)).result(5)
+                self.assertEqual(len(pw2.chromium.launches), 2)
+                self.assertEqual(browser.status().active_sessions, 2)
+                self.assertIsNotNone(reopened.handle.session_id)
+            finally:
+                browser.shutdown(timeout=5)
+                runtime.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

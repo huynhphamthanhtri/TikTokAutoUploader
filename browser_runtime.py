@@ -37,6 +37,28 @@ class RuntimeClosedError(RuntimeError):
     pass
 
 
+_DRIVER_DEAD_MARKERS = (
+    "connection closed while reading from the driver",
+    "connection closed while writing to the driver",
+    "playwright driver process",
+    "playwright already stopped",
+    "cannot write to closed transport",
+)
+
+
+def is_driver_connection_error(exc: BaseException) -> bool:
+    """Return True only when the Patchright Node.js driver IPC pipe died."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur).lower()
+        if any(marker in msg for marker in _DRIVER_DEAD_MARKERS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _default_playwright_factory() -> Any:
     try:
         installed_version = version("patchright")
@@ -78,6 +100,12 @@ class BrowserRuntime:
         self._state = RuntimeState.NEW
         self._thread_id: int | None = None
         self._error: str | None = None
+        self._reset_listeners: list[Callable[[], None]] = []
+
+    def add_reset_listener(self, callback: Callable[[], None]) -> None:
+        with self._lock:
+            if callback not in self._reset_listeners:
+                self._reset_listeners.append(callback)
 
     def start(self, timeout: float = 10.0) -> RuntimeSnapshot:
         with self._lock:
@@ -95,17 +123,32 @@ class BrowserRuntime:
             raise TimeoutError("browser runtime thread did not start")
         return self.snapshot()
 
-    def call(self, function: Callable[[Any], Awaitable[T]]) -> Future[T]:
+    def call(
+        self,
+        function: Callable[[Any], Awaitable[T]],
+        *,
+        retry_on_driver_disconnect: bool = False,
+    ) -> Future[T]:
         self.start()
         with self._lock:
             loop = self._loop
             state = self._state
         if loop is None or state in (RuntimeState.STOPPING, RuntimeState.STOPPED):
             raise RuntimeClosedError("browser runtime is closed")
-        return asyncio.run_coroutine_threadsafe(self._invoke(function), loop)
+        return asyncio.run_coroutine_threadsafe(
+            self._invoke(function, retry_on_driver_disconnect=retry_on_driver_disconnect),
+            loop,
+        )
 
-    async def acall(self, function: Callable[[Any], Awaitable[T]]) -> T:
-        return await asyncio.wrap_future(self.call(function))
+    async def acall(
+        self,
+        function: Callable[[Any], Awaitable[T]],
+        *,
+        retry_on_driver_disconnect: bool = False,
+    ) -> T:
+        return await asyncio.wrap_future(
+            self.call(function, retry_on_driver_disconnect=retry_on_driver_disconnect)
+        )
 
     def snapshot(self) -> RuntimeSnapshot:
         with self._lock:
@@ -200,15 +243,56 @@ class BrowserRuntime:
                 self._state = RuntimeState.FAILED
                 self._error = f"{type(exc).__name__}: {exc}"
             raise
+        finally:
+            self._start_task = None
 
-    async def _invoke(self, function: Callable[[Any], Awaitable[T]]) -> T:
+    async def _reset_playwright(self, failed_playwright: Any = None) -> None:
+        if failed_playwright is not None and self._playwright is not failed_playwright:
+            return
+        old = self._playwright
+        self._playwright = None
+        self._start_task = None
+        with self._lock:
+            if self._state not in (RuntimeState.STOPPING, RuntimeState.STOPPED):
+                self._state = RuntimeState.STARTING
+            listeners = list(self._reset_listeners)
+        for callback in listeners:
+            try:
+                callback()
+            except Exception:
+                pass
+        if old is not None:
+            try:
+                await asyncio.wait_for(old.stop(), timeout=2.0)
+            except Exception:
+                pass
+
+    async def _invoke(
+        self,
+        function: Callable[[Any], Awaitable[T]],
+        *,
+        retry_on_driver_disconnect: bool = False,
+    ) -> T:
         task = asyncio.current_task()
         if task is not None:
             with self._lock:
                 self._tasks.add(task)
         try:
             playwright = await self._ensure_playwright()
-            return await function(playwright)
+            try:
+                return await function(playwright)
+            except Exception as exc:
+                if not is_driver_connection_error(exc):
+                    raise
+                with self._lock:
+                    stopping = self._state in (RuntimeState.STOPPING, RuntimeState.STOPPED)
+                if stopping:
+                    raise
+                await self._reset_playwright(failed_playwright=playwright)
+                if not retry_on_driver_disconnect:
+                    raise
+                fresh_playwright = await self._ensure_playwright()
+                return await function(fresh_playwright)
         finally:
             if task is not None:
                 with self._lock:

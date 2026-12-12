@@ -1,3 +1,9 @@
+# Phiên bản 1.5.5
+
+## Sửa lỗi
+- **Tự động phát hiện & khôi phục Patchright driver khi đứt kết nối IPC (`Connection closed while reading from the driver`)**:
+  - Khi tiến trình driver trung gian (`node.exe`) bị ngắt đột ngột (ví dụ sau khi máy ngủ dậy, quá tải hoặc bị tắt ngang), `BrowserRuntime` tự nhận diện lỗi đứt pipe driver, reset & khởi tạo lại instance Patchright mới, dọn sạch các session/profile cũ đang kẹt trong `PatchrightBrowser` và tự thử mở lại trình duyệt 1 lần mà không cần người dùng tắt ứng dụng mở lại.
+
 # Phiên bản 1.5.4
 
 ## Sửa lỗi

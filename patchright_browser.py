@@ -160,10 +160,20 @@ class PatchrightBrowser:
         self._opening = 0
         self._profile_snapshot: tuple[str, ...] = ()
         self._closed = False
+        if hasattr(self._runtime, "add_reset_listener"):
+            self._runtime.add_reset_listener(self._on_runtime_driver_reset)
+
+    def _on_runtime_driver_reset(self) -> None:
+        self._sessions.clear()
+        self._profiles.clear()
+        self._sync_status()
 
     def open_session(self, config: BrowserSessionConfig) -> Future[SessionResult]:
         self._check_open()
-        return self._runtime.call(lambda playwright: self._open(playwright, config))
+        return self._runtime.call(
+            lambda playwright: self._open(playwright, config),
+            retry_on_driver_disconnect=True,
+        )
 
     async def open_session_async(self, config: BrowserSessionConfig) -> SessionResult:
         return await asyncio.wrap_future(self.open_session(config))
