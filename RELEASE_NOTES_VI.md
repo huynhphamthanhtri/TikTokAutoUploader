@@ -1,3 +1,10 @@
+# Phiên bản 1.5.4
+
+## Sửa lỗi
+- **Khắc phục triệt để lỗi bỏ qua tài khoản có tên chỉ gồm chữ số (`12345`, `00123`, ...) khi khởi động (`Start` / `Start đã chọn`) và thao tác trên bảng hồ sơ**:
+  - Bổ sung `resolve_treeview_profile_name()` trong `profile_table_engine.py` để tra cứu chính xác tên chuỗi gốc theo `iid` (`account_uuid` / tên dòng) thay vì đọc `tree.item(iid)['values'][0]`, loại bỏ hoàn toàn hiện tượng Tkinter `Treeview` tự ép kiểu tên thuần số sang `int` (gây lệch khóa `profiles` và làm mất chữ số `0` đứng đầu).
+  - Đồng bộ toàn bộ các luồng chọn hồ sơ trên bảng chính, bảng Kiếm tiền/Analytics và Drawer chi tiết (`Start`, `Stop`, `Lấy Cookie`, `Kiểm tra Cookie`, `Lên lịch`, `Xuất/Sửa/Đổi tên/Xóa`, `Check Thông Tin/Bài đăng/VPCS`, copy thông tin).
+
 # Phiên bản 1.5.3
 
 ## Sửa lỗi

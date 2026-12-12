@@ -99,6 +99,7 @@ from profile_runtime_status import (
     OperationState,
     UploadState,
 )
+from profile_table_engine import resolve_treeview_profile_name
 from cookie_live_check import (
     CookieCheckState,
     CookieSource,
@@ -958,7 +959,7 @@ def get_tiktok_cookies():
     if not sel:
         messagebox.showwarning('Lấy Cookie', 'Hãy chọn một profile.')
         return
-    profile_name = tree.item(sel[0])['values'][0]
+    profile_name = _tree_profile_name(sel[0])
     profile = profiles.get(profile_name)
     if not profile:
         return
@@ -1497,8 +1498,8 @@ def check_cookie_live():
         return
     targets = []
     for iid in sel:
-        name = tree.item(iid, 'values')[0]
-        profile = profiles.get(name)
+        name = _tree_profile_name(iid)
+        profile = profiles.get(name) if name is not None else None
         if profile is None:
             continue
         uuid = ensure_account_uuid(profile['config'])
@@ -2039,7 +2040,7 @@ def inspect_selected_tiktok_account():
         return
     targets = []
     for iid in sel:
-        name = tree.item(iid, 'values')[0]
+        name = _tree_profile_name(iid)
         if name in profiles:
             targets.append(name)
     if not targets:
@@ -2302,7 +2303,7 @@ def clean_browser():
     if not sel:
         messagebox.showwarning('Làm sạch Browser', 'Hãy chọn một profile.')
         return
-    profile_name = tree.item(sel[0])['values'][0]
+    profile_name = _tree_profile_name(sel[0])
     profile = profiles.get(profile_name)
     if (
         not profile
@@ -4190,8 +4191,8 @@ def _update_action_buttons(*_):
             return
         start_ok = stop_ok = check_ok = False
         for iid in sel:
-            name = tree.item(iid, 'values')[0]
-            profile = profiles.get(name)
+            name = _tree_profile_name(iid)
+            profile = profiles.get(name) if name is not None else None
             if profile is None:
                 continue
             snapshot = _build_profile_snapshot(name, profile)
@@ -5325,7 +5326,7 @@ def update_profile_list(*args):
     for iid in order:
         name, values, tags = row_map[iid]
         if iid in existing:
-            if tuple(tree.item(iid, 'values')) != values:
+            if tuple(str(v) for v in tree.item(iid, 'values')) != tuple(str(v) for v in values):
                 tree.item(iid, values=values)
             if tuple(tree.item(iid, 'tags')) != tags:
                 tree.item(iid, tags=tags)
@@ -5499,7 +5500,7 @@ def start_selected_batch():
     if not selected:
         messagebox.showerror("Lỗi", "Hãy chọn ít nhất 1 hồ sơ")
         return
-    targets = [tree.item(i)['values'][0] for i in selected]
+    targets = _selected_tree_profile_names()
     _batch_start_in_progress = True
     _set_start_buttons_state("disabled")
     _set_stop_buttons_state("normal")
@@ -5515,7 +5516,7 @@ def stop_selected_batch():
     if not selected:
         messagebox.showerror("Lỗi", "Hãy chọn ít nhất 1 hồ sơ")
         return
-    targets = [tree.item(i)['values'][0] for i in selected]
+    targets = _selected_tree_profile_names()
     _batch_stop_in_progress = True
     _set_start_buttons_state("disabled")
     _set_stop_buttons_state("disabled")
@@ -5563,9 +5564,11 @@ def start_profile(name=None, skip_waiting_startup=False):
         if not sel:
             messagebox.showerror("Lỗi", "Chọn 1 hồ sơ")
             return
-        name = tree.item(sel[0])['values'][0]
-    
-    if name not in profiles or profiles[name]['running']:
+        name = _tree_profile_name(sel[0])
+    elif name not in profiles and str(name) in profiles:
+        name = str(name)
+
+    if not name or name not in profiles or profiles[name]['running']:
         return
     profiles[name]['auto_daily_resume'] = False
     if 'auto_daily_resume' in profiles[name].get('config', {}):
@@ -5807,13 +5810,14 @@ def close_profile_browser(name):
 
 def stop_profile(selected_name=None, reason="MANUAL"):
     if not _license_guard(): return
-    if selected_name: name = selected_name
+    if selected_name:
+        name = str(selected_name) if (selected_name not in profiles and str(selected_name) in profiles) else selected_name
     else:
         sel = tree.selection()
         if not sel: return
-        name = tree.item(sel[0])['values'][0]
+        name = _tree_profile_name(sel[0])
 
-    if name not in profiles: return
+    if not name or name not in profiles: return
 
     is_daily_limit = (reason == "DAILY_LIMIT")
 
@@ -7246,7 +7250,7 @@ def batch_add_profiles():
 def export_profiles():
     if not _license_guard(): return
     sel = tree.selection()
-    selected_names = [tree.item(i)['values'][0] for i in sel] if sel else []
+    selected_names = _selected_tree_profile_names() if sel else []
 
     dlg = ctk.CTkToplevel(root)
     dlg.title("DONGLAO-TIKTOK — Xuất Dữ Liệu Tài Khoản")
@@ -7500,6 +7504,23 @@ def _evaluate_proxy_environment_change(profile_name, cfg, proxy_data, proxy_stri
     return dict(comparison, resolved=True)
 
 
+def _tree_profile_name(iid, widget=None):
+    w = widget if widget is not None else (tree if 'tree' in globals() else None)
+    return resolve_treeview_profile_name(profiles, iid, w)
+
+
+def _selected_tree_profile_names(widget=None):
+    w = widget if widget is not None else (tree if 'tree' in globals() else None)
+    if w is None:
+        return []
+    names = []
+    for iid in w.selection():
+        nm = _tree_profile_name(iid, w)
+        if nm is not None and nm not in names:
+            names.append(nm)
+    return names
+
+
 def _resolve_profile_name(selected_name):
     """Normalize Tk values and reject selections removed from the profile store."""
     if selected_name is None:
@@ -7513,7 +7534,7 @@ def edit_profile(selected_name=None):
     if selected_name is None:
         sel = tree.selection()
         if not sel: return
-        selected_name = tree.item(sel[0])['values'][0]
+        selected_name = _tree_profile_name(sel[0])
     nm = _resolve_profile_name(selected_name)
     if nm is None:
         messagebox.showwarning('Sửa tài khoản', 'Profile đã không còn tồn tại. Vui lòng làm mới danh sách rồi chọn lại.')
@@ -7858,7 +7879,9 @@ def rename_profile():
     if not _license_guard(): return
     sel = tree.selection()
     if not sel: return
-    old = tree.item(sel[0])['values'][0]
+    old = _tree_profile_name(sel[0])
+    if not old or old not in profiles:
+        return
     if profiles[old]['running'] or profiles[old].get('session_busy') or _browser_session_valid(profiles[old].get('manual_driver')) or get_lifecycle(old).has_active_driver():
         messagebox.showerror("Lỗi", "Hãy dừng hồ sơ và đóng browser trước")
         return
@@ -7896,13 +7919,7 @@ def delete_profile():
     if not sel: return
 
     # Collect all selected profile names
-    selected_names = []
-    for s in sel:
-        vals = tree.item(s).get('values')
-        if vals and len(vals) > 0:
-            nm = str(vals[0])
-            if nm in profiles and nm not in selected_names:
-                selected_names.append(nm)
+    selected_names = [nm for nm in _selected_tree_profile_names() if nm in profiles]
 
     if not selected_names:
         return
@@ -8033,8 +8050,8 @@ def view_profile_details(selected_name=None):
     if selected_name is None:
         sel = tree.selection()
         if not sel: return
-        selected_name = tree.item(sel[0])['values'][0]
-    if selected_name not in profiles: return
+        selected_name = _tree_profile_name(sel[0])
+    if not selected_name or selected_name not in profiles: return
     cfg = profiles[selected_name]['config']
     ensure_account_uuid(cfg)
 
@@ -8126,7 +8143,7 @@ def open_browser():
     if not _license_guard(): return
     sel = tree.selection()
     if not sel: return
-    nm = _resolve_profile_name(tree.item(sel[0])['values'][0])
+    nm = _resolve_profile_name(_tree_profile_name(sel[0]))
     if nm is None:
         messagebox.showwarning('Mở Chrome', 'Profile đã không còn tồn tại. Vui lòng làm mới danh sách rồi chọn lại.')
         return
@@ -8317,8 +8334,8 @@ def copy_channel_link():
     sel = tree.selection()
     if not sel:
         return
-    name = tree.item(sel[0])['values'][0]
-    if name not in profiles:
+    name = _tree_profile_name(sel[0])
+    if not name or name not in profiles:
         return
     tiktok_id = _normalize_tiktok_id(profiles[name]['config'].get('tiktok_id', ''))
     if not tiktok_id:
@@ -8335,7 +8352,7 @@ def copy_folder_path():
     sel = tree.selection()
     if not sel: return
     
-    name = tree.item(sel[0])['values'][0]
+    name = _tree_profile_name(sel[0])
     if name in profiles:
         path = profiles[name]['config'].get('folder_path', '')
         if path:
@@ -9101,9 +9118,9 @@ def refresh_all_monetization():
 
 def refresh_selected_monetization():
     mono_tree = ui_widgets.get('monetization_tree') if 'ui_widgets' in globals() else None
-    selected = list(mono_tree.selection()) if mono_tree else []
+    selected = _selected_tree_profile_names(mono_tree) if mono_tree else []
     if not selected and 'tree' in globals():
-        selected = list(tree.selection())
+        selected = _selected_tree_profile_names()
     if not selected:
         toast_manager.enqueue("Vui lòng chọn ít nhất 1 profile để quét thu nhập.", level="warning")
         return
@@ -9112,9 +9129,9 @@ def refresh_selected_monetization():
 
 def _selected_analytics_profiles():
     mono_tree = ui_widgets.get('monetization_tree') if 'ui_widgets' in globals() else None
-    selected = list(mono_tree.selection()) if mono_tree else []
+    selected = _selected_tree_profile_names(mono_tree) if mono_tree else []
     if not selected and 'tree' in globals():
-        selected = list(tree.selection())
+        selected = _selected_tree_profile_names()
     return selected
 
 
@@ -9231,9 +9248,9 @@ def refresh_selected_analytics():
 
 def apply_crp_selected():
     mono_tree = ui_widgets.get('monetization_tree') if 'ui_widgets' in globals() else None
-    selected = list(mono_tree.selection()) if mono_tree else []
+    selected = _selected_tree_profile_names(mono_tree) if mono_tree else []
     if not selected and 'tree' in globals():
-        selected = list(tree.selection())
+        selected = _selected_tree_profile_names()
     if not selected:
         toast_manager.enqueue("Vui lòng chọn ít nhất 1 profile để gửi duyệt CRP.", level="warning")
         return
@@ -9259,9 +9276,9 @@ def apply_crp_selected():
 
 def view_monetization_details():
     mono_tree = ui_widgets.get('monetization_tree') if 'ui_widgets' in globals() else None
-    selected = list(mono_tree.selection()) if mono_tree else []
+    selected = _selected_tree_profile_names(mono_tree) if mono_tree else []
     if not selected and 'tree' in globals():
-        selected = list(tree.selection())
+        selected = _selected_tree_profile_names()
     if not selected:
         toast_manager.enqueue("Vui lòng chọn 1 profile để xem chi tiết.", level="warning")
         return
@@ -9415,7 +9432,7 @@ def open_profile_folder(selected_name=None):
     if selected_name is None:
         sel = tree.selection() if 'tree' in globals() else ()
         if not sel: return
-        selected_name = tree.item(sel[0])['values'][0] if sel[0] in tree.get_children('') else sel[0]
+        selected_name = _tree_profile_name(sel[0]) or sel[0]
     cfg = profiles.get(selected_name, {}).get('config', {})
     p_path = cfg.get('browser_profile_path') or cfg.get('chrome_profile')
     if p_path and os.path.exists(p_path):
@@ -9427,7 +9444,7 @@ def open_video_folder(selected_name=None):
     if selected_name is None:
         sel = tree.selection() if 'tree' in globals() else ()
         if not sel: return
-        selected_name = tree.item(sel[0])['values'][0] if sel[0] in tree.get_children('') else sel[0]
+        selected_name = _tree_profile_name(sel[0]) or sel[0]
     cfg = profiles.get(selected_name, {}).get('config', {})
     f_path = cfg.get('folder_path')
     if f_path and os.path.exists(f_path):
@@ -9438,11 +9455,12 @@ def open_video_folder(selected_name=None):
 def copy_tiktok_uid(selected_name=None):
     if selected_name is None:
         sel = tree.selection() if 'tree' in globals() else ()
-        mono_sel = ui_widgets.get('monetization_tree').selection() if 'ui_widgets' in globals() and ui_widgets.get('monetization_tree') else ()
+        mono_tree = ui_widgets.get('monetization_tree') if 'ui_widgets' in globals() else None
+        mono_sel = mono_tree.selection() if mono_tree else ()
         if sel:
-            selected_name = tree.item(sel[0])['values'][0] if sel[0] in tree.get_children('') else sel[0]
+            selected_name = _tree_profile_name(sel[0]) or sel[0]
         elif mono_sel:
-            selected_name = mono_sel[0]
+            selected_name = _tree_profile_name(mono_sel[0], mono_tree) or mono_sel[0]
         else:
             return
     cfg = profiles.get(selected_name, {}).get('config', {})
@@ -9459,7 +9477,7 @@ def copy_proxy_string(selected_name=None):
     if selected_name is None:
         sel = tree.selection() if 'tree' in globals() else ()
         if not sel: return
-        selected_name = tree.item(sel[0])['values'][0] if sel[0] in tree.get_children('') else sel[0]
+        selected_name = _tree_profile_name(sel[0]) or sel[0]
     cfg = profiles.get(selected_name, {}).get('config', {})
     proxy = cfg.get('proxy_string', '')
     if proxy:
@@ -9473,7 +9491,7 @@ def copy_cookie_string(selected_name=None):
     if selected_name is None:
         sel = tree.selection() if 'tree' in globals() else ()
         if not sel: return
-        selected_name = tree.item(sel[0])['values'][0] if sel[0] in tree.get_children('') else sel[0]
+        selected_name = _tree_profile_name(sel[0]) or sel[0]
     cfg = profiles.get(selected_name, {}).get('config', {})
     cookie = cfg.get('cookie_str', '')
     if cookie:
@@ -9632,18 +9650,12 @@ def check_profile_posts_dialog(profile_name: Optional[str] = None):
         if 'tree' in globals():
             sel = tree.selection()
             if sel:
-                item_data = tree.item(sel[0])
-                vals = item_data.get('values') if isinstance(item_data, dict) else tree.item(sel[0], 'values')
-                if vals and len(vals) > 0:
-                    target_name = vals[0]
+                target_name = _tree_profile_name(sel[0])
         if not target_name and 'ui_widgets' in globals() and 'monetization_tree' in ui_widgets:
             mono_tree = ui_widgets['monetization_tree']
             sel_m = mono_tree.selection()
             if sel_m:
-                item_m = mono_tree.item(sel_m[0])
-                vals_m = item_m.get('values') if isinstance(item_m, dict) else mono_tree.item(sel_m[0], 'values')
-                if vals_m and len(vals_m) > 0:
-                    target_name = vals_m[0]
+                target_name = _tree_profile_name(sel_m[0], mono_tree)
 
     if not target_name:
         messagebox.showwarning("Kiểm tra bài đăng", "Vui lòng chọn 1 profile trong danh sách để kiểm tra bài đăng.")
@@ -9663,12 +9675,12 @@ def open_check_user_dialog(profile_name: Optional[str] = None):
         if 'tree' in globals():
             sel = tree.selection()
             if sel:
-                target_name = tree.item(sel[0], 'values')[0]
+                target_name = _tree_profile_name(sel[0])
         if not target_name and 'ui_widgets' in globals() and 'monetization_tree' in ui_widgets:
             mono_tree = ui_widgets['monetization_tree']
             sel_m = mono_tree.selection()
             if sel_m:
-                target_name = mono_tree.item(sel_m[0], 'values')[0]
+                target_name = _tree_profile_name(sel_m[0], mono_tree)
 
     if not target_name:
         messagebox.showwarning("Check User", "Vui lòng chọn 1 profile trong danh sách để xem thông tin tài khoản.")
@@ -9685,12 +9697,12 @@ def open_video_rank_dialog(profile_name: Optional[str] = None):
         if 'tree' in globals():
             sel = tree.selection()
             if sel:
-                target_name = tree.item(sel[0], 'values')[0]
+                target_name = _tree_profile_name(sel[0])
         if not target_name and 'ui_widgets' in globals() and 'monetization_tree' in ui_widgets:
             mono_tree = ui_widgets['monetization_tree']
             sel_m = mono_tree.selection()
             if sel_m:
-                target_name = mono_tree.item(sel_m[0], 'values')[0]
+                target_name = _tree_profile_name(sel_m[0], mono_tree)
 
     if not target_name:
         messagebox.showwarning("Check VPCS", "Vui lòng chọn 1 profile trong danh sách để kiểm tra quỹ thưởng VPCS.")
@@ -9707,7 +9719,7 @@ def open_check_dup_dialog(channel_input: Optional[str] = None):
         if 'tree' in globals():
             sel = tree.selection()
             if sel:
-                target_name = tree.item(sel[0], 'values')[0]
+                target_name = _tree_profile_name(sel[0])
                 prof_data = profiles.get(target_name, {})
                 cfg = prof_data.get('config', {})
                 init_ch = cfg.get('tiktok_id') or cfg.get('tiktok_account') or ""
@@ -9731,11 +9743,7 @@ def batch_check_tiktok_info(target_profiles=None):
     targets = list(target_profiles) if target_profiles else []
     if not targets:
         if 'tree' in globals():
-            sel = tree.selection()
-            for iid in sel:
-                val = tree.item(iid, 'values')
-                if val:
-                    targets.append(val[0])
+            targets = _selected_tree_profile_names()
 
     if not targets:
         messagebox.showwarning("Check Thông Tin", "Vui lòng chọn ít nhất 1 profile để kiểm tra thông tin.")
@@ -9810,8 +9818,8 @@ def batch_check_tiktok_info(target_profiles=None):
                         name_set = set(p_names)
                         to_select = []
                         for iid in tree.get_children(''):
-                            vals = tree.item(iid, 'values')
-                            if vals and vals[0] in name_set:
+                            nm = _tree_profile_name(iid)
+                            if nm in name_set:
                                 to_select.append(iid)
                         if to_select:
                             tree.selection_set(to_select)
@@ -10153,7 +10161,7 @@ def open_schedule_modal():
     """Mở modal 1-Click to Schedule cho các profile đang chọn trên bảng Profile."""
     selected = tree.selection() if 'tree' in globals() else ()
     if selected:
-        target_profiles = [tree.item(i)['values'][0] for i in selected if i in tree.get_children('')]
+        target_profiles = _selected_tree_profile_names()
     else:
         target_profiles = sorted(profiles.keys())
     
@@ -10418,6 +10426,7 @@ def get_profile_drawer_info(profile_name: str) -> dict:
 
 ui_handlers = {
     'get_profile_drawer_info': get_profile_drawer_info,
+    'resolve_tree_profile_name': _tree_profile_name,
     'create_project': create_project,
     'delete_project': delete_project,
     'add_profile': add_profile,

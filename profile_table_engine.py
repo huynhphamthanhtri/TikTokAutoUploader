@@ -284,3 +284,44 @@ def calculate_filter_chip_counts(
             counts["NEEDS_ATTENTION"] += 1
 
     return counts
+
+
+def resolve_treeview_profile_name(
+    profiles_map: Optional[Dict[str, Any]],
+    iid: Any,
+    tree_widget: Any = None,
+) -> Optional[str]:
+    """Resolve the canonical str profile name from a Tkinter Treeview item id.
+
+    Tkinter's ``Treeview.item(iid, 'values')`` auto-coerces numeric-only strings
+    to ``int`` (e.g. ``'00123'`` -> ``123``), breaking lookups in ``profiles``.
+    Resolving via ``iid`` (which stores either the exact profile name or its
+    ``account_uuid``) preserves exact string keys including leading zeros.
+    """
+    if iid is None:
+        return None
+    iid_str = str(iid)
+    if profiles_map and iid_str in profiles_map:
+        return iid_str
+    if profiles_map:
+        for prof_name, prof_data in profiles_map.items():
+            cfg = prof_data.get("config", {}) if isinstance(prof_data, dict) else {}
+            if str((cfg or {}).get("account_uuid") or "") == iid_str:
+                return prof_name
+    if tree_widget is not None:
+        try:
+            try:
+                vals = tree_widget.item(iid, "values")
+            except TypeError:
+                vals = tree_widget.item(iid)
+            if isinstance(vals, dict):
+                vals = vals.get("values")
+            if vals:
+                fallback = str(vals[0])
+                if not profiles_map or fallback in profiles_map:
+                    return fallback
+                return fallback
+        except Exception:
+            pass
+    return None
+

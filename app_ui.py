@@ -895,6 +895,20 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
 
     widgets["show_drawer_for_profile"] = _show_drawer_for_profile
 
+    def _resolve_selected_name(iid):
+        resolver = handlers.get('resolve_tree_profile_name')
+        if resolver:
+            resolved = resolver(iid)
+            if resolved:
+                return resolved
+        try:
+            vals = tree.item(iid, "values")
+        except TypeError:
+            vals = tree.item(iid)
+        if isinstance(vals, dict):
+            vals = vals.get("values")
+        return str(vals[0]) if vals else ""
+
     # Đồng bộ Bulk Action Bar và Drawer khi người dùng chọn dòng
     def _update_bulk_action_bar(event=None):
         sel = tree.selection()
@@ -905,7 +919,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
                 bulk_action_bar.pack(fill="x", pady=(0, 6), after=filter_chips_frame)
             if count == 1 and drawer_frame.winfo_ismapped():
                 try:
-                    p_name = tree.item(sel[0], "values")[0]
+                    p_name = _resolve_selected_name(sel[0])
                     _show_drawer_for_profile(p_name)
                 except Exception:
                     pass
@@ -919,13 +933,13 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     def _on_tree_double_click(event):
         sel = tree.selection()
         if sel:
-            p_name = tree.item(sel[0], "values")[0]
+            p_name = _resolve_selected_name(sel[0])
             _show_drawer_for_profile(p_name)
 
     def _on_tree_enter(event):
         sel = tree.selection()
         if sel:
-            p_name = tree.item(sel[0], "values")[0]
+            p_name = _resolve_selected_name(sel[0])
             _show_drawer_for_profile(p_name)
         return "break"
 
