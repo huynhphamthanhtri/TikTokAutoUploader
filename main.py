@@ -557,19 +557,58 @@ def _complete_delivery_from_upload(video_path, result, last_error, benchmark_suc
                 error_detail=str(getattr(result, 'message', '') or outcome_val)[:500],
             )
             return
+
+    err_str = str(last_error or '')
+    err_lower = err_str.strip().lower()
+    if err_lower.startswith('post_uncertain'):
+        reg.complete_delivery(
+            video_path,
+            DeliveryOutcome.POST_UNCERTAIN,
+            post_dispatched=True,
+            error_code='post_uncertain',
+            error_detail=err_str[:500],
+        )
+        return
+    if err_lower.startswith('cancelled_uncertain'):
+        reg.complete_delivery(
+            video_path,
+            DeliveryOutcome.CANCELLED_UNCERTAIN,
+            post_dispatched=True,
+            error_code='cancelled_uncertain',
+            error_detail=err_str[:500],
+        )
+        return
+    if err_lower == 'cancelled_safe' or err_lower.startswith('cancelled_safe:'):
+        reg.complete_delivery(
+            video_path,
+            DeliveryOutcome.CANCELLED_SAFE,
+            post_dispatched=False,
+            error_code='cancelled_safe',
+            error_detail=err_str[:500],
+        )
+        return
+
     reg.complete_delivery(
         video_path,
         DeliveryOutcome.FAILED_SAFE,
         post_dispatched=False,
         error_code=last_error or 'unknown',
-        error_detail=str(last_error or '')[:500],
+        error_detail=err_str[:500],
     )
 
 
 def _watchdog_enqueue_callback(profile_name, file_path, generation):
     """Adapter from SharedWatchdogManager's (profile, path, gen) callback to the coordinator."""
     try:
-        enqueue_video(profile_name, file_path, source="WATCHDOG_EVENT")
+        meta = lookup_download(str(file_path), allow_basename_fallback=False) or {}
+        enqueue_video(
+            profile_name,
+            file_path,
+            source="WATCHDOG_EVENT",
+            channel_id=meta.get("channel_id"),
+            youtube_video_id=meta.get("youtube_video_id"),
+            title=meta.get("title"),
+        )
     except Exception as e:
         logging.warning(f"[{profile_name}] Watchdog enqueue lỗi: {e}")
 
@@ -3564,6 +3603,11 @@ def upload_video(profile_name, video_path):
                         elif upload_mode == 'api':
                             result = api_res
                             upload_invoked = True
+                        elif bool(getattr(api_res, 'post_dispatched', False)) or api_res.outcome in ('post_uncertain', 'cancelled_uncertain'):
+                            # Đã gửi yêu cầu Post lên TikTok hoặc trạng thái sau Post chưa chắc chắn:
+                            # Tuyệt đối không chuyển sang Browser Fallback để tránh đăng trùng video.
+                            result = api_res
+                            upload_invoked = True
                         else:
                             # Mode 'auto': nếu gặp lỗi tài khoản bị block thì dừng hẳn
                             if api_res.outcome == 'rejected' and str(api_res.details.get('rejection_scope') or '') == 'account_posting_blocked':
@@ -3681,7 +3725,12 @@ def upload_video(profile_name, video_path):
         if account_blocked:
             _set_profile_ui(profile_name, upload='TikTok khóa đăng', last_error='Tài khoản bị TikTok tạm khóa đăng; đã dừng queue.')
             return 'account_blocked'
-        _set_profile_ui(profile_name, upload='Đăng lỗi', last_error=str(last_error or 'Không đăng được video'))
+        is_uncertain = str(last_error or '').strip().lower().startswith(('post_uncertain', 'cancelled_uncertain'))
+        _set_profile_ui(
+            profile_name,
+            upload='Chưa xác nhận' if is_uncertain else 'Đăng lỗi',
+            last_error=str(last_error or 'Không đăng được video'),
+        )
         _append_failed_upload_log(profile_name, file_name, last_error or 'failed_after_retries', outcome=last_error or 'failed_after_retries')
         return False
     except Exception as e:
@@ -9884,6 +9933,44 @@ def _get_active_schedule_manager() -> ScheduleManager:
         global_schedule_manager = ScheduleManager()
     return global_schedule_manager
 
+def _start_task_lease_heartbeat(
+    task_id: str,
+    worker_id: str,
+    lease_seconds: int = 600,
+    interval_seconds: int = 180,
+) -> Tuple[Optional[threading.Event], Optional[threading.Thread]]:
+    """Gia hạn lease định kỳ khi worker AutoSchedule đang upload để tránh worker khác chiếm lại."""
+    norm_worker = str(worker_id or "").strip()
+    if not task_id or not norm_worker:
+        return None, None
+    stop_event = threading.Event()
+    wait_secs = max(5, min(int(interval_seconds), max(5, int(lease_seconds) // 3)))
+
+    def _heartbeat_loop():
+        while not stop_event.wait(wait_secs):
+            try:
+                mgr = _get_active_schedule_manager()
+                if not mgr.renew_task_lease(task_id, norm_worker, lease_seconds=lease_seconds):
+                    break
+            except Exception:
+                pass
+
+    t = threading.Thread(
+        target=_heartbeat_loop,
+        name=f"LeaseHeartbeat-{str(task_id)[:8]}",
+        daemon=True,
+    )
+    t.start()
+    return stop_event, t
+
+
+def _update_schedule_task(mgr, task_id: str, updates: Dict[str, Any], claim_worker: str = "") -> bool:
+    """Cập nhật task có kèm điều kiện claim_worker_id nếu task đang thuộc sở hữu của worker."""
+    if claim_worker:
+        return mgr.update_task(task_id, updates, expected_claim_worker_id=claim_worker)
+    return mgr.update_task(task_id, updates)
+
+
 def _execute_schedule_task_upload(task: Dict[str, Any], force_immediate: bool = False) -> Tuple[bool, str]:
     global global_schedule_manager
     global_schedule_manager = _get_active_schedule_manager();
@@ -9901,6 +9988,7 @@ def _execute_schedule_task_upload(task: Dict[str, Any], force_immediate: bool = 
     v_path = task.get("video_path", "")
     caption = task.get("title") or Path(v_path).stem
     exec_mode = task.get("execution_mode", "LOCAL_QUEUE")
+    claim_worker = str(task.get("claim_worker_id") or "").strip()
 
     raw_epoch = task.get("scheduled_epoch")
     if force_immediate:
@@ -9912,11 +10000,11 @@ def _execute_schedule_task_upload(task: Dict[str, Any], force_immediate: bool = 
             val_epoch = 0
         if val_epoch <= 0:
             err_msg = "Task SERVER_SCHEDULE có scheduled_epoch không hợp lệ (<= 0). Hủy để tránh tự động đăng ngay lập tức."
-            global_schedule_manager.update_task(task["id"], {
+            _update_schedule_task(global_schedule_manager, task["id"], {
                 "status": "FAILED",
                 "completed_at": datetime.now().isoformat(),
                 "error_message": err_msg,
-            })
+            }, claim_worker)
             update_status(f"[AutoSchedule][{p_name}] {err_msg}")
             logger.error(f"[AutoSchedule] {err_msg}")
             return False, err_msg
@@ -9925,6 +10013,12 @@ def _execute_schedule_task_upload(task: Dict[str, Any], force_immediate: bool = 
         sched_epoch = None
 
     update_status(f"[AutoSchedule][{p_name}] Bắt đầu tải lên: {Path(v_path).name}")
+    heartbeat_stop, _heartbeat_thread = _start_task_lease_heartbeat(
+        task.get("id", ""),
+        claim_worker,
+        lease_seconds=600,
+        interval_seconds=180,
+    )
     try:
         res = run_direct_upload(
             profile_name=p_name,
@@ -9939,11 +10033,11 @@ def _execute_schedule_task_upload(task: Dict[str, Any], force_immediate: bool = 
 
         if res.outcome == 'prepared':
             # Pre-Post Dry-run hoàn tất: không xóa video gốc
-            global_schedule_manager.update_task(task["id"], {
+            _update_schedule_task(global_schedule_manager, task["id"], {
                 "status": "PREPARED",
                 "completed_at": datetime.now().isoformat(),
                 "error_message": "",
-            })
+            }, claim_worker)
             update_status(f"[AutoSchedule][{p_name}] Pre-post dry-run hoàn tất: {res.message}")
             return True, res.message
 
@@ -9960,7 +10054,7 @@ def _execute_schedule_task_upload(task: Dict[str, Any], force_immediate: bool = 
                 task_updates["execution_mode"] = "LOCAL_QUEUE"
 
             # LƯU TRẠNG THÁI VÀO DATABASE TRƯỚC TIÊN
-            update_ok = global_schedule_manager.update_task(task["id"], task_updates)
+            update_ok = _update_schedule_task(global_schedule_manager, task["id"], task_updates, claim_worker)
 
             # TIẾN HÀNH DỌN DẸP FILE NGUỒN SAU KHI SERVER_SCHEDULE ĐÃ ĐƯỢC PERSIST
             if update_ok and task.get("delete_source_after_post", True):
@@ -9971,7 +10065,7 @@ def _execute_schedule_task_upload(task: Dict[str, Any], force_immediate: bool = 
                     try:
                         if os.path.isfile(v_path):
                             os.remove(v_path)
-                            global_schedule_manager.update_task(task["id"], {"source_deleted": True})
+                            _update_schedule_task(global_schedule_manager, task["id"], {"source_deleted": True}, claim_worker)
                             update_status(f"[AutoSchedule][{p_name}] Đã xóa video gốc: {Path(v_path).name}")
                             logger.info(f"[AutoSchedule] Đã xóa video gốc an toàn: {v_path}")
                     except Exception as del_err:
@@ -9989,21 +10083,23 @@ def _execute_schedule_task_upload(task: Dict[str, Any], force_immediate: bool = 
             if reason == "schedule_disabled" or ab_val == "0":
                 # Chuyển đổi liền mạch sang hàng đợi máy (LOCAL_QUEUE)
                 fallback_msg = "TikTok chặn lên lịch từ xa (ab_value='0'). Tự động chuyển sang Hàng đợi máy tính (LOCAL_QUEUE) để đăng khi đến giờ."
-                global_schedule_manager.update_task(task["id"], {
+                _update_schedule_task(global_schedule_manager, task["id"], {
                     "execution_mode": "LOCAL_QUEUE",
                     "status": "PENDING",
                     "error_message": fallback_msg,
-                })
+                }, claim_worker)
                 update_status(f"[AutoSchedule][{p_name}] {fallback_msg}")
                 logger.info(f"[AutoSchedule] Task {task['id']} auto-fallback to LOCAL_QUEUE.")
                 return True, fallback_msg
 
-            # Nếu là lỗi tạm thời và chưa retry: Thử lại 1 lần sau 3s
+            # Chỉ retry khi lỗi xảy ra TRƯỚC lúc Post; nếu đã post_dispatched thì không retry để tránh đăng trùng
+            res_outcome = str(getattr(res, "outcome", "") or "").lower()
+            post_dispatched = bool(getattr(res, "post_dispatched", False))
             current_retry = int(task.get("retry_count") or 0)
-            if current_retry == 0:
+            if current_retry == 0 and res_outcome == "failed" and not post_dispatched:
                 update_status(f"[AutoSchedule][{p_name}] Gặp lỗi tạm thời ({res.message}). Đang thử lại lần 2 sau 3 giây...")
                 time.sleep(3)
-                global_schedule_manager.update_task(task["id"], {"retry_count": 1})
+                _update_schedule_task(global_schedule_manager, task["id"], {"retry_count": 1}, claim_worker)
                 task["retry_count"] = 1
                 try:
                     res_retry = run_direct_upload(
@@ -10027,13 +10123,13 @@ def _execute_schedule_task_upload(task: Dict[str, Any], force_immediate: bool = 
                         }
                         if force_immediate or not sched_epoch:
                             retry_updates["execution_mode"] = "LOCAL_QUEUE"
-                        update_ok_retry = global_schedule_manager.update_task(task["id"], retry_updates)
+                        update_ok_retry = _update_schedule_task(global_schedule_manager, task["id"], retry_updates, claim_worker)
                         if update_ok_retry and task.get("delete_source_after_post", True):
                             if not global_schedule_manager.is_video_referenced_by_pending_tasks(v_path, exclude_task_id=task.get("id", "")):
                                 try:
                                     if os.path.isfile(v_path):
                                         os.remove(v_path)
-                                        global_schedule_manager.update_task(task["id"], {"source_deleted": True})
+                                        _update_schedule_task(global_schedule_manager, task["id"], {"source_deleted": True}, claim_worker)
                                 except Exception:
                                     pass
                         action_desc = "Đã lên lịch thành công trên Server TikTok (sau retry)!" if sched_epoch else "Hoàn tất xuất sắc (sau retry)!"
@@ -10045,26 +10141,35 @@ def _execute_schedule_task_upload(task: Dict[str, Any], force_immediate: bool = 
                     logger.warning(f"[AutoSchedule] Lỗi khi retry task {task['id']}: {retry_ex}")
 
             err_msg = res.message or "Tải lên không thành công"
-            global_schedule_manager.update_task(
+            if post_dispatched or res_outcome in ("post_uncertain", "cancelled_uncertain"):
+                err_msg = f"[post_uncertain] {err_msg}"
+            _update_schedule_task(
+                global_schedule_manager,
                 task["id"],
                 {
                     "status": "FAILED",
                     "error_message": err_msg,
-                }
+                },
+                claim_worker,
             )
             update_status(f"[AutoSchedule][{p_name}] Thất bại: {err_msg}")
             return False, err_msg
     except Exception as e:
         err_msg = str(e)
-        global_schedule_manager.update_task(
+        _update_schedule_task(
+            global_schedule_manager,
             task["id"],
             {
                 "status": "FAILED",
                 "error_message": err_msg,
-            }
+            },
+            claim_worker,
         )
         update_status(f"[AutoSchedule][{p_name}] Ngoại lệ khi đăng: {err_msg}")
         return False, err_msg
+    finally:
+        if heartbeat_stop is not None:
+            heartbeat_stop.set()
 
 _schedule_queue_running = False
 _schedule_queue_paused = False

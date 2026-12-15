@@ -260,6 +260,43 @@ class DeliveryRegistry:
 
     # ------------------------------------------------------------------ operations
 
+    def _backfill_youtube_identity_unlocked(
+        self,
+        rec: DeliveryRecord,
+        profile_name: str,
+        channel_id: Optional[str],
+        youtube_video_id: Optional[str],
+    ) -> bool:
+        """Promote a file-keyed record to `yt:{profile}:{channel}:{video}` once YouTube IDs are known."""
+        if not channel_id or not youtube_video_id:
+            return False
+        if rec.profile_name != profile_name:
+            return False
+        if rec.channel_id and rec.youtube_video_id:
+            return False
+        old_did = rec.delivery_id
+        new_did = self._delivery_id(
+            rec.profile_name,
+            rec.canonical_path,
+            rec.file_size,
+            rec.file_mtime_ns,
+            channel_id,
+            youtube_video_id,
+        )
+        existing = self._records.get(new_did)
+        if existing is not None and existing is not rec:
+            return False
+        if self._records.get(old_did) is rec and old_did != new_did:
+            self._records.pop(old_did, None)
+        rec.channel_id = channel_id
+        rec.youtube_video_id = youtube_video_id
+        rec.delivery_id = new_did
+        self._records[new_did] = rec
+        if self._path_index.get(rec.canonical_path) in (None, old_did):
+            self._path_index[rec.canonical_path] = new_did
+        rec.updated_at = time.time()
+        return True
+
     def discover_delivery(self, path: str | Path, profile_name: str, generation: int = 0,
                           source: str = "MANUAL", channel_id: Optional[str] = None,
                           youtube_video_id: Optional[str] = None) -> Tuple[bool, DeliveryRecord, str]:
@@ -286,17 +323,24 @@ class DeliveryRegistry:
                             and rec.file_mtime_ns == mtime_ns
                         )
                         if rec.delivery_id == did or same_identity:
+                            if self._backfill_youtube_identity_unlocked(rec, profile_name, channel_id, youtube_video_id):
+                                self.save()
                             return False, rec, "tombstone"
                         # Path reused by a genuinely different file -> new delivery below.
                         rec = None
                     else:
+                        if self._backfill_youtube_identity_unlocked(rec, profile_name, channel_id, youtube_video_id):
+                            self.save()
                         return True, rec, "retryable_terminal"
                 if rec is not None:
+                    backfilled = self._backfill_youtube_identity_unlocked(rec, profile_name, channel_id, youtube_video_id)
                     if rec.state in (DeliveryState.ENQUEUED, DeliveryState.PROCESSING, DeliveryState.POST_DISPATCHED):
+                        if backfilled:
+                            self.save()
                         return False, rec, "already_in_progress"
                     # DISCOVERED / WAITING_PROFILE / CLAIMED are reclaimable by a claim attempt
                     rec.updated_at = now
-                    self._path_index[c] = did
+                    self._path_index[c] = rec.delivery_id
                     self.save()
                     return True, rec, "exists_active"
             rec = DeliveryRecord(
@@ -355,11 +399,16 @@ class DeliveryRegistry:
                             and rec.file_mtime_ns == mtime_ns
                         )
                         if rec.delivery_id == did or same_identity:
+                            if self._backfill_youtube_identity_unlocked(rec, profile_name, channel_id, youtube_video_id):
+                                self.save()
                             return False, rec, "tombstone"
                         # Path reused by a different file -> treat as a new delivery.
                         rec = None
                     else:
                         # retryable terminal -> reclaim with a fresh record identity
+                        old_did = rec.delivery_id
+                        if self._records.get(old_did) is rec and old_did != did:
+                            self._records.pop(old_did, None)
                         rec.delivery_id = did
                         rec.canonical_path = c
                         rec.profile_name = profile_name
@@ -376,15 +425,24 @@ class DeliveryRegistry:
                         rec.updated_at = now
                         rec.error_code = None
                         rec.error_detail = None
+                        self._records[did] = rec
                         self._path_index[c] = did
                         self.save()
                         return True, rec, "reclaimed"
                 if rec is not None:
+                    backfilled = self._backfill_youtube_identity_unlocked(rec, profile_name, channel_id, youtube_video_id)
                     if rec.state in (DeliveryState.ENQUEUED, DeliveryState.PROCESSING, DeliveryState.POST_DISPATCHED):
+                        if backfilled:
+                            self.save()
                         return False, rec, "already_in_progress"
                     if rec.state == DeliveryState.CLAIMED:
+                        if backfilled:
+                            self.save()
                         return False, rec, "already_claimed"
                     # DISCOVERED / WAITING_PROFILE -> CLAIMED
+                    old_did = rec.delivery_id
+                    if self._records.get(old_did) is rec and old_did != did:
+                        self._records.pop(old_did, None)
                     rec.delivery_id = did
                     rec.canonical_path = c
                     rec.profile_name = profile_name
@@ -401,6 +459,7 @@ class DeliveryRegistry:
                     rec.updated_at = now
                     rec.error_code = None
                     rec.error_detail = None
+                    self._records[did] = rec
                     self._path_index[c] = did
                     self.save()
                     return True, rec, "claimed"

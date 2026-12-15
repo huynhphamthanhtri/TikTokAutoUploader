@@ -1,3 +1,12 @@
+# Phiên bản 1.5.6
+
+## Sửa lỗi
+- **Chống đăng trùng video sau ~10–15 phút trên cả AutoSchedule, Auto API→Browser và Watchdog**:
+  - **AutoSchedule Lease Heartbeat & Khóa Worker Sở Hữu**: Tự động gia hạn `lease_until` định kỳ mỗi 180 giây trong lúc worker `AutoSchedule` đang upload (`renew_task_lease`) và ràng buộc `expected_claim_worker_id` khi ghi kết quả, ngăn worker khác chiếm lại task sau 10 phút; đồng thời chặn retry tự động nếu đã phát lệnh Post (`post_dispatched=True` hoặc `outcome != "failed"`).
+  - **Không rơi về Browser Fallback sau khi API đã gửi lệnh Post**: Trong chế độ `upload_mode='auto'`, nếu kết quả Direct API có `post_dispatched=True` hoặc `post_uncertain`/`cancelled_uncertain`, dừng hẳn và không chuyển sang Browser upload.
+  - **Đóng băng `POST_UNCERTAIN` khi Browser timeout sau lúc bắt đầu đăng**: Khi `browser_glue.run_upload()` quá hạn/đứt phiên sau khi đã vào bước đăng (`last_error='post_uncertain: ...'`), `_complete_delivery_from_upload()` ghi tombstone `POST_UNCERTAIN` vào `delivery_ledger.json` và hiển thị `'Chưa xác nhận'` thay vì hạ về `FAILED_SAFE`.
+  - **Bảo toàn danh tính YouTube khi Watchdog chạy đua với Fast-Path**: `_watchdog_enqueue_callback()` tra cứu metadata `(channel_id, youtube_video_id)` từ `lookup_download(..., allow_basename_fallback=False)` và `DeliveryRegistry` tự động nâng cấp khóa `file:...` sang `yt:{profile}:{channel_id}:{youtube_video_id}` khi `FAST_PATH` đến sau, tránh đăng lại nếu file được tạo lại.
+
 # Phiên bản 1.5.5
 
 ## Sửa lỗi

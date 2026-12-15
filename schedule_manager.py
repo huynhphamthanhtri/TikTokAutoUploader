@@ -751,6 +751,7 @@ class ScheduleManager:
         *,
         expected_version: Optional[int] = None,
         expected_incarnation_id: Optional[str] = None,
+        expected_claim_worker_id: Optional[str] = None,
     ) -> bool:
         """Cập nhật thông tin và trạng thái của một task (F04: Luôn tự động tăng version, hỗ trợ expected_incarnation_id chống ABA)."""
         if not updates:
@@ -806,6 +807,12 @@ class ScheduleManager:
             where_clauses.append("incarnation_id = ?")
             params.append(str(expected_incarnation_id).strip())
 
+        if expected_claim_worker_id is not None:
+            norm_worker = str(expected_claim_worker_id).strip()
+            if norm_worker:
+                where_clauses.append("claim_worker_id = ?")
+                params.append(norm_worker)
+
         query = f"UPDATE scheduled_tasks SET {', '.join(set_clauses)} WHERE {' AND '.join(where_clauses)}"
 
         with _FILE_LOCK:
@@ -818,6 +825,34 @@ class ScheduleManager:
                 if success:
                     self._sync_legacy_mirror_unlocked(conn)
                 return success
+            finally:
+                conn.close()
+
+    def renew_task_lease(self, task_id: str, worker_id: str, lease_seconds: int = 600) -> bool:
+        """Gia hạn lease_until cho task đang UPLOADING thuộc sở hữu của worker_id."""
+        norm_worker = str(worker_id or "").strip()
+        if not task_id or not norm_worker:
+            return False
+        now = datetime.datetime.now()
+        now_str = now.isoformat()
+        lease_until = int(now.timestamp()) + max(30, int(lease_seconds or 600))
+        with _FILE_LOCK:
+            conn = self._get_connection()
+            try:
+                with conn:
+                    cur = conn.execute(
+                        """
+                        UPDATE scheduled_tasks
+                        SET lease_until = ?,
+                            version = version + 1,
+                            updated_at = ?
+                        WHERE id = ?
+                          AND status = 'UPLOADING'
+                          AND claim_worker_id = ?
+                        """,
+                        (lease_until, now_str, task_id, norm_worker),
+                    )
+                    return cur.rowcount > 0
             finally:
                 conn.close()
 
