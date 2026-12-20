@@ -55,7 +55,7 @@ ACCOUNT_DEFAULTS = {
     'note': '',
     'proxy_type': DEFAULT_PROXY_TYPE,
     'upload_mode': 'auto',
-    'upload_bypass_hosts': True,
+    'upload_bypass_hosts': False,
 }
 
 
@@ -368,3 +368,20 @@ def preview_columns():
         ('tiktok_id', 'TikTok ID'),
         ('proxy_string', 'Proxy'),
     )
+
+
+def apply_speed_optimal_defaults(cfg, preserve_api_mode=True):
+    """Apply speed-optimal profile defaults and always disable proxy bypass."""
+    if not isinstance(cfg, dict):
+        return cfg
+    current_mode = str(cfg.get("upload_mode") or "").strip().lower()
+    if preserve_api_mode and current_mode == "api":
+        cfg["upload_mode"] = "api"
+    else:
+        cfg["upload_mode"] = "auto"
+    cfg["upload_bypass_hosts"] = False
+    cfg["headless"] = True
+    cfg["open_only_when_video"] = True
+    if not str(cfg.get("browser_engine") or "").strip():
+        cfg["browser_engine"] = "patchright"
+    return cfg

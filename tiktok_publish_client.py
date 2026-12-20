@@ -353,7 +353,7 @@ class TikTokPublishClient:
             logger.warning(f"Acknowledge schedule terms failed: {e}")
         return False
 
-    def publish_video(
+    def build_signed_post_request(
         self,
         vid: str,
         video_meta: Dict[str, Any],
@@ -368,8 +368,8 @@ class TikTokPublishClient:
         schedule_time: Optional[int] = None,
         server_time_ref: Optional[int] = None,
         server_time_mono: Optional[float] = None,
-    ) -> PublishResult:
-        """Gửi request Bước 5 xuất bản bài đăng chính thức lên trang cá nhân TikTok (hỗ trợ hẹn giờ trực tiếp)."""
+    ) -> Dict[str, Any]:
+        """Xây dựng payload và ký sẵn (X-Bogus, X-Gnarly) cho Bước 5 (hỗ trợ ký song song)."""
         action_desc = "lên lịch đăng bài" if schedule_time else "xuất bản bài đăng"
         self._log(f"Bước 5/5 (API): Đang ký chữ ký số và {action_desc}...")
 
@@ -481,7 +481,6 @@ class TikTokPublishClient:
 
         # 2. Xây dựng URL cơ sở để ký
         ms_token = self.session_cookies.get("msToken") or ""
-        tz_encoded = urllib.parse.quote(self.tz_name)
 
         base_params = [
             ("app_name", "tiktok_web"),
@@ -535,9 +534,25 @@ class TikTokPublishClient:
             "Cookie": cookies_to_header_str(self.session_cookies),
         }
 
+        return {
+            "vid": vid,
+            "duration_ms": duration_ms,
+            "final_url": final_url,
+            "body_bytes": body_str.encode("utf-8"),
+            "headers": headers,
+            "schedule_time": schedule_time,
+        }
+
+    def execute_signed_post_request(self, signed_req: Dict[str, Any]) -> PublishResult:
+        """Gửi request Bước 5 đã ký sẵn qua Proxy session và xác thực phản hồi."""
+        final_url = signed_req["final_url"]
+        body_bytes = signed_req["body_bytes"]
+        headers = signed_req["headers"]
+        schedule_time = signed_req.get("schedule_time")
+
         # 5. Gửi request đăng bài qua Proxy
         try:
-            resp = self.proxy_session.post(final_url, data=body_str.encode('utf-8'), headers=headers)
+            resp = self.proxy_session.post(final_url, data=body_bytes, headers=headers)
         except Exception as e:
             raise TikTokPublishError(f"Lỗi gửi request đăng bài tới TikTok Studio: {e}") from e
 
@@ -599,3 +614,37 @@ class TikTokPublishClient:
             is_scheduled=bool(schedule_time),
             schedule_time=schedule_time,
         )
+
+    def publish_video(
+        self,
+        vid: str,
+        video_meta: Dict[str, Any],
+        caption: str = "",
+        visibility_type: int = 0,
+        allow_comment: bool = True,
+        allow_duet: bool = True,
+        allow_stitch: bool = True,
+        allow_content_reuse: bool = True,
+        poster_delay_ms: int = 1000,
+        playlist_id: str = "",
+        schedule_time: Optional[int] = None,
+        server_time_ref: Optional[int] = None,
+        server_time_mono: Optional[float] = None,
+    ) -> PublishResult:
+        """Gửi request Bước 5 xuất bản bài đăng chính thức lên trang cá nhân TikTok (hỗ trợ hẹn giờ trực tiếp)."""
+        signed_req = self.build_signed_post_request(
+            vid=vid,
+            video_meta=video_meta,
+            caption=caption,
+            visibility_type=visibility_type,
+            allow_comment=allow_comment,
+            allow_duet=allow_duet,
+            allow_stitch=allow_stitch,
+            allow_content_reuse=allow_content_reuse,
+            poster_delay_ms=poster_delay_ms,
+            playlist_id=playlist_id,
+            schedule_time=schedule_time,
+            server_time_ref=server_time_ref,
+            server_time_mono=server_time_mono,
+        )
+        return self.execute_signed_post_request(signed_req)

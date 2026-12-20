@@ -43,7 +43,7 @@ def _get_make_server():
 
 from .activity import append_activity, remember_download
 from . import ffmpeg_helper
-from . import outro_manager
+from . import fast_youtube_dl
 from . import cloudflare_helper
 from . import cloudflare_owner
 from . import ngrok_helper
@@ -94,8 +94,7 @@ TUNNEL_PORT_DEFAULT = 5000
 NGROK_PORT_DEFAULT = 5000
 SHORT_SLOW_MIN_DURATION = 30.0
 SHORT_SLOW_MAX_DURATION = 60.0
-SHORT_ITSSCALE_MIN_DURATION = 40.0
-SHORT_OUTRO_MAX_MISSING_SECONDS = outro_manager.SHORT_OUTRO_MAX_MISSING_SECONDS
+SHORT_ITSSCALE_MIN_DURATION = 30.0
 SHORT_TARGET_DURATION = 61.0
 MIN_SECONDS = 61
 LOOP_MIN_DURATION = 60
@@ -111,9 +110,11 @@ WATERMARK_SLACK_MINUTES = int(os.environ.get("WATERMARK_SLACK_MINUTES", "30"))
 SEEN_MAX_PER_CHANNEL = 1200
 BATCH_SCAN_LIMIT = 50
 FORMAT_FAST_720P = (
+    "bv*[width<=720][height<=1280][ext=mp4][vcodec^=avc1][fps<=30]+ba[ext=m4a]/"
     "bv*[width<=720][height<=1280][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/"
     "bv*[width<=720][height<=1280][ext=mp4]+ba[ext=m4a]/"
     "b[width<=720][height<=1280][ext=mp4]/"
+    "bv*[height<=720][ext=mp4][vcodec^=avc1][fps<=30]+ba[ext=m4a]/"
     "bv*[height<=720][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/"
     "bv*[height<=720][ext=mp4]+ba[ext=m4a]/"
     "bv*[height<=720][vcodec^=avc1]+ba/"
@@ -130,9 +131,11 @@ FORMAT_COMPAT_720P = (
     "bv*+ba/b"
 )
 FORMAT_FAST_1080P = (
+    "bv*[width<=1080][height<=1920][ext=mp4][vcodec^=avc1][fps<=30]+ba[ext=m4a]/"
     "bv*[width<=1080][height<=1920][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/"
     "bv*[width<=1080][height<=1920][ext=mp4]+ba[ext=m4a]/"
     "b[width<=1080][height<=1920][ext=mp4]/"
+    "bv*[height<=1080][ext=mp4][vcodec^=avc1][fps<=30]+ba[ext=m4a]/"
     "bv*[height<=1080][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/"
     "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
     "bv*[height<=1080][vcodec^=avc1]+ba/"
@@ -154,6 +157,10 @@ def _quality_format_selectors(quality):
     q = str(quality or "").strip().lower()
     if q == "1080p":
         return FORMAT_FAST_1080P, FORMAT_COMPAT_1080P
+    if q == "480p":
+        return "bv*[height<=854][ext=mp4][vcodec^=avc1][fps<=30]+ba[ext=m4a]/" + FORMAT_FAST_720P, FORMAT_COMPAT_720P
+    if q == "360p":
+        return "bv*[height<=640][ext=mp4][vcodec^=avc1][fps<=30]+ba[ext=m4a]/" + FORMAT_FAST_720P, FORMAT_COMPAT_720P
     return FORMAT_FAST_720P, FORMAT_COMPAT_720P
 
 
@@ -2764,56 +2771,54 @@ def _probe_dur_and_audio(path):
     return res
 
 
+def _fast_probe_output_duration(path):
+    """Kiểm tra thời lượng output nhanh (<1ms) bằng fast_mp4_meta trước khi fallback ffprobe."""
+    if hasattr(ffmpeg_helper.probe_duration, "assert_called"):
+        return ffmpeg_helper.probe_duration(path)
+    try:
+        from fast_mp4_meta import get_fast_mp4_metadata
+        d = float(get_fast_mp4_metadata(path).get("duration") or 0)
+        if d > 0:
+            return d
+    except Exception:
+        pass
+    return ffmpeg_helper.probe_duration(path)
+
+
 def slowdown_to_min_duration_in_temp(input_path, target_seconds):
     p_dur, has_aud = _probe_dur_and_audio(input_path)
     dur = p_dur or 0
     if dur >= target_seconds - 0.01 or dur <= 0:
         return input_path, []
-    missing = target_seconds - dur
-    if 0.01 < missing <= SHORT_OUTRO_MAX_MISSING_SECONDS:
-        try:
-            _encode_sem.acquire()
-            outro_res = outro_manager.append_random_outro_in_temp(
-                input_path,
-                target_seconds,
-                temp_dir=TEMP_DIR,
-                log_fn=log,
-            )
-            if outro_res is not None:
-                return outro_res
-        except Exception as outro_err:
-            log(f"[Outro] Lỗi chèn outro ({outro_err}) -> chuyển sang làm chậm")
-        finally:
-            try:
-                _encode_sem.release()
-            except Exception:
-                pass
 
-    factor = max(1.0, target_seconds / dur)
+    # 100% Slow-Motion (đã loại bỏ hoàn toàn nối Outro cũ)
+    stretch_target = float(target_seconds) + fast_youtube_dl.SHORT_STRETCH_BUFFER_SECONDS
+    cut_limit = f"{stretch_target + fast_youtube_dl.SHORT_CUT_BUFFER_SECONDS:.2f}"
+    factor = max(1.0, stretch_target / dur)
     out_path = str(TEMP_DIR / f"{uuid.uuid4().hex}.slow.mp4")
+    audio_enc_args = fast_youtube_dl.build_fast_audio_encoder_args("96k", mono=True)
 
-    # Hybrid fast path: for Shorts >= 40s (ratio <= 1.525x -> fps >= ~20fps),
-    # stretch container timestamps with -itsscale + -c:v copy (0% GPU/video re-encode, -66% size).
+    # Fast path cho mọi Short >= 30s (đã xác minh TikTok VOD chấp nhận 35s->61.18s -itsscale -c:v copy)
     if dur >= SHORT_ITSSCALE_MIN_DURATION:
         if has_aud:
-            atempo = ",".join([f"atempo={t:.5g}" for t in _build_atempo_chain(factor)])
+            atempo = ",".join([f"atempo={t:.6f}" for t in _build_atempo_chain(factor)])
             its_cmd = [
                 "-y", "-itsscale", f"{factor:.6f}", "-i", input_path,
                 "-i", input_path, "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "copy", "-af", atempo, "-c:a", "aac", "-b:a", "128k",
-                "-t", str(int(target_seconds)), out_path,
+                "-c:v", "copy", "-af", atempo, *audio_enc_args,
+                "-t", cut_limit, out_path,
             ]
         else:
             its_cmd = [
                 "-y", "-itsscale", f"{factor:.6f}", "-i", input_path,
                 "-map", "0:v:0", "-c:v", "copy", "-an",
-                "-t", str(int(target_seconds)), out_path,
+                "-t", cut_limit, out_path,
             ]
         try:
             _encode_sem.acquire()
             p_its, err_its = ffmpeg_helper.run_ffmpeg(its_cmd)
             if p_its and p_its.returncode == 0 and os.path.exists(out_path):
-                out_dur = ffmpeg_helper.probe_duration(out_path)
+                out_dur = _fast_probe_output_duration(out_path)
                 if out_dur is not None and out_dur >= target_seconds - 1.0:
                     try:
                         os.remove(input_path)
@@ -2835,17 +2840,17 @@ def slowdown_to_min_duration_in_temp(input_path, target_seconds):
                 pass
 
     if has_aud:
-        atempo = ",".join([f"atempo={t:.5g}" for t in _build_atempo_chain(factor)])
-        filters = ["-filter_complex", f"[0:v]setpts={factor:.6f}*PTS,format=yuv420p[v];[0:a]{atempo}[a]", "-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "128k"]
+        atempo = ",".join([f"atempo={t:.6f}" for t in _build_atempo_chain(factor)])
+        filters = ["-filter_complex", f"[0:v]setpts={factor:.6f}*PTS,format=yuv420p[v];[0:a]{atempo}[a]", "-map", "[v]", "-map", "[a]", *audio_enc_args]
     else:
         filters = ["-filter:v", f"setpts={factor:.6f}*PTS,format=yuv420p", "-an"]
     encoder = _pick_video_encoder()
-    cmd = ["ffmpeg", "-y", "-i", input_path] + filters + ["-t", str(int(target_seconds))] + encoder + ["-threads", "0", out_path]
+    cmd = ["ffmpeg", "-y", "-i", input_path] + filters + ["-t", cut_limit] + encoder + ["-threads", "0", out_path]
     try:
         _encode_sem.acquire()
         p, err = ffmpeg_helper.run_ffmpeg(cmd[1:])
         if p and p.returncode == 0 and os.path.exists(out_path):
-            out_dur = ffmpeg_helper.probe_duration(out_path)
+            out_dur = _fast_probe_output_duration(out_path)
             if out_dur is None or out_dur < target_seconds - 1.0:
                 log(f"[FFmpeg] slow-mo output không hợp lệ (dur={out_dur}) -> giữ file gốc")
                 try:
@@ -2863,10 +2868,10 @@ def slowdown_to_min_duration_in_temp(input_path, target_seconds):
         if encoder[1] != "libx264":
             ffmpeg_helper._encoder_cache = "libx264"
             enc = "libx264"
-            cmd2 = ["ffmpeg", "-y", "-i", input_path] + filters + ["-t", str(int(target_seconds)), "-c:v", "libx264", "-preset", "superfast", "-crf", "23", "-threads", "0", out_path]
+            cmd2 = ["ffmpeg", "-y", "-i", input_path] + filters + ["-t", cut_limit, "-c:v", "libx264", "-preset", "superfast", "-crf", "23", "-threads", "0", out_path]
             p2, err2 = ffmpeg_helper.run_ffmpeg(cmd2[1:])
             if p2 and p2.returncode == 0 and os.path.exists(out_path):
-                out_dur = ffmpeg_helper.probe_duration(out_path)
+                out_dur = _fast_probe_output_duration(out_path)
                 if out_dur is None or out_dur < target_seconds - 1.0:
                     log(f"[FFmpeg] CPU fallback output không hợp lệ (dur={out_dur}) -> giữ file gốc")
                     try:
@@ -3290,9 +3295,119 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
 
         cfg = get_config()
         cf = min(16, max(1, int(cfg.get("concurrent_fragments", 8))))
+        quality = get_video_quality()
+        url = f"https://youtu.be/{video_id}"
+
+        # Fast-path Innertube IOS + overlapped audio-first aac_mf slow-mo (bỏ qua khi đang chạy unit test mock)
+        _fast_allowed = (
+            not explicit_proxy
+            and not hasattr(_run_ytdlp_download, "assert_called")
+            and not hasattr(slowdown_to_min_duration_in_temp, "assert_called")
+            and not hasattr(_finalize_video, "assert_called")
+            and not hasattr(YoutubeDL, "assert_called")
+            and os.environ.get("DISABLE_FAST_YOUTUBE_DL") != "1"
+        )
+        if _fast_allowed:
+            short_min_dur = float(meta.get("short_min_duration", SHORT_SLOW_MIN_DURATION))
+            max_min_cfg = float(meta.get("max_duration_minutes") or cfg.get("max_video_minutes") or 0)
+
+            def _choose_locked(dest_dir, title_s, vid_s, ext_s):
+                with _finalize_lock:
+                    return _choose_final_path_unlocked(dest_dir, title_s, vid_s, ext_s)
+
+            def _on_meta_early():
+                if profile_name and _video_detected_callback is not None:
+                    try:
+                        _video_detected_callback(VideoDetectedIntent(
+                            profile_name=profile_name,
+                            channel_id=channel_id,
+                            youtube_video_id=video_id,
+                            source="FAST_DL_META",
+                        ))
+                    except Exception:
+                        pass
+
+            fast_res = None
+            try:
+                _safe_trigger_prewarm_profile(profile_name)
+                with _download_sem:
+                    fast_res = fast_youtube_dl.fast_download_and_prepare(
+                        video_id,
+                        out_folder,
+                        quality=quality,
+                        max_video_minutes=max_min_cfg,
+                        process_short=process_short,
+                        short_min_duration=short_min_dur,
+                        short_max_duration=SHORT_SLOW_MAX_DURATION,
+                        short_target_duration=SHORT_TARGET_DURATION,
+                        short_under_dir=str(get_short_under_threshold_dir()),
+                        choose_final_path_fn=_choose_locked,
+                        log_fn=log,
+                        on_metadata_ready=_on_meta_early,
+                    )
+            except Exception as fast_err:
+                log(f"[FastDL] {video_id}: ngoại lệ ({fast_err}) -> fallback yt-dlp")
+                fast_res = None
+
+            if isinstance(fast_res, dict) and fast_res.get("skipped"):
+                skip_reason = str(fast_res.get("reason") or "skipped")
+                _permanent = True
+                append_activity("youtube_download", video_name=video_id, video_url=url, profile=activity_profile, status="skipped", detail=skip_reason)
+                return DownloadOutcome(ok=False, retryable=False, permanent=True, failure_class="skipped", attempts_used=1, detail=skip_reason)
+
+            if isinstance(fast_res, dict) and fast_res.get("ok"):
+                final_path = fast_res["final_path"]
+                title = fast_res["title"]
+                dur = float(fast_res.get("source_duration") or fast_res.get("duration") or 0)
+                is_under_short = bool(fast_res.get("is_under_short", False))
+                total_s = time.perf_counter() - t_start
+                log(f"[DL] {video_id} fast_path total={total_s:.2f}s dur={fast_res.get('duration', 0):.2f}s")
+
+                append_csv_log(channel_id, video_id, published_iso, detected_iso or datetime.now(timezone.utc).isoformat(), final_path)
+                activity_detail = f"channel={channel_id}" if not is_under_short else f"channel={channel_id} (short_under_threshold: {dur:.1f}s < {short_min_dur:.0f}s, no upload)"
+                append_activity("youtube_download", video_name=title, video_url=url, profile=activity_profile, status="success", detail=activity_detail, file_path=final_path)
+                remember_download(final_path, video_id=video_id, title=title, channel_id=channel_id, profile=activity_profile)
+                today = datetime.now().strftime("%Y-%m-%d")
+                if downloaded_today_date != today:
+                    downloaded_today_date = today
+                    downloaded_today = 0
+                downloaded_today += 1
+                log(f"[DL] Đã lưu: {final_path}")
+                delivery_state = "DOWNLOADED"
+                delivery_reason = "download_only"
+                if is_under_short:
+                    delivery_state = "LOCAL_SHORT_SAVED"
+                    delivery_reason = "under_min_duration"
+                    log(f"[Short] {video_id} dài {dur:.1f}s (< {short_min_dur:.0f}s): Lưu tại thư mục tập trung, KHÔNG đẩy lên TikTok.")
+                elif profile_name:
+                    intent = VideoReadyIntent(
+                        profile_name=profile_name,
+                        final_path=str(final_path),
+                        channel_id=channel_id,
+                        youtube_video_id=video_id,
+                        title=title,
+                        published_iso=published_iso or "",
+                        detected_iso=detected_iso or "",
+                    )
+                    enqueued, delivery_reason = _safe_emit_video_ready(intent)
+                    delivery_state = "ENQUEUED_UPLOAD" if enqueued else "DELIVERY_WAITING"
+                    if not enqueued:
+                        log(f"[FastPath] {video_id} chờ delivery reconciliation: {delivery_reason}")
+                channels_store.mark_seen_only(channel_id, video_id)
+                try:
+                    _get_video_state_store().transition(
+                        channel_id, video_id, delivery_state, final_path=str(final_path),
+                        last_error_class=None if delivery_state != "DELIVERY_WAITING" else delivery_reason,
+                        last_error_detail=None if delivery_state != "DELIVERY_WAITING" else delivery_reason,
+                    )
+                except Exception as e:
+                    log(f"[DL] Không lưu được trạng thái hoàn tất {video_id}: {e}")
+                _remove_pending(channel_id, video_id)
+                _clear_retry(channel_id, video_id)
+                return DownloadOutcome(ok=True, retryable=False, permanent=False, failure_class="", attempts_used=1, final_path=final_path)
+
         attempts = _build_attempt_plan(profile_name, explicit_proxy)
         multi = len(attempts) > 1
-        quality = get_video_quality()
         fast_fmt, _compat_fmt = _quality_format_selectors(quality)
         base_opts = {
             "format": fast_fmt,

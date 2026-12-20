@@ -1,3 +1,23 @@
+# Phiên bản 1.5.7
+
+## Điểm mới
+- **Động cơ tải siêu tốc `FastDL v3` (`youtube_monitor/fast_youtube_dl.py`)**:
+  - Gọi song song cặp client Innertube `IOS` + `IOS_PRODUCER` (`0.147.945`) không cần giải mã JS, ưu tiên luồng `AV1 608×1080@30` (`itag=787`, nhẹ hơn ~2.5× so với H.264 720p) với cơ chế tự động chuyển sang `IOS_PRODUCER` H.264 và fallback `yt-dlp` khi cần.
+  - Pre-resolve `HTTP 302` bảo toàn chữ ký URL kết hợp tải khối `512 KB` work-stealing kèm straggler hedge `250 ms` và chuyển giao buffer trực tiếp trên RAM (`fast_mp4_meta.py`).
+- **Gộp Bước 3 + Bước 4 TikTok VOD thành 1 Request duy nhất (`1-Shot Merged Upload+Commit`)**:
+  - Tải video (`<= 8 MB`) và xác thực commit VOD trong 1 POST `multipart/form-data` (`X-Upload-With-PostUpload: 1`, `post_upload_req`), cắt bỏ hoàn toàn 1 vòng RTT Bước 4 (`~600–830 ms`), kèm fallback tự động về luồng 2 bước chuẩn.
+
+## Cải thiện
+- **100% Slow-Motion kéo dài Short lên chuẩn `≥ 61s` (loại bỏ hoàn toàn nối Outro)**:
+  - Bỏ cơ chế ghép video Outro cho Short thiếu `≤ 4s`; toàn bộ Short trong ngưỡng `[min_short_duration, 60s]` được kéo giãn mượt lên `~61.25s` dựa trên `approxDurationMs` chính xác tới mili-giây.
+  - Chuyển mã âm thanh chậm song song ngay trên RAM (`pipe:0 -> ADTS pipe:1`) bằng bộ mã hóa phần cứng Windows MediaFoundation `aac_mf` (fallback `aac`) trong lúc đang tải video, sau đó mux `-itsscale -c copy` không giải mã lại hình ảnh.
+- **Tối ưu đường truyền Proxy HTTP/1.1 Keep-Alive & Pre-sign Bước 5 song song**:
+  - Bổ sung pool kết nối `HTTP/1.1 Keep-Alive` qua Proxy profile, làm nóng trước cả 2 cụm `tos16` & `tos19` qua `?speedtest`, làm ấm V8 JIT cho Signer Daemon và ký sẵn `X-Bogus`/`X-Gnarly` song song trước khi VOD hoàn tất.
+
+## Sửa lỗi
+- **Loại bỏ hoàn toàn tùy chọn Bypass Proxy để tránh tick nhầm và nghẽn tuyến trực tiếp**:
+  - Gỡ bỏ checkbox `"Bypass Proxy khi upload video"` trên hộp thoại chỉnh sửa hồ sơ và tắt hoàn toàn chế độ đi tắt qua IP trực tiếp khi hồ sơ có cấu hình Proxy (kể cả với các hồ sơ cũ còn lưu `upload_bypass_hosts: true` trong `configs.json`), đảm bảo 100% lưu lượng tải lên đi đúng qua Proxy của hồ sơ.
+
 # Phiên bản 1.5.6
 
 ## Sửa lỗi

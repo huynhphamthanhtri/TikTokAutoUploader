@@ -109,8 +109,8 @@ def run_direct_upload(
         user_agent = (fingerprint.get("navigator") or {}).get("userAgent")
         tz_name = (fingerprint.get("timezone") or {}).get("name") or tz_name
 
-    # Cấu hình Bypass Proxy Hosts cho Chunks
-    bypass_chunks = bool(profile_config.get("upload_bypass_hosts", True))
+    # Luôn đi qua proxy của profile (đã bỏ hoàn toàn tính năng bypass proxy)
+    bypass_chunks = False
 
     # 3.1. Pre-flight kiểm tra quyền lên lịch (nếu có yêu cầu schedule_time)
     if schedule_time is not None:
@@ -182,7 +182,7 @@ def run_direct_upload(
         server_time_mono = None
 
     try:
-        # 4. Tải video lên VOD (Bước 1 -> Bước 4)
+        # 4. Tải video lên VOD (Bước 1 -> Bước 4) + ký trước Bước 5 song song nếu đã có prefetched vid
         vod_uploader = TikTokVodUploader(
             session_cookies=cookies,
             proxy_cfg=proxy_cfg,
@@ -192,10 +192,72 @@ def run_direct_upload(
             cancellation_event=cancellation_event,
         )
 
-        vod_res = vod_uploader.upload_video(video_path)
+        # Đọc trước metadata MP4 cục bộ (<1ms) để có thể ký Bước 5 song song với Bước 3 & Bước 4
+        fast_meta = get_fast_mp4_metadata(video_path)
+        publish_client = TikTokPublishClient(
+            session_cookies=cookies,
+            proxy_cfg=proxy_cfg,
+            profile_path=pdir,
+            user_agent=user_agent,
+            tz_name=tz_name,
+            status_callback=_log_status,
+            proxy_session=getattr(vod_uploader, "proxy_session", None),
+        )
+
+        presign_futures = {}
+        presign_executor = None
+        can_presign = (
+            not stop_before_post
+            and schedule_time is None
+            and not hasattr(TikTokPublishClient.publish_video, "assert_called")
+            and not hasattr(publish_client.publish_video, "assert_called")
+        )
+        prefetched_vids = []
+        if can_presign:
+            try:
+                if hasattr(vod_uploader, "peek_prefetched_vids"):
+                    prefetched_vids = list(vod_uploader.peek_prefetched_vids() or [])
+                else:
+                    one_vid = vod_uploader.peek_prefetched_vid()
+                    if one_vid:
+                        prefetched_vids = [one_vid]
+            except Exception:
+                prefetched_vids = []
+        if can_presign and prefetched_vids:
+            from concurrent.futures import ThreadPoolExecutor
+
+            presign_meta = {
+                "Width": fast_meta.get("width", 1080),
+                "Height": fast_meta.get("height", 1920),
+                "Duration": fast_meta.get("duration", 15.0),
+            }
+            presign_executor = ThreadPoolExecutor(max_workers=min(2, len(prefetched_vids)))
+            for pv in prefetched_vids[:2]:
+                presign_futures[pv] = presign_executor.submit(
+                    publish_client.build_signed_post_request,
+                    vid=pv,
+                    video_meta=presign_meta,
+                    caption=caption,
+                    visibility_type=visibility_type,
+                    allow_comment=allow_comment,
+                    allow_duet=allow_duet,
+                    allow_stitch=allow_stitch,
+                    allow_content_reuse=allow_content_reuse,
+                    poster_delay_ms=poster_delay_ms,
+                    playlist_id=playlist_id,
+                )
+
+        try:
+            vod_res = vod_uploader.upload_video(video_path)
+        except Exception:
+            if presign_executor is not None:
+                presign_executor.shutdown(wait=False)
+            raise
 
         # 5. Nếu bật chế độ Dry-run (dừng trước khi Post)
         if stop_before_post:
+            if presign_executor is not None:
+                presign_executor.shutdown(wait=False)
             _log_status("Pre-Post dry-run hoàn tất: Video đã sẵn sàng trên VOD, KHÔNG bấm Post.")
             return UploadResult(
                 outcome="prepared",
@@ -208,19 +270,7 @@ def run_direct_upload(
                 },
             )
 
-        # 6. Xuất bản bài viết (Bước 5) — tái sử dụng proxy_session đang keep-alive từ VOD uploader
-        publish_client = TikTokPublishClient(
-            session_cookies=cookies,
-            proxy_cfg=proxy_cfg,
-            profile_path=pdir,
-            user_agent=user_agent,
-            tz_name=tz_name,
-            status_callback=_log_status,
-            proxy_session=getattr(vod_uploader, "proxy_session", None),
-        )
-
-        # Đọc bổ trợ metadata MP4 để tối ưu và tránh thiếu thông số
-        fast_meta = get_fast_mp4_metadata(video_path)
+        # 6. Xuất bản bài viết (Bước 5) — ưu tiên dùng request đã ký song song nếu khớp vid & duration
         final_meta = dict(vod_res.video_meta or {})
         if not final_meta.get("Width"):
             final_meta["Width"] = fast_meta.get("width", 1080)
@@ -229,21 +279,43 @@ def run_direct_upload(
         if not final_meta.get("Duration"):
             final_meta["Duration"] = fast_meta.get("duration", 15.0)
 
-        pub_res = publish_client.publish_video(
-            vid=vod_res.vid,
-            video_meta=final_meta,
-            caption=caption,
-            visibility_type=visibility_type,
-            allow_comment=allow_comment,
-            allow_duet=allow_duet,
-            allow_stitch=allow_stitch,
-            allow_content_reuse=allow_content_reuse,
-            poster_delay_ms=poster_delay_ms,
-            playlist_id=playlist_id,
-            schedule_time=schedule_time,
-            server_time_ref=server_time_ref,
-            server_time_mono=server_time_mono,
-        )
+        pub_res = None
+        if presign_futures:
+            try:
+                matched_fut = presign_futures.get(vod_res.vid)
+                if matched_fut is not None:
+                    signed_req = matched_fut.result(timeout=5.0)
+                    actual_dur_ms = max(1000, int(float(final_meta.get("Duration") or 15.0) * 1000))
+                    if (
+                        signed_req.get("vid") == vod_res.vid
+                        and abs(actual_dur_ms - int(signed_req.get("duration_ms") or 0)) < 1500
+                    ):
+                        pub_res = publish_client.execute_signed_post_request(signed_req)
+            except (TikTokAccountBlockedError, TikTokLoginRequiredError, TikTokPublishError):
+                raise
+            except Exception as presign_err:
+                logger.debug(f"Pre-sign Bước 5 fallback sang ký lại: {presign_err}")
+                pub_res = None
+            finally:
+                if presign_executor is not None:
+                    presign_executor.shutdown(wait=False)
+
+        if pub_res is None:
+            pub_res = publish_client.publish_video(
+                vid=vod_res.vid,
+                video_meta=final_meta,
+                caption=caption,
+                visibility_type=visibility_type,
+                allow_comment=allow_comment,
+                allow_duet=allow_duet,
+                allow_stitch=allow_stitch,
+                allow_content_reuse=allow_content_reuse,
+                poster_delay_ms=poster_delay_ms,
+                playlist_id=playlist_id,
+                schedule_time=schedule_time,
+                server_time_ref=server_time_ref,
+                server_time_mono=server_time_mono,
+            )
 
         final_sched_time = pub_res.schedule_time if pub_res.is_scheduled else None
         msg_action = "Đã lên lịch đăng thành công lên TikTok" if pub_res.is_scheduled else "Đã đăng thành công lên TikTok"

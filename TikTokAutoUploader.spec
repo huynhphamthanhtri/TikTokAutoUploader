@@ -26,17 +26,6 @@ def _collect_watchdog_files():
             break
     return result
 
-def _collect_outro_masters():
-    """Bundle 10 master outros (*.mp4), excluding generated runtime .cache/."""
-    outro_dir = Path('outros')
-    if not outro_dir.is_dir():
-        return []
-    return [
-        (str(p).replace('\\', '/'), 'outros')
-        for p in sorted(outro_dir.iterdir())
-        if p.is_file() and p.suffix.lower() == '.mp4'
-    ]
-
 project_datas = [
     ('icon.ico', '.'),
     ('assets/templates', 'assets/templates'),
@@ -44,7 +33,7 @@ project_datas = [
     ('assets/donglao_browser_icon.ico', 'assets'),
     ('tiktok_mssdk.js', '.'),
     ('tiktok_signer_worker.js', '.'),
-] + _collect_outro_masters()
+]
 
 datas = project_datas
 datas += collect_data_files('customtkinter')
@@ -159,6 +148,8 @@ hidden_imports += [
     'tiktok_analytics_client',
     'tiktok_dedup_engine',
     'tiktok_dedup_ui',
+    'account_io',
+    'youtube_monitor.fast_youtube_dl',
     'fast_mp4_meta',
     'tiktok_sigv4',
     'tiktok_cookie_extractor',

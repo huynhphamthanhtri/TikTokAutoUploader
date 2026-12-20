@@ -256,7 +256,7 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
             },
             {
                 "kind": "bullet",
-                "text": "🎬 Tự động chèn Outro Logo TikTok & Kéo Dài Short (v1.5.0+):\n- Video Short đạt chuẩn nhưng còn thiếu ≤ 4 giây (khoảng 57–60.9 giây): Hệ thống tự động chọn ngẫu nhiên không lặp lại 1 trong 10 mẫu Outro đồ họa điện tử + âm thanh riêng (720×1280, không chữ, dùng chung mọi quốc gia) để nối lên ≥ 61 giây chỉ trong ~0.5 giây mà không làm mờ video gốc hay bị đánh lỗi lặp hình.\n- Video thiếu trên 4 giây: Tự động làm chậm mượt mà lên ≥ 61 giây giúp bảo toàn chất lượng khi đăng kiếm tiền.",
+                "text": "🎬 Tự động Kéo Dài Short bằng Slow-Motion siêu tốc (≥ 61 giây):\n- Video Short đạt mốc tối thiểu nhưng chưa đủ 61 giây (kể cả video 57–60.9 giây) sẽ được kéo dài 100% bằng Slow-Motion tốc độ cao (-itsscale video copy + atempo/aac_mf) lên ~61.15 giây trong ~0.4 giây mà không làm mờ video gốc hay giảm chất lượng.\n- Cơ chế này đã thay thế hoàn toàn kiểu nối Outro cũ để giữ video liền mạch và tối ưu tốc độ đăng.",
             },
             {
                 "kind": "bullet",
@@ -327,11 +327,11 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
         "tag": "youtube",
         "icon": "📺",
         "title": "7. Tải Video YouTube & Lọc Shorts",
-        "subtitle": "Giám sát tốc độ cao, rải kênh đa profile, kho Cookie xoay vòng, Outro thông minh và kiểm tra kênh >48h",
+        "subtitle": "Giám sát tốc độ cao, rải kênh đa profile, kho Cookie xoay vòng, Slow-Motion Short siêu tốc và kiểm tra kênh >48h",
         "blocks": [
             {
                 "kind": "intro",
-                "text": "Hệ thống YouTube Studio quét song song hàng chục kênh, tự động bắt video mới ngay khi xuất bản (kèm tái học giờ đăng định kỳ mỗi 3 ngày), tự xử lý độ dài Short/Outro và đẩy về đúng hồ sơ TikTok.",
+                "text": "Hệ thống YouTube Studio quét song song hàng chục kênh, tự động bắt video mới ngay khi xuất bản (kèm tái học giờ đăng định kỳ mỗi 3 ngày), tự kéo dài Short lên ≥ 61s bằng Slow-Motion siêu tốc (thay thế nối Outro cũ) và đẩy về đúng hồ sơ TikTok.",
             },
             {
                 "kind": "step",
@@ -339,7 +339,7 @@ GUIDE_SECTIONS: List[Dict[str, Any]] = [
             },
             {
                 "kind": "step",
-                "text": "Mốc Short tối thiểu & Áp dụng hàng loạt (v1.4.7+): Cài đặt 'Mốc Short tối thiểu (s)' (mặc định 30s) và 'Giới hạn video (phút)' (mặc định 60 phút) rồi bấm 'Áp dụng tất cả' để đồng bộ cho toàn bộ kênh cũ lẫn mới. Video đạt mốc Short nhưng chưa đủ 61s sẽ tự động nối 1 trong 10 Outro điện tử (nếu thiếu ≤ 4s) hoặc kéo dài mượt (nếu thiếu > 4s).",
+                "text": "Mốc Short tối thiểu & Áp dụng hàng loạt (v1.4.7+): Cài đặt 'Mốc Short tối thiểu (s)' (mặc định 30s) và 'Giới hạn video (phút)' (mặc định 60 phút) rồi bấm 'Áp dụng tất cả' để đồng bộ cho toàn bộ kênh cũ lẫn mới. Video đạt mốc Short nhưng chưa đủ 61s sẽ tự động làm chậm mượt bằng Slow-Motion siêu tốc lên ~61.15s (đã bỏ cơ chế nối Outro cũ).",
             },
             {
                 "kind": "step",

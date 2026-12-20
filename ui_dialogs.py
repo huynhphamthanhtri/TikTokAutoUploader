@@ -807,9 +807,6 @@ class CreateEditProfileModal(SafeCTkToplevel):
         self.upload_mode_var = ctk.StringVar(value=mode_forward_map.get(raw_mode, mode_forward_map["auto"]))
         ctk.CTkOptionMenu(f1, values=list(self._mode_reverse_map.keys()), variable=self.upload_mode_var, height=30).pack(fill="x", pady=(0, 6))
 
-        self.bypass_proxy_chunks_var = ctk.BooleanVar(value=bool(self.initial_config.get("upload_bypass_hosts", True)))
-        ctk.CTkCheckBox(f1, text="Bypass Proxy khi upload video (Tiết kiệm dung lượng Proxy)", variable=self.bypass_proxy_chunks_var, font=UIThemeTokens.FONT_BODY).pack(anchor="w", pady=(0, 4))
-
         # --- TAB 2: Proxy & Mạng ---
         f2 = ctk.CTkFrame(tab_proxy, fg_color="transparent")
         f2.pack(fill="both", expand=True, padx=8, pady=8)
@@ -905,7 +902,7 @@ class CreateEditProfileModal(SafeCTkToplevel):
         new_config["tiktok_account"] = self.tiktok_var.get().strip()
         new_config["note"] = self.note_var.get().strip()
         new_config["upload_mode"] = self._mode_reverse_map.get(self.upload_mode_var.get(), "auto")
-        new_config["upload_bypass_hosts"] = bool(self.bypass_proxy_chunks_var.get())
+        new_config["upload_bypass_hosts"] = False
         new_config["use_proxy"] = self.use_proxy_var.get()
         new_config["proxy_type"] = self.proxy_type_var.get().strip().lower()
         new_config["proxy_string"] = self.proxy_str_var.get().strip()

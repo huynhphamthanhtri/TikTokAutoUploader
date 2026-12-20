@@ -304,7 +304,6 @@ class TestTikTokVodUploader(unittest.TestCase):
         self.uploader = TikTokVodUploader(
             session_cookies=self.cookies,
             proxy_cfg={"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"},
-            bypass_hosts_for_chunks=True,
         )
 
     def test_step1_upload_auth_success(self):
@@ -395,13 +394,15 @@ class TestTikTokVodUploader(unittest.TestCase):
             mock_post_resp = MagicMock()
             mock_post_resp.status_code = 200
             mock_post_resp.json.return_value = {"code": 2000, "message": "Success"}
-            # UploadHost chứa tiktokcdn -> dùng direct_session
-            self.uploader.direct_session.post = MagicMock(return_value=mock_post_resp)
+            # Bypass proxy đã bị bỏ: mọi chunk upload khi có proxy PHẢI đi qua proxy_session, KHÔNG đi direct
+            self.uploader.proxy_session.post = MagicMock(return_value=mock_post_resp)
+            self.uploader.direct_session.post = MagicMock()
 
             parts_crc = self.uploader.step3_upload_chunks(apply_data, temp_path)
             self.assertTrue(len(parts_crc) >= 1)
             self.assertTrue(all(len(c) == 8 for c in parts_crc))
-            self.assertTrue(self.uploader.direct_session.post.called)
+            self.assertTrue(self.uploader.proxy_session.post.called)
+            self.assertFalse(self.uploader.direct_session.post.called)
         finally:
             if temp_path.exists():
                 temp_path.unlink()

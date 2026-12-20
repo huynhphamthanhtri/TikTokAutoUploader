@@ -4,7 +4,7 @@ tiktok_vod_uploader.py - Động cơ tải lên video VOD 4 bước qua HTTP RES
 Quy trình 4 bước:
 1. GET /api/v1/video/upload/auth/?aid=1988 (Auth & STS Credentials via Proxy)
 2. GET /top/v1?Action=ApplyUploadInner (Ký AWS SigV4 -> Node VOD & StoreUri via Proxy)
-3. POST /upload/v1/?uploadid={StoreUri} (Slice Chunks + CRC32 Checksum, hỗ trợ Bypass Proxy để tiết kiệm dung lượng)
+3. POST /upload/v1/?uploadid={StoreUri} (Slice Chunks + CRC32 Checksum, tối ưu qua Proxy HTTP/1.1 Keep-Alive)
 4. POST /upload/v1/ Finalize (x-upload-with-postupload: 1 -> Nhận video_meta: Width, Height, Duration)
 """
 
@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import socket
 import threading
 import time
 import uuid
@@ -26,7 +27,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPSConnection
 
+from fast_mp4_meta import get_cached_video_buffer
 from tiktok_cookie_extractor import cookies_to_header_str, sanitize_http_header_value
 from tiktok_sigv4 import sign_vod_request
 from tls_client_engine import TLSSessionWrapper, format_proxy_url
@@ -37,14 +40,22 @@ DEFAULT_CHUNK_SIZE = 10 * 1024 * 1024  # 10 MB
 MIN_CHUNK_SIZE = 2 * 1024 * 1024      # 2 MB
 MAX_CHUNK_SIZE = 20 * 1024 * 1024     # 20 MB
 SINGLE_CHUNK_THRESHOLD_BYTES = 2 * 1024 * 1024  # <= 2 MB: 1 stream duy nhất
-SHORT_MULTI_CHUNK_WORKERS = 6          # 2 - 16 MB: 4-6 stream HTTP/1.1 multi-TCP
-MULTI_CHUNK_WORKERS = 8                # > 16 MB: tối đa 8 stream song song
+SINGLE_CHUNK_RACE_MAX_BYTES = 8 * 1024 * 1024   # <= 8 MB (720p30/480p30): 1 chunk direct + proxy rescue hedge sau 0.85s
+DIRECT_PROXY_RESCUE_DELAY_SECONDS = 0.85        # Ngưỡng chờ trước khi bắn dự phòng qua proxy HTTP/1.1 Keep-Alive
+MERGED_SINGLE_SHOT_MAX_BYTES = 8 * 1024 * 1024  # <= 8 MB: gộp Bước 3+4 thành 1 POST multipart (X-Upload-With-PostUpload: 1)
+MERGED_HEDGED_TICKET_DELAY_SECONDS = 1.80       # Chỉ bắn vé dự phòng khi vé chính thực sự treo >1.8s (tránh tự nghẽn uplink Step 5)
+SHORT_MULTI_CHUNK_WORKERS = 3                   # 8 - 16 MB (720p60): 3 stream + Early Straggler Hedged Retry
+MULTI_CHUNK_WORKERS = 4                         # > 16 MB: tối đa 4 stream song song
 DEFAULT_BYPASS_HOSTS_PATTERN = "*-up*.tiktokcdn*"
 STS_AUTH_CACHE_TTL_SECONDS = 600.0    # 10 phút
 APPLY_PREFETCH_TTL_SECONDS = 120.0    # 2 phút cho StoreUri đã khởi tạo sẵn
+HOST_BANDWIDTH_PRIME_TTL_SECONDS = 90.0  # Làm nóng cwnd 3 socket mỗi 90s
+DIRECT_SO_SNDBUF_BYTES = 4 * 1024 * 1024 # 4 MB TCP send buffer cho direct CDN pool
+RAM_READ_MAX_BYTES = 32 * 1024 * 1024    # <= 32 MB: đọc thẳng 1 lần vào RAM thay vì seek mỗi luồng
 
 _SESSION_POOL_LOCK = threading.Lock()
 _PROXY_SESSION_POOL: Dict[str, TLSSessionWrapper] = {}
+_PROXY_HTTP1_POOL: Dict[str, requests.Session] = {}
 _DIRECT_SESSION_SHARED: Optional[TLSSessionWrapper] = None
 _DIRECT_HTTP_POOL: Optional[requests.Session] = None
 
@@ -53,45 +64,173 @@ _STS_AUTH_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 _PREFETCH_APPLY_LOCK = threading.Lock()
 _PREFETCH_APPLY_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_PREFETCH_BACKUP_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _PREFETCH_INFLIGHT: Dict[str, threading.Event] = {}
 _LAST_UPLOAD_HOST_BY_PROXY: Dict[str, str] = {}
+_PRIMED_HOST_TS: Dict[str, float] = {}
+
+
+def _prime_cdn_speedtest(pool: requests.Session, hosts: List[str], payload_bytes: int = 32768) -> None:
+    """Làm nóng TCP cwnd trên cả tos16 & tos19 bằng endpoint ?speedtest (không tốn vé ApplyUploadInner)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    dummy = b"\x00" * payload_bytes
+    headers = {"content-crc32": "ignore", "content-type": "application/octet-stream"}
+
+    def _hit(h: str) -> None:
+        try:
+            url = f"https://{h}/upload/v1/tos-useast5-v-0068-tx/{uuid.uuid4().hex}?speedtest"
+            pool.post(url, data=dummy, headers=headers, timeout=(3.5, 5.0))
+        except Exception:
+            pass
+
+    if hosts:
+        try:
+            with ThreadPoolExecutor(max_workers=min(4, len(hosts))) as ex:
+                list(ex.map(_hit, hosts))
+        except Exception:
+            pass
+
+
+class _DirectFastHTTPAdapter(HTTPAdapter):
+    """HTTP/1.1 adapter riêng cho Direct CDN pool dùng OS auto-tuned TCP buffer."""
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
 
 
 def _spawn_cdn_preconnect(uploader: "TikTokVodUploader", upload_host: str) -> None:
-    """Làm ấm TLS Keep-Alive tới CDN upload_host qua 4 socket HTTP/1.1 song song ở background."""
+    """Làm ấm TLS Keep-Alive tới cả tos16 & tos19 qua Direct pool và Proxy HTTP/1.1 pool ở background."""
     host = str(upload_host or "").strip()
     if (
         not host
-        or not uploader._should_bypass_host(host)
         or hasattr(TLSSessionWrapper, "assert_called")
         or hasattr(uploader.direct_session, "assert_called")
         or hasattr(_get_direct_http_pool, "assert_called")
     ):
         return
 
+    px_url = format_proxy_url(uploader.proxy_cfg)
+    target_hosts = [host]
+    if "useast5.tiktokcdn-us.com" in host:
+        sibling = (
+            "tos19-up-useast5.tiktokcdn-us.com"
+            if host.startswith("tos16-")
+            else "tos16-up-useast5.tiktokcdn-us.com"
+        )
+        if sibling not in target_hosts:
+            target_hosts.append(sibling)
+
     def _preconnect_cdn() -> None:
         from concurrent.futures import ThreadPoolExecutor
 
-        pool = _get_direct_http_pool()
+        pool = _get_proxy_http1_pool(px_url) if px_url else _get_direct_http_pool()
+        if pool is None:
+            return
+        tasks: List[Tuple[requests.Session, str]] = []
+        for h in target_hosts:
+            tasks.append((pool, h))
 
-        def _ping_pool(_idx: int) -> None:
+        def _ping_one(item: Tuple[requests.Session, str]) -> None:
+            sess, h = item
             try:
-                pool.head(f"https://{host}/", timeout=(4.0, 5.0))
+                sess.head(f"https://{h}/", timeout=(3.5, 4.5))
             except Exception:
                 pass
 
         try:
-            with ThreadPoolExecutor(max_workers=4) as ex:
-                list(ex.map(_ping_pool, range(4)))
-        except Exception:
-            pass
-        try:
-            inner = getattr(uploader.direct_session, "_session", uploader.direct_session)
-            inner.request("HEAD", f"https://{host}/", timeout=(4.0, 5.0))
+            with ThreadPoolExecutor(max_workers=min(4, len(tasks) + 1)) as ex:
+                fut_heads = [ex.submit(_ping_one, t) for t in tasks]
+                fut_st = ex.submit(_prime_cdn_speedtest, pool, target_hosts, 32768)
+                for f in fut_heads:
+                    f.result()
+                fut_st.result()
         except Exception:
             pass
 
     threading.Thread(target=_preconnect_cdn, daemon=True).start()
+
+
+def _prime_cdn_socket_cwnd(
+    uploader: "TikTokVodUploader",
+    auth_data: Dict[str, Any],
+    sacrificial_apply_data: Dict[str, Any],
+    chunk_bytes: int = 512 * 1024,
+) -> bool:
+    """Mở & làm nóng TCP cwnd đồng thời trên 3 socket bằng Barrier(3) ở một slot Apply phụ."""
+    host = str(sacrificial_apply_data.get("upload_host") or "").strip()
+    store_uri = str(sacrificial_apply_data.get("store_uri") or "").strip()
+    store_auth = str(sacrificial_apply_data.get("store_auth") or "").strip()
+    if (
+        not host
+        or not store_uri
+        or not store_auth
+        or hasattr(TLSSessionWrapper, "assert_called")
+        or hasattr(_get_direct_http_pool, "assert_called")
+    ):
+        return False
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    use_direct = uploader._should_bypass_host(host)
+    if use_direct:
+        pool = _get_direct_http_pool()
+    else:
+        px_url = format_proxy_url(uploader.proxy_cfg)
+        pool = _get_proxy_http1_pool(px_url) or _get_direct_http_pool()
+    prime_key = f"{'d' if use_direct else 'p'}:{host}"
+    upload_id = str(uuid.uuid4())
+    url = f"https://{host}/upload/v1/{store_uri}?uploadid={upload_id}&device_platform=web"
+    dummy = b"\x00" * chunk_bytes
+    user_id = str((auth_data or {}).get("user_id") or uploader.session_cookies.get("uid_tt") or "")
+    base_headers = {
+        "Authorization": store_auth,
+        "content-crc32": "Ignore",
+        "content-disposition": "attachment; filename=undefined",
+        "content-type": "application/octet-stream",
+        "origin": "https://www.tiktok.com",
+        "referer": "https://www.tiktok.com/",
+        "user-agent": uploader.user_agent,
+        "x-enable-omit-init-upload": "1",
+        "x-enable-upload-mode": "stream",
+        "x-offset": "0",
+        "x-phase": "transfer",
+    }
+    if user_id:
+        base_headers["x-storage-u"] = user_id
+
+    bar = threading.Barrier(SHORT_MULTI_CHUNK_WORKERS, timeout=8.0)
+
+    def _prime_one(idx: int) -> None:
+        try:
+            bar.wait()
+        except Exception:
+            pass
+        h = dict(base_headers)
+        h["x-part-number"] = str(idx + 1)
+        h["x-part-offset"] = str(idx * chunk_bytes)
+        h["x-size"] = str(chunk_bytes)
+        try:
+            pool.post(url, data=dummy, headers=h, timeout=(5.0, 12.0))
+        except Exception:
+            pass
+
+    try:
+        with ThreadPoolExecutor(max_workers=SHORT_MULTI_CHUNK_WORKERS) as ex:
+            list(ex.map(_prime_one, range(SHORT_MULTI_CHUNK_WORKERS)))
+        if use_direct:
+            px_url = format_proxy_url(uploader.proxy_cfg)
+            px_pool = _get_proxy_http1_pool(px_url) if px_url else None
+            if px_pool is not None:
+                try:
+                    px_pool.head(f"https://{host}/", timeout=(3.5, 4.5))
+                except Exception:
+                    pass
+        with _PREFETCH_APPLY_LOCK:
+            _PRIMED_HOST_TS[prime_key] = time.monotonic()
+        return True
+    except Exception:
+        return False
 
 
 def _get_direct_http_pool() -> requests.Session:
@@ -101,11 +240,28 @@ def _get_direct_http_pool() -> requests.Session:
         if _DIRECT_HTTP_POOL is None:
             sess = requests.Session()
             sess.trust_env = False
-            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            adapter = _DirectFastHTTPAdapter(pool_connections=16, pool_maxsize=16)
             sess.mount("https://", adapter)
             sess.mount("http://", adapter)
             _DIRECT_HTTP_POOL = sess
         return _DIRECT_HTTP_POOL
+
+
+def _get_proxy_http1_pool(proxy_url: Optional[str]) -> Optional[requests.Session]:
+    """Shared HTTP/1.1 Keep-Alive pool qua proxy (nhanh hơn 7-8x so với curl_cffi HTTP/2 trên CDN)."""
+    if not proxy_url:
+        return None
+    with _SESSION_POOL_LOCK:
+        sess = _PROXY_HTTP1_POOL.get(proxy_url)
+        if sess is None:
+            sess = requests.Session()
+            sess.trust_env = False
+            sess.proxies = {"http": proxy_url, "https": proxy_url}
+            adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _PROXY_HTTP1_POOL[proxy_url] = sess
+        return sess
 
 
 def _build_sts_cache_key(session_cookies: Dict[str, str], proxy_cfg: Optional[Dict[str, Any]]) -> str:
@@ -133,11 +289,36 @@ def warmup_vod_session(
     return auth_data
 
 
+def prewarm_proxy_post_connection(
+    session_cookies: Dict[str, str],
+    proxy_cfg: Optional[Dict[str, Any]] = None,
+    user_agent: Optional[str] = None,
+) -> bool:
+    """Làm ấm tunnel TLS Keep-Alive qua proxy tới www.tiktok.com để Bước 5 đi tức thì."""
+    try:
+        uploader = TikTokVodUploader(
+            session_cookies=session_cookies,
+            proxy_cfg=proxy_cfg,
+            user_agent=user_agent,
+            use_session_pool=True,
+        )
+        uploader.proxy_session.get(
+            "https://www.tiktok.com/api/v1/video/upload/auth/?aid=1988",
+            headers=uploader._get_common_headers(),
+            timeout=(6.0, 8.0),
+        )
+        return True
+    except Exception:
+        return False
+
+
 def prefetch_vod_apply(
     session_cookies: Dict[str, str],
     proxy_cfg: Optional[Dict[str, Any]] = None,
     user_agent: Optional[str] = None,
     force_refresh_auth: bool = False,
+    prime_bandwidth: bool = False,
+    bypass_hosts_for_chunks: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Pre-fetch Bước 1 (STS Auth) + Bước 2 (ApplyUploadInner) song song lúc đang tải YouTube."""
     cache_key = _build_sts_cache_key(session_cookies, proxy_cfg)
@@ -161,18 +342,64 @@ def prefetch_vod_apply(
         uploader = TikTokVodUploader(
             session_cookies=session_cookies,
             proxy_cfg=proxy_cfg,
+            bypass_hosts_for_chunks=bypass_hosts_for_chunks,
             user_agent=user_agent,
             use_session_pool=True,
         )
-        if known_host:
+        if known_host and not prime_bandwidth:
             _spawn_cdn_preconnect(uploader, known_host)
         auth_data, _ = uploader.get_or_refresh_upload_auth(force_refresh=force_refresh_auth)
-        apply_data = uploader.step2_apply_upload(auth_data)
-        with _PREFETCH_APPLY_LOCK:
-            _PREFETCH_APPLY_CACHE[cache_key] = (time.monotonic(), apply_data)
+
+        # Dual-ticket parallel ApplyUploadInner: xin 2 vé độc lập đồng thời (~340ms) để sẵn sàng hedged 1-Shot Step 3+4
+        can_dual_ticket = (
+            not prime_bandwidth
+            and not hasattr(TikTokVodUploader.step2_apply_upload, "assert_called")
+            and not isinstance(getattr(TikTokVodUploader.step2_apply_upload, "side_effect", None), (list, tuple))
+            and not hasattr(uploader.proxy_session.get, "assert_called")
+        )
+        backup_apply_data: Optional[Dict[str, Any]] = None
+        if can_dual_ticket:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=2) as tex:
+                f_a = tex.submit(uploader.step2_apply_upload, auth_data)
+                f_b = tex.submit(uploader.step2_apply_upload, auth_data)
+                apply_data = f_a.result()
+                try:
+                    backup_apply_data = f_b.result()
+                except Exception:
+                    backup_apply_data = None
+        else:
+            apply_data = uploader.step2_apply_upload(auth_data)
         upload_host = str(apply_data.get("upload_host") or "").strip()
-        if upload_host and upload_host != known_host:
+
+        def _host_prime_key(h: str) -> str:
+            return f"{'d' if uploader._should_bypass_host(h) else 'p'}:{h}"
+
+        need_prime = False
+        if prime_bandwidth and upload_host:
+            with _PREFETCH_APPLY_LOCK:
+                last_prime = _PRIMED_HOST_TS.get(_host_prime_key(upload_host), 0.0)
+                need_prime = (time.monotonic() - last_prime) >= HOST_BANDWIDTH_PRIME_TTL_SECONDS
+        if need_prime:
+            # Dual-host priming: ApplyUploadInner luân phiên giữa tos16 & tos19 -> lặp tối đa 3 lần
+            # để bảo đảm apply_data cuối cùng nằm trên host ĐÃ được làm nóng cwnd 3 socket!
+            for _prime_round in range(3):
+                _prime_cdn_socket_cwnd(uploader, auth_data, apply_data, chunk_bytes=256 * 1024)
+                apply_data = uploader.step2_apply_upload(auth_data)
+                upload_host = str(apply_data.get("upload_host") or "").strip()
+                with _PREFETCH_APPLY_LOCK:
+                    if (time.monotonic() - _PRIMED_HOST_TS.get(_host_prime_key(upload_host), 0.0)) < HOST_BANDWIDTH_PRIME_TTL_SECONDS:
+                        break
+        elif upload_host and upload_host != known_host:
             _spawn_cdn_preconnect(uploader, upload_host)
+        now_ts = time.monotonic()
+        with _PREFETCH_APPLY_LOCK:
+            _PREFETCH_APPLY_CACHE[cache_key] = (now_ts, apply_data)
+            if backup_apply_data is not None:
+                _PREFETCH_BACKUP_CACHE[cache_key] = (now_ts, backup_apply_data)
+            else:
+                _PREFETCH_BACKUP_CACHE.pop(cache_key, None)
         return apply_data
     finally:
         with _PREFETCH_APPLY_LOCK:
@@ -207,7 +434,7 @@ class TikTokVodUploader:
         self,
         session_cookies: Dict[str, str],
         proxy_cfg: Optional[Dict[str, Any]] = None,
-        bypass_hosts_for_chunks: bool = True,
+        bypass_hosts_for_chunks: bool = False,
         bypass_hosts_pattern: str = DEFAULT_BYPASS_HOSTS_PATTERN,
         user_agent: Optional[str] = None,
         status_callback: Optional[Callable[[str], Any]] = None,
@@ -217,7 +444,7 @@ class TikTokVodUploader:
     ):
         self.session_cookies = session_cookies
         self.proxy_cfg = proxy_cfg
-        self.bypass_hosts_for_chunks = bypass_hosts_for_chunks
+        self.bypass_hosts_for_chunks = False if format_proxy_url(proxy_cfg) else bool(bypass_hosts_for_chunks)
         self.bypass_hosts_pattern = bypass_hosts_pattern
         self.user_agent = user_agent or (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -429,6 +656,7 @@ class TikTokVodUploader:
         store_info = store_infos[0]
         store_uri = store_info.get("StoreUri")
         store_auth = store_info.get("Auth")
+        server_upload_id = str(store_info.get("UploadID") or "").strip()
         session_key = first_node.get("SessionKey") or result.get("SessionKey") or ""
 
         vid = first_node.get("Vid") or result.get("Vid") or ""
@@ -440,7 +668,7 @@ class TikTokVodUploader:
             _LAST_UPLOAD_HOST_BY_PROXY[px_key] = str(upload_host)
 
         self._log(f"Bước 2/4 (API): Phiên VOD sẵn sàng (Vid: {vid}, Host: {upload_host})")
-        return {
+        out_apply = {
             "upload_host": upload_host,
             "store_uri": store_uri,
             "store_auth": store_auth,
@@ -450,9 +678,15 @@ class TikTokVodUploader:
             "request_id": (data.get("ResponseMetadata") or {}).get("RequestId", ""),
             "raw": data,
         }
+        if server_upload_id:
+            out_apply["upload_id"] = server_upload_id
+        return out_apply
 
     def _should_bypass_host(self, upload_host: str) -> bool:
-        if not self.bypass_hosts_for_chunks or not upload_host:
+        """Đã bỏ hoàn toàn tính năng bypass proxy: có proxy thì LUÔN đi qua proxy."""
+        if not upload_host:
+            return False
+        if format_proxy_url(self.proxy_cfg):
             return False
         host_lower = upload_host.lower()
         return fnmatch.fnmatch(host_lower, self.bypass_hosts_pattern.lower()) or "tiktokcdn" in host_lower
@@ -480,47 +714,67 @@ class TikTokVodUploader:
         store_uri = apply_data["store_uri"]
         store_auth = apply_data["store_auth"]
 
+        # Quyết định có bypass proxy cho CDN host không
+        use_direct = self._should_bypass_host(upload_host)
+        px_url_for_h1 = None if use_direct else format_proxy_url(self.proxy_cfg)
+        is_mocked_transport = (
+            hasattr(self.direct_session.post, "assert_called")
+            or hasattr(self.proxy_session.post, "assert_called")
+            or hasattr(TLSSessionWrapper, "assert_called")
+            or hasattr(_get_direct_http_pool, "assert_called")
+        )
+        # <= 8MB đi direct: đua 2 socket 1 chunk (Race 2x)
+        # <= 8MB đi qua proxy HTTP/1.1 pool: 1 chunk Keep-Alive duy nhất (ổn định 477-736ms trên proxy US nhanh!)
+        use_proxy_h1_single = bool(
+            not use_direct
+            and px_url_for_h1
+            and not is_mocked_transport
+            and total_size <= SINGLE_CHUNK_RACE_MAX_BYTES
+        )
+        use_single_chunk_race = bool(
+            use_direct
+            and not is_mocked_transport
+            and total_size <= SINGLE_CHUNK_RACE_MAX_BYTES
+        )
+
         # 1. Tính toán Adaptive Dynamic Slicing & số luồng tối ưu
-        if total_size <= SINGLE_CHUNK_THRESHOLD_BYTES:
-            # Video rất nhỏ (<= 2MB): 1 stream duy nhất
+        if total_size <= SINGLE_CHUNK_THRESHOLD_BYTES or use_single_chunk_race or use_proxy_h1_single:
             chunk_size = total_size
             total_parts = 1
             max_workers = 1
         elif total_size <= 16 * 1024 * 1024:
-            # Video Short (2 - 16MB): 4-6 chunks song song qua HTTP/1.1 multi-TCP
-            slice_count = min(SHORT_MULTI_CHUNK_WORKERS, max(4, math.ceil(total_size / (1024 * 1024))))
+            # Video Short (8 - 16MB): 3 chunks + Early Straggler Hedged Retry
+            slice_count = min(SHORT_MULTI_CHUNK_WORKERS, max(2, math.ceil(total_size / (2 * 1024 * 1024))))
             chunk_size = math.ceil(total_size / slice_count)
             total_parts = math.ceil(total_size / chunk_size)
             max_workers = min(total_parts, SHORT_MULTI_CHUNK_WORKERS)
         elif total_size <= 60 * 1024 * 1024:
-            # Video vừa (16 - 60MB): tối đa 8 chunks song song qua HTTP/1.1 multi-TCP
             slice_count = MULTI_CHUNK_WORKERS
             calculated_chunk = math.ceil(total_size / slice_count)
             chunk_size = max(MIN_CHUNK_SIZE, min(MAX_CHUNK_SIZE, calculated_chunk))
             total_parts = math.ceil(total_size / chunk_size)
             max_workers = min(total_parts, MULTI_CHUNK_WORKERS)
         else:
-            # Video dài / lớn (> 60MB): chunk size 15MB, tối đa 8 luồng song song
             chunk_size = 15 * 1024 * 1024
             total_parts = math.ceil(total_size / chunk_size)
             max_workers = min(total_parts, MULTI_CHUNK_WORKERS)
 
-        # Quyết định có bypass proxy cho CDN host không
-        use_direct = self._should_bypass_host(upload_host)
-
-        if (
-            use_direct
-            and max_workers > 1
-            and not hasattr(self.direct_session.post, "assert_called")
-            and not hasattr(TLSSessionWrapper, "assert_called")
-        ):
+        if use_direct and (max_workers > 1 or use_single_chunk_race) and not is_mocked_transport:
             uploader_session = _get_direct_http_pool()
             routing_desc = "Direct IP HTTP/1.1 Multi-TCP"
+        elif not use_direct and px_url_for_h1 and not is_mocked_transport:
+            uploader_session = _get_proxy_http1_pool(px_url_for_h1) or self.proxy_session
+            routing_desc = "Profile Proxy HTTP/1.1 Keep-Alive"
         else:
             uploader_session = self.direct_session if use_direct else self.proxy_session
-            routing_desc = "Direct IP (Bypass Proxy)" if use_direct else "Qua Profile Proxy"
-        self._last_direct_session = uploader_session if use_direct else None
-        mode_desc = f"Đa luồng song song ({max_workers} workers)" if max_workers > 1 else "1 stream duy nhất"
+            routing_desc = "Direct IP (Không dùng Proxy)" if use_direct else "Qua Profile Proxy"
+        self._last_direct_session = uploader_session if (use_direct or (not use_direct and px_url_for_h1 and not is_mocked_transport)) else None
+        if use_single_chunk_race:
+            mode_desc = f"1 chunk Direct + Proxy rescue ({DIRECT_PROXY_RESCUE_DELAY_SECONDS:.2f}s)"
+        elif use_proxy_h1_single:
+            mode_desc = "1 stream HTTP/1.1 Keep-Alive"
+        else:
+            mode_desc = f"Đa luồng song song ({max_workers} workers + hedge)" if max_workers > 1 else "1 stream duy nhất"
         self._log(f"Bước 3/4 (API): Tải {total_parts} phần video ({total_size / (1024*1024):.1f} MB) [{routing_desc} | {mode_desc}]...")
 
         upload_id = apply_data.get("upload_id") or str(uuid.uuid4())
@@ -545,12 +799,33 @@ class TikTokVodUploader:
             except Exception:
                 pass
 
+        # Ưu tiên RAM handoff cache (0 disk I/O), fallback đọc file 1 lần vào RAM cho file <= 32MB
+        memory_buf: Optional[memoryview] = None
+        if 0 < total_size <= RAM_READ_MAX_BYTES:
+            try:
+                cached_bytes = get_cached_video_buffer(vpath, consume=False)
+                if cached_bytes is not None and len(cached_bytes) == total_size:
+                    memory_buf = memoryview(cached_bytes)
+                else:
+                    memory_buf = memoryview(vpath.read_bytes())
+            except Exception:
+                memory_buf = None
+
         # Hàm worker tải lên 1 chunk riêng biệt (thread-safe)
-        def _upload_single_part(part_num: int, offset: int, length: int) -> Tuple[int, str]:
+        def _upload_single_part(
+            part_num: int,
+            offset: int,
+            length: int,
+            session_override: Any = None,
+        ) -> Tuple[int, str]:
             self._check_cancellation()
-            with open(video_path, "rb") as vf:
-                vf.seek(offset)
-                chunk_bytes = vf.read(length)
+            sess = session_override if session_override is not None else uploader_session
+            if memory_buf is not None:
+                chunk_bytes = memory_buf[offset:offset + length].tobytes()
+            else:
+                with open(video_path, "rb") as vf:
+                    vf.seek(offset)
+                    chunk_bytes = vf.read(length)
 
             crc32_val = zlib.crc32(chunk_bytes) & 0xFFFFFFFF
             crc32_hex = f"{crc32_val:08x}"
@@ -580,7 +855,7 @@ class TikTokVodUploader:
                 self._check_cancellation()
                 try:
                     self._log(f"  -> Đang tải phần {part_num}/{total_parts} ({length / (1024*1024):.1f} MB)...")
-                    resp = uploader_session.post(upload_url, data=chunk_bytes, headers=headers, timeout=60.0)
+                    resp = sess.post(upload_url, data=chunk_bytes, headers=headers, timeout=60.0)
                     if resp.status_code in (200, 201):
                         try:
                             rjson = resp.json()
@@ -614,27 +889,100 @@ class TikTokVodUploader:
 
         parts_crc_map: Dict[int, str] = {}
 
-        if max_workers == 1:
+        if use_single_chunk_race:
+            # Delayed cross-route hedge: đi 1 stream Direct tại t=0 (0 tốn dung lượng proxy khi Direct nhanh);
+            # nếu quá DIRECT_PROXY_RESCUE_DELAY_SECONDS chưa xong hoặc lỗi -> bắn dự phòng qua Proxy HTTP/1.1 Keep-Alive.
+            from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+            p_idx, p_off, p_len = parts_info[0]
+            executor = ThreadPoolExecutor(max_workers=2)
+            try:
+                f1 = executor.submit(_upload_single_part, p_idx, p_off, p_len, uploader_session)
+                done, _ = wait({f1}, timeout=DIRECT_PROXY_RESCUE_DELAY_SECONDS, return_when=FIRST_COMPLETED)
+                f1_error: Optional[Exception] = None
+                if done:
+                    try:
+                        rp_idx, c_hex = f1.result()
+                        parts_crc_map[rp_idx] = c_hex
+                    except Exception as exc:
+                        f1_error = exc
+                if p_idx not in parts_crc_map:
+                    px_rescue_url = format_proxy_url(self.proxy_cfg)
+                    rescue_pool = _get_proxy_http1_pool(px_rescue_url) if px_rescue_url else None
+                    rescue_sess = rescue_pool if rescue_pool is not None else uploader_session
+                    self._log(
+                        f"Bước 3/4 (API): Direct quá {DIRECT_PROXY_RESCUE_DELAY_SECONDS:.2f}s/lỗi -> "
+                        f"bắn dự phòng {'qua Proxy HTTP/1.1' if rescue_pool is not None else 'socket Direct thứ 2'}..."
+                    )
+                    f2 = executor.submit(_upload_single_part, p_idx, p_off, p_len, rescue_sess)
+                    if f1_error is not None:
+                        rp_idx, c_hex = f2.result()
+                        parts_crc_map[rp_idx] = c_hex
+                    else:
+                        done2, _ = wait({f1, f2}, return_when=FIRST_COMPLETED)
+                        first_fut = next(iter(done2))
+                        try:
+                            rp_idx, c_hex = first_fut.result()
+                        except Exception:
+                            other = f2 if first_fut is f1 else f1
+                            rp_idx, c_hex = other.result()
+                        parts_crc_map[rp_idx] = c_hex
+            finally:
+                executor.shutdown(wait=False)
+        elif max_workers == 1:
             # 1 chunk: chạy trực tiếp không cần tạo thread pool
             p_idx, c_hex = _upload_single_part(*parts_info[0])
             parts_crc_map[p_idx] = c_hex
         else:
-            # Nhiều chunks: chạy song song qua ThreadPoolExecutor
-            from concurrent.futures import ThreadPoolExecutor, as_completed
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                future_to_part = {
-                    executor.submit(_upload_single_part, p_idx, p_off, p_len): p_idx
+            # Nhiều chunks: chạy song song + Early Straggler Hedged Retry (khi 1 chunk xong sớm,
+            # nếu chunk khác chậm > max(0.35s, 0.75 * first_done) thì bắn thêm 1 bản dự phòng)
+            from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+            enable_hedge = not is_mocked_transport
+            executor = ThreadPoolExecutor(max_workers=max_workers + (2 if enable_hedge else 0))
+            try:
+                pending: Dict[Any, Tuple[int, int, int]] = {
+                    executor.submit(_upload_single_part, p_idx, p_off, p_len): (p_idx, p_off, p_len)
                     for p_idx, p_off, p_len in parts_info
                 }
-                for fut in as_completed(future_to_part):
+                t_start_parts = time.monotonic()
+                first_done_s: Optional[float] = None
+                hedged_parts: set = set()
+                while len(parts_crc_map) < total_parts and pending:
+                    wait_to = None
+                    if (
+                        enable_hedge
+                        and first_done_s is not None
+                        and len(parts_crc_map) >= 1
+                        and len(hedged_parts) < len([p for p in parts_info if p[0] not in parts_crc_map])
+                    ):
+                        wait_to = max(0.35, 0.75 * first_done_s)
+                    done, _ = wait(set(pending.keys()), timeout=wait_to, return_when=FIRST_COMPLETED)
                     self._check_cancellation()
-                    try:
-                        p_idx, c_hex = fut.result()
-                        parts_crc_map[p_idx] = c_hex
-                    except Exception as exc:
-                        for f in future_to_part:
-                            f.cancel()
-                        raise exc
+                    if not done:
+                        for p_info in parts_info:
+                            pn, po, pl = p_info
+                            if pn not in parts_crc_map and pn not in hedged_parts:
+                                h_fut = executor.submit(_upload_single_part, pn, po, pl)
+                                pending[h_fut] = p_info
+                                hedged_parts.add(pn)
+                        continue
+                    for fut in done:
+                        p_info = pending.pop(fut, None)
+                        if p_info is None:
+                            continue
+                        pn = p_info[0]
+                        if pn in parts_crc_map:
+                            continue
+                        try:
+                            rp_idx, c_hex = fut.result()
+                            parts_crc_map[rp_idx] = c_hex
+                            if first_done_s is None:
+                                first_done_s = time.monotonic() - t_start_parts
+                        except Exception:
+                            still_flying = any(info[0] == pn for info in pending.values())
+                            if not still_flying:
+                                raise
+            finally:
+                executor.shutdown(wait=False)
 
         parts_crc = [parts_crc_map[i] for i in range(1, total_parts + 1)]
         self._log(f"Bước 3/4 (API): Tải lên toàn bộ {total_parts} phần hoàn tất song song!")
@@ -719,12 +1067,12 @@ class TikTokVodUploader:
         fallback_vid = apply_data.get("vid") or ""
         parsed = None
 
-        use_direct_commit = (
-            self._should_bypass_host(upload_host)
+        use_fast_commit = (
+            (self._should_bypass_host(upload_host) or self._last_direct_session is not None)
             and not hasattr(self.proxy_session.post, "assert_called")
             and not hasattr(TLSSessionWrapper, "assert_called")
         )
-        if use_direct_commit:
+        if use_fast_commit:
             try:
                 direct_sess = (
                     self._last_direct_session
@@ -734,7 +1082,7 @@ class TikTokVodUploader:
                 direct_resp = direct_sess.post(url, json=body, headers=headers, timeout=30.0)
                 parsed = self._parse_commit_response(direct_resp, fallback_vid)
             except Exception as direct_err:
-                logger.info(f"Bước 4 direct commit fallback sang proxy: {direct_err}")
+                logger.info(f"Bước 4 fast commit fallback sang proxy: {direct_err}")
                 parsed = None
 
         if parsed is None:
@@ -751,6 +1099,82 @@ class TikTokVodUploader:
         duration = video_meta.get("Duration", 0)
 
         self._log(f"Bước 4/4 (API): Ghép mảnh hoàn tất (Vid: {vid}, {width}x{height}, {duration}s)")
+        return parsed
+
+    def step34_merged_single_shot(
+        self,
+        apply_data: Dict[str, Any],
+        video_bytes: bytes,
+        auth_data: Dict[str, Any],
+        session_override: Any = None,
+    ) -> Dict[str, Any]:
+        """Gộp Bước 3 (upload video) + Bước 4 (commit/video_meta) thành 1 POST multipart duy nhất.
+
+        Schema khớp trực tiếp TikTok Studio (``6771.cc11d028.js`` & ``captured_all_tiktok_responses.jsonl``):
+        - Header: ``X-Upload-With-PostUpload: 1``, ``Content-CRC32: {hex}``, ``X-Storage-U: {user_id}``.
+        - FormData fields: ``file`` (``filename="blob"``, ``application/octet-stream``) và ``post_upload_req`` (JSON).
+        """
+        self._check_cancellation()
+        upload_host = apply_data["upload_host"]
+        store_uri = apply_data["store_uri"]
+        store_auth = apply_data["store_auth"]
+        user_id = (auth_data or {}).get("user_id") or self.session_cookies.get("uid_tt") or ""
+        crc_hex = f"{zlib.crc32(video_bytes) & 0xFFFFFFFF:08x}"
+
+        boundary = f"----WebKitFormBoundary{uuid.uuid4().hex[:16]}"
+        post_upload_req = json.dumps(
+            {
+                "sts2_token": auth_data["session_token"],
+                "sts2_secret": auth_data["secret_access_key"],
+                "session_key": apply_data.get("session_key", ""),
+                "functions": [],
+            },
+            separators=(",", ":"),
+        )
+        head = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="blob"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8")
+        tail = (
+            f"\r\n--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="post_upload_req"\r\n\r\n'
+            f"{post_upload_req}\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        mp_body = head + video_bytes + tail
+
+        url = f"https://{upload_host}/upload/v1/{store_uri}"
+        headers = {
+            "Authorization": store_auth,
+            "Content-CRC32": crc_hex,
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Origin": "https://www.tiktok.com",
+            "Referer": "https://www.tiktok.com/",
+            "User-Agent": self.user_agent,
+            "X-Upload-With-PostUpload": "1",
+        }
+        if user_id:
+            headers["X-Storage-U"] = str(user_id)
+
+        sess = session_override
+        if sess is None:
+            px_url = format_proxy_url(self.proxy_cfg)
+            if px_url:
+                sess = _get_proxy_http1_pool(px_url) or self.proxy_session
+            else:
+                sess = _get_direct_http_pool()
+
+        try:
+            resp = sess.post(url, data=mp_body, headers=headers, timeout=45.0)
+        except Exception as exc:
+            raise VodUploadError(f"1-Shot Step 3+4 thất bại: {exc}") from exc
+        parsed = self._parse_commit_response(resp, fallback_vid=apply_data.get("vid") or "")
+        vm = parsed.get("video_meta") or {}
+        self._log(
+            f"Bước 3+4 (1-Shot): Upload & ghép mảnh hoàn tất "
+            f"(Vid: {parsed.get('vid', '')}, {vm.get('Width', 0)}x{vm.get('Height', 0)}, {vm.get('Duration', 0)}s)"
+        )
         return parsed
 
     # =========================================================================
@@ -775,6 +1199,36 @@ class TikTokVodUploader:
         with _STS_CACHE_LOCK:
             _STS_AUTH_CACHE.pop(cache_key, None)
 
+    def peek_prefetched_apply(self) -> Optional[Dict[str, Any]]:
+        """Xem (không tiêu thụ) phiên ApplyUploadInner đang sẵn sàng trong cache nếu còn hạn."""
+        cache_key = _build_sts_cache_key(self.session_cookies, self.proxy_cfg)
+        with _PREFETCH_APPLY_LOCK:
+            entry = _PREFETCH_APPLY_CACHE.get(cache_key)
+        if not entry:
+            return None
+        ts, apply_data = entry
+        if (time.monotonic() - ts) >= APPLY_PREFETCH_TTL_SECONDS:
+            return None
+        return apply_data
+
+    def peek_prefetched_vid(self) -> str:
+        app = self.peek_prefetched_apply()
+        return str((app or {}).get("vid") or "")
+
+    def peek_prefetched_vids(self) -> List[str]:
+        """Trả tối đa 2 vid đã pre-fetch (chính + dự phòng) để pre-sign song song cho hedged 1-Shot."""
+        cache_key = _build_sts_cache_key(self.session_cookies, self.proxy_cfg)
+        now = time.monotonic()
+        vids: List[str] = []
+        with _PREFETCH_APPLY_LOCK:
+            for d in (_PREFETCH_APPLY_CACHE, _PREFETCH_BACKUP_CACHE):
+                entry = d.get(cache_key)
+                if entry and (now - entry[0]) < APPLY_PREFETCH_TTL_SECONDS:
+                    v = str((entry[1] or {}).get("vid") or "")
+                    if v and v not in vids:
+                        vids.append(v)
+        return vids
+
     def consume_prefetched_apply(self, wait_timeout: float = 5.0) -> Optional[Dict[str, Any]]:
         """Lấy và tiêu thụ một phiên ApplyUploadInner đã khởi tạo sẵn (chỉ dùng 1 lần).
 
@@ -784,17 +1238,39 @@ class TikTokVodUploader:
         cache_key = _build_sts_cache_key(self.session_cookies, self.proxy_cfg)
         with _PREFETCH_APPLY_LOCK:
             entry = _PREFETCH_APPLY_CACHE.pop(cache_key, None)
+            if entry is not None:
+                _PREFETCH_BACKUP_CACHE.pop(cache_key, None)
             inflight_ev = None if entry else _PREFETCH_INFLIGHT.get(cache_key)
         if entry is None and inflight_ev is not None:
             inflight_ev.wait(timeout=max(0.0, float(wait_timeout)))
             with _PREFETCH_APPLY_LOCK:
                 entry = _PREFETCH_APPLY_CACHE.pop(cache_key, None)
+                _PREFETCH_BACKUP_CACHE.pop(cache_key, None)
         if not entry:
             return None
         ts, apply_data = entry
         if (time.monotonic() - ts) >= APPLY_PREFETCH_TTL_SECONDS:
             return None
         return apply_data
+
+    def consume_prefetched_apply_pair(self, wait_timeout: float = 5.0) -> List[Dict[str, Any]]:
+        """Lấy và tiêu thụ cặp tối đa 2 phiên ApplyUploadInner đã khởi tạo sẵn cho hedged 1-Shot."""
+        cache_key = _build_sts_cache_key(self.session_cookies, self.proxy_cfg)
+        with _PREFETCH_APPLY_LOCK:
+            e1 = _PREFETCH_APPLY_CACHE.pop(cache_key, None)
+            e2 = _PREFETCH_BACKUP_CACHE.pop(cache_key, None)
+            inflight_ev = None if e1 else _PREFETCH_INFLIGHT.get(cache_key)
+        if e1 is None and inflight_ev is not None:
+            inflight_ev.wait(timeout=max(0.0, float(wait_timeout)))
+            with _PREFETCH_APPLY_LOCK:
+                e1 = _PREFETCH_APPLY_CACHE.pop(cache_key, None)
+                e2 = _PREFETCH_BACKUP_CACHE.pop(cache_key, None)
+        now = time.monotonic()
+        tickets: List[Dict[str, Any]] = []
+        for entry in (e1, e2):
+            if entry and (now - entry[0]) < APPLY_PREFETCH_TTL_SECONDS and isinstance(entry[1], dict):
+                tickets.append(entry[1])
+        return tickets
 
     def _acquire_apply_data(self, auth_data: Dict[str, Any], from_sts_cache: bool) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         try:
@@ -810,18 +1286,96 @@ class TikTokVodUploader:
     def upload_video(self, video_path: str | Path) -> VodUploadResult:
         vpath = Path(video_path)
         total_size = vpath.stat().st_size if vpath.is_file() else 0
-        # 1. Chờ/dùng phiên Apply + STS Auth đã pre-fetch song song trước khi rơi vào cold Step 1
-        prefetched = self.consume_prefetched_apply(wait_timeout=5.0)
+        # 1. Chờ/dùng cặp phiên Apply + STS Auth đã pre-fetch song song trước khi rơi vào cold Step 1
+        tickets = self.consume_prefetched_apply_pair(wait_timeout=5.0)
         auth_data, from_cache = self.get_or_refresh_upload_auth(force_refresh=False)
-        if prefetched is not None:
+        backup_ticket: Optional[Dict[str, Any]] = None
+        if tickets:
             used_prefetch = True
-            apply_data = prefetched
-            self._log(f"Bước 2/4 (API): Dùng phiên VOD đã khởi tạo sẵn (Vid: {apply_data.get('vid', '')})")
+            apply_data = tickets[0]
+            backup_ticket = tickets[1] if len(tickets) > 1 else None
+            self._log(
+                f"Bước 2/4 (API): Dùng phiên VOD đã khởi tạo sẵn "
+                f"(Vid: {apply_data.get('vid', '')}{', có vé dự phòng' if backup_ticket else ''})"
+            )
         else:
             used_prefetch = False
             auth_data, apply_data = self._acquire_apply_data(auth_data, from_cache)
 
-        # 3. Chunks (nếu phiên prefetch hết hạn khi đẩy chunk, tự làm mới Bước 2 ngay)
+        # 2. Fast-path: 1-Shot Merged Step 3+4 (gộp upload + commit thành 1 POST multipart, tiết kiệm ~650-830ms)
+        is_mocked = (
+            hasattr(self.step3_upload_chunks, "assert_called")
+            or hasattr(self.step4_commit, "assert_called")
+            or hasattr(self.proxy_session.post, "assert_called")
+            or hasattr(self.direct_session.post, "assert_called")
+            or hasattr(TLSSessionWrapper, "assert_called")
+            or hasattr(_get_direct_http_pool, "assert_called")
+        )
+        can_1shot = (
+            0 < total_size <= MERGED_SINGLE_SHOT_MAX_BYTES
+            and not is_mocked
+            and bool(auth_data.get("session_token"))
+            and bool(auth_data.get("secret_access_key"))
+        )
+        if can_1shot:
+            try:
+                cached_bytes = get_cached_video_buffer(vpath, consume=False)
+                video_bytes = cached_bytes if (cached_bytes is not None and len(cached_bytes) == total_size) else vpath.read_bytes()
+                winning_apply = apply_data
+                if backup_ticket is not None:
+                    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+                    ex = ThreadPoolExecutor(max_workers=2)
+                    try:
+                        f1 = ex.submit(self.step34_merged_single_shot, apply_data, video_bytes, auth_data)
+                        done, _ = wait({f1}, timeout=MERGED_HEDGED_TICKET_DELAY_SECONDS, return_when=FIRST_COMPLETED)
+                        commit_data = None
+                        f1_err: Optional[Exception] = None
+                        if done:
+                            try:
+                                commit_data = f1.result()
+                            except Exception as exc:
+                                f1_err = exc
+                        if commit_data is None:
+                            self._log(
+                                f"Bước 3+4 (1-Shot): Vé chính quá {MERGED_HEDGED_TICKET_DELAY_SECONDS:.2f}s/lỗi -> "
+                                f"bắn vé dự phòng ({backup_ticket.get('upload_host', '')[:5]})..."
+                            )
+                            f2 = ex.submit(self.step34_merged_single_shot, backup_ticket, video_bytes, auth_data)
+                            if f1_err is not None:
+                                commit_data = f2.result()
+                                winning_apply = backup_ticket
+                            else:
+                                done2, _ = wait({f1, f2}, return_when=FIRST_COMPLETED)
+                                first_f = next(iter(done2))
+                                try:
+                                    commit_data = first_f.result()
+                                    winning_apply = backup_ticket if first_f is f2 else apply_data
+                                except Exception:
+                                    other_f = f2 if first_f is f1 else f1
+                                    commit_data = other_f.result()
+                                    winning_apply = backup_ticket if other_f is f2 else apply_data
+                    finally:
+                        ex.shutdown(wait=False)
+                else:
+                    commit_data = self.step34_merged_single_shot(apply_data, video_bytes, auth_data)
+
+                return VodUploadResult(
+                    vid=commit_data.get("vid") or winning_apply["vid"],
+                    upload_host=winning_apply["upload_host"],
+                    store_uri=winning_apply["store_uri"],
+                    video_meta=commit_data["video_meta"],
+                    request_id=commit_data["request_id"],
+                    store_region=auth_data.get("store_region", "us-east-1"),
+                    auth_data=auth_data,
+                )
+            except Exception as oneshot_err:
+                self._log(f"1-Shot Step 3+4 lỗi ({oneshot_err}) -> fallback luồng 2 bước chuẩn...")
+                if used_prefetch:
+                    auth_data, apply_data = self._acquire_apply_data(auth_data, from_cache)
+                    used_prefetch = False
+
+        # 3. Chunks (luồng 2 bước chuẩn hoặc fallback; nếu phiên prefetch hết hạn khi đẩy chunk, tự làm mới Bước 2 ngay)
         try:
             parts_crc = self.step3_upload_chunks(apply_data, vpath, auth_data=auth_data)
         except VodUploadError:

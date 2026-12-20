@@ -12,10 +12,10 @@ import main
 
 class TestSpeedOptimizeProfiles(unittest.TestCase):
     def test_apply_speed_optimal_defaults_sets_expected_flags(self):
-        cfg = {"upload_mode": "browser", "upload_bypass_hosts": False, "headless": False, "open_only_when_video": False}
+        cfg = {"upload_mode": "browser", "upload_bypass_hosts": True, "headless": False, "open_only_when_video": False}
         out = main.apply_speed_optimal_defaults(cfg)
         self.assertEqual(out["upload_mode"], "auto")
-        self.assertTrue(out["upload_bypass_hosts"])
+        self.assertFalse(out["upload_bypass_hosts"])
         self.assertTrue(out["headless"])
         self.assertTrue(out["open_only_when_video"])
         self.assertEqual(out["browser_engine"], "patchright")
@@ -24,7 +24,7 @@ class TestSpeedOptimizeProfiles(unittest.TestCase):
         cfg = {"upload_mode": "api"}
         out = main.apply_speed_optimal_defaults(cfg, preserve_api_mode=True)
         self.assertEqual(out["upload_mode"], "api")
-        self.assertTrue(out["upload_bypass_hosts"])
+        self.assertFalse(out["upload_bypass_hosts"])
 
     def test_import_plans_sets_optimal_speed_defaults(self):
         import tempfile
@@ -60,7 +60,7 @@ class TestSpeedOptimizeProfiles(unittest.TestCase):
             self.assertEqual(res["added"], ["SpeedProf1"])
             cfg = mock_profiles["SpeedProf1"]["config"]
             self.assertEqual(cfg["upload_mode"], "auto")
-            self.assertTrue(cfg["upload_bypass_hosts"])
+            self.assertFalse(cfg["upload_bypass_hosts"])
             self.assertTrue(cfg["headless"])
             self.assertTrue(cfg["open_only_when_video"])
             self.assertEqual(cfg["browser_engine"], "patchright")
@@ -75,8 +75,8 @@ class TestSpeedOptimizeProfiles(unittest.TestCase):
     @patch("main._selected_profile_names", return_value=["P1", "P2"])
     def test_batch_optimize_profiles_updates_configs_and_warms_up(self, _mock_sel):
         mock_profiles = {
-            "P1": {"config": {"upload_mode": "browser", "upload_bypass_hosts": False, "headless": False, "open_only_when_video": False, "cookie_str": "sessionid=abc123;"}},
-            "P2": {"config": {"upload_mode": "api", "upload_bypass_hosts": False, "cookie_str": ""}},
+            "P1": {"config": {"upload_mode": "browser", "upload_bypass_hosts": True, "headless": False, "open_only_when_video": False, "cookie_str": "sessionid=abc123;"}},
+            "P2": {"config": {"upload_mode": "api", "upload_bypass_hosts": True, "cookie_str": ""}},
         }
         with patch.object(main, "_license_guard", return_value=True), \
              patch.object(main, "profiles", mock_profiles), \
@@ -101,10 +101,10 @@ class TestSpeedOptimizeProfiles(unittest.TestCase):
             mock_save.assert_called_once()
             mock_upd.assert_called_once()
             self.assertEqual(mock_profiles["P1"]["config"]["upload_mode"], "auto")
-            self.assertTrue(mock_profiles["P1"]["config"]["upload_bypass_hosts"])
+            self.assertFalse(mock_profiles["P1"]["config"]["upload_bypass_hosts"])
             self.assertTrue(mock_profiles["P1"]["config"]["open_only_when_video"])
             self.assertEqual(mock_profiles["P2"]["config"]["upload_mode"], "api")
-            self.assertTrue(mock_profiles["P2"]["config"]["upload_bypass_hosts"])
+            self.assertFalse(mock_profiles["P2"]["config"]["upload_bypass_hosts"])
             mock_warm_sign.assert_called()
             mock_warm_vod.assert_called_once()
 
@@ -120,7 +120,7 @@ class TestSpeedOptimizeProfiles(unittest.TestCase):
                 "session_busy": False,
                 "config": {
                     "upload_mode": "browser",
-                    "upload_bypass_hosts": False,
+                    "upload_bypass_hosts": True,
                     "headless": False,
                     "open_only_when_video": False,
                     "cookie_str": "sessionid=xyz789;",
@@ -139,7 +139,7 @@ class TestSpeedOptimizeProfiles(unittest.TestCase):
 
         cfg = mock_profiles["RT 1"]["config"]
         self.assertEqual(cfg["upload_mode"], "auto")
-        self.assertTrue(cfg["upload_bypass_hosts"])
+        self.assertFalse(cfg["upload_bypass_hosts"])
         self.assertTrue(cfg["open_only_when_video"])
         mock_save.assert_called_once()
         mock_warm_sign.assert_called_once()

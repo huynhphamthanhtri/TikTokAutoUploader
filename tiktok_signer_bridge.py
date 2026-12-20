@@ -105,6 +105,7 @@ class _PersistentSignerDaemon:
         self._proc: Optional[subprocess.Popen] = None
         self._line_queue: Optional[queue.Queue] = None
         self._reader_thread: Optional[threading.Thread] = None
+        self._jit_warmed: bool = False
 
     def _start_locked(self, node_exe: str, worker_js: Path) -> None:
         self.stop_locked()
@@ -139,15 +140,35 @@ class _PersistentSignerDaemon:
         self._proc = proc
         self._line_queue = lq
         self._reader_thread = t
+        self._jit_warmed = False
 
     def warmup(self) -> bool:
         node_exe = find_node_executable()
         worker_js = get_worker_js_path()
         if not node_exe or not worker_js.is_file():
             return False
+        need_jit = False
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
                 self._start_locked(node_exe, worker_js)
+                need_jit = True
+            elif not self._jit_warmed:
+                need_jit = True
+        if need_jit:
+            try:
+                self.sign(
+                    {
+                        "url": "https://www.tiktok.com/tiktok/web/project/post/v1/?app_name=tiktok_web&aid=1988",
+                        "body": "{}",
+                        "fingerprint": None,
+                        "user_agent": "",
+                    },
+                    timeout=8.0,
+                )
+                with self._lock:
+                    self._jit_warmed = True
+            except Exception as err:
+                logger.debug(f"Signer JIT warmup skipped: {err}")
         return True
 
     def stop_locked(self) -> None:

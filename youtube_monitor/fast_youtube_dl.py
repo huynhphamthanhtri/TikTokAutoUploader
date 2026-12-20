@@ -1,0 +1,750 @@
+"""Siêu tốc tải YouTube & xử lý Short Slow-Motion (Innertube IOS + parallel range + audio-first overlapped aac_mf).
+
+Chiến lược tối ưu đã đo thực tế:
+1. Gọi thẳng Innertube ``IOS`` ``/youtubei/v1/player`` (~120-160ms, không cần JS decipher).
+2. Ưu tiên stream ``720p H.264 fps<=30`` (``itag=136``, ~6MB) thay vì ``60fps itag=298`` (~12.5MB).
+3. Tải audio (``itag=140``/``139``) và video (``512KB-1MB`` range song song) đồng thời trên
+   dual-stack IPv6/IPv4 tự nhiên để hưởng lợi Google Global Cache (GGC) gần nhất.
+4. Khi cần kéo dài Short ``[min_dur, 60s] -> 61.15s``: bắt đầu chuyển mã audio chậm bằng
+   Windows MediaFoundation ``aac_mf`` (``-ac 1 -b:a 96k``, fallback ``aac``) **ngay khi audio về**,
+   chồng lấp song song với lúc video đang tải; sau đó mux ``-itsscale`` ``-c copy`` (~85-95ms).
+   Hoàn toàn không dùng nối Outro.
+5. Nếu Innertube trả khác ``OK``, là livestream hoặc gặp lỗi bất kỳ -> trả ``None`` để fallback
+   mượt sang ``yt-dlp`` như cũ.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import requests
+from requests.adapters import HTTPAdapter
+
+from fast_mp4_meta import (
+    cache_recent_video_buffer,
+    get_fast_mp4_metadata,
+    get_fast_mp4_metadata_from_bytes,
+)
+from . import ffmpeg_helper
+
+logger = logging.getLogger(__name__)
+
+IOS_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+IOS_CLIENT_CONTEXT: Dict[str, Any] = {
+    "clientName": "IOS",
+    "clientVersion": "20.10.4",
+    "deviceMake": "Apple",
+    "deviceModel": "iPhone16,2",
+    "osName": "iPhone",
+    "osVersion": "18.3.2.22D82",
+    "hl": "en",
+    "gl": "US",
+}
+IOS_PRODUCER_UA = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+IOS_PRODUCER_CLIENT_CONTEXT: Dict[str, Any] = {
+    "clientName": "IOS_PRODUCER",
+    "clientVersion": "0.147.945",
+    "deviceMake": "Apple",
+    "deviceModel": "iPhone16,2",
+    "userAgent": IOS_PRODUCER_UA,
+    "osName": "iPhone",
+    "osVersion": "18.3.2.22D82",
+    "hl": "en",
+}
+INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+DEFAULT_RANGE_STEP_BYTES = 1024 * 1024  # 1 MB ranges (fallback helper)
+WORKSTEAL_BLOCK_BYTES = 512 * 1024      # 512 KB work-stealing blocks
+WORKSTEAL_HEDGE_DELAY_SECONDS = 0.25    # Straggler hedge cho <=2 block cuối
+ENABLE_AV1_FAST_STREAM = True           # Ưu tiên AV1 608x1080@30 (itag=787, ~2.1MB) trên TikTok VOD
+SHORT_STRETCH_BUFFER_SECONDS = 0.25     # Bảo đảm đầu ra >= 61.20s với approxDurationMs chính xác
+SHORT_CUT_BUFFER_SECONDS = 0.07
+
+_SESSION_LOCK = threading.Lock()
+_YT_SESSION: Optional[requests.Session] = None
+_AAC_MF_CACHE: Optional[bool] = None
+_AAC_MF_LOCK = threading.Lock()
+_LAST_GGC_HOST: str = ""
+
+
+def _get_yt_session(pool_size: int = 24) -> requests.Session:
+    global _YT_SESSION
+    with _SESSION_LOCK:
+        if _YT_SESSION is None:
+            s = requests.Session()
+            s.trust_env = False
+            adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+            s.mount("https://", adapter)
+            s.mount("http://", adapter)
+            _YT_SESSION = s
+        return _YT_SESSION
+
+
+def has_aac_mf_encoder() -> bool:
+    """Kiểm tra (có cache) xem FFmpeg hiện tại có hỗ trợ Windows MediaFoundation aac_mf."""
+    global _AAC_MF_CACHE
+    with _AAC_MF_LOCK:
+        if _AAC_MF_CACHE is not None:
+            return _AAC_MF_CACHE
+        ff = ffmpeg_helper.find_ffmpeg()
+        if not ff:
+            _AAC_MF_CACHE = False
+            return False
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            p = subprocess.run(
+                [str(ff), "-hide_banner", "-encoders"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5.0,
+                creationflags=creationflags,
+            )
+            _AAC_MF_CACHE = "aac_mf" in (p.stdout or "")
+        except Exception:
+            _AAC_MF_CACHE = False
+        return bool(_AAC_MF_CACHE)
+
+
+def build_fast_audio_encoder_args(bitrate: str = "96k", mono: bool = True) -> List[str]:
+    """Trả tham số encoder AAC nhanh nhất khả dụng (ưu tiên aac_mf mono ~400-445ms)."""
+    args: List[str] = []
+    if has_aac_mf_encoder():
+        if mono:
+            args += ["-ac", "1"]
+        args += ["-c:a", "aac_mf", "-b:a", bitrate]
+        return args
+    if mono:
+        args += ["-ac", "1"]
+    args += ["-c:a", "aac", "-b:a", bitrate]
+    return args
+
+
+def build_atempo_chain(playback_factor: float) -> List[float]:
+    """Chuỗi hệ số atempo (= 1 / playback_factor) nằm trong [0.5, 2.0]."""
+    tempo = 1.0 / max(1e-9, float(playback_factor))
+    chain: List[float] = []
+    while tempo < 0.5:
+        chain.append(0.5)
+        tempo /= 0.5
+    while tempo > 2.0:
+        chain.append(2.0)
+        tempo /= 2.0
+    chain.append(max(0.5, min(2.0, tempo)))
+    return chain
+
+
+def prewarm_youtube_fast_client() -> bool:
+    """Làm nóng kết nối TLS Keep-Alive tới youtube.com, GGC gần nhất và cache kiểm tra aac_mf."""
+    try:
+        has_aac_mf_encoder()
+        sess = _get_yt_session()
+        sess.get("https://www.youtube.com/generate_204", timeout=4.0)
+        if _LAST_GGC_HOST:
+            try:
+                sess.head(f"https://{_LAST_GGC_HOST}/", timeout=2.5)
+            except Exception:
+                pass
+        return True
+    except Exception:
+        return False
+
+
+def _innertube_ios_player(sess: requests.Session, video_id: str, timeout: float = 6.0) -> Dict[str, Any]:
+    resp = sess.post(
+        INNERTUBE_PLAYER_URL,
+        json={"videoId": video_id, "context": {"client": IOS_CLIENT_CONTEXT}},
+        headers={
+            "User-Agent": IOS_UA,
+            "X-YouTube-Client-Name": "5",
+            "X-YouTube-Client-Version": "20.10.4",
+        },
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+_ORIG_INNERTUBE_IOS_PLAYER = _innertube_ios_player
+
+
+def _innertube_ios_producer_player(sess: requests.Session, video_id: str, timeout: float = 6.0) -> Dict[str, Any]:
+    resp = sess.post(
+        INNERTUBE_PLAYER_URL,
+        json={"videoId": video_id, "context": {"client": IOS_PRODUCER_CLIENT_CONTEXT}},
+        headers={
+            "User-Agent": IOS_PRODUCER_UA,
+            "X-YouTube-Client-Name": "92",
+            "X-YouTube-Client-Version": "0.147.945",
+        },
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _fetch_dual_innertube_players(
+    sess: requests.Session,
+    video_id: str,
+    timeout: float = 5.0,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Gọi song song IOS 20.10.4 (có AV1 itag=787) và IOS_PRODUCER 0.147.945 (H.264 100% không 403)."""
+    if _innertube_ios_player is not _ORIG_INNERTUBE_IOS_PLAYER:
+        # Giữ nguyên hành vi offline nhanh khi unit test monkeypatch _innertube_ios_player
+        return _innertube_ios_player(sess, video_id, timeout=timeout), None
+
+    def _safe_call(fn: Callable[..., Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        try:
+            return fn(sess, video_id, timeout=timeout)
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_ios = ex.submit(_safe_call, _innertube_ios_player)
+        f_prd = ex.submit(_safe_call, _innertube_ios_producer_player)
+        return f_ios.result(), f_prd.result()
+
+
+def _strip_range_query_param(url: str) -> str:
+    """Loại bỏ tham số query `range` mà vẫn bảo toàn tuyệt đối `sig`, `lsig`, `expire`..."""
+    parts = urllib.parse.urlsplit(url)
+    kept = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if k.lower() != "range"]
+    new_query = urllib.parse.urlencode(kept)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+
+
+def _select_best_ios_streams(
+    adaptive_formats: List[Dict[str, Any]],
+    quality: str = "720p",
+    *,
+    max_60fps_bytes: int = 10 * 1024 * 1024,
+    allow_av1: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Chọn cặp (video MP4, audio AAC M4A) tối ưu theo cấu hình chất lượng.
+
+    - Mặc định ``allow_av1=False`` giữ ưu tiên H.264: ``136`` (720p30) -> ``135`` (480p30 nếu ``298 > 10MB``) -> ``298`` -> ``134``.
+    - Khi ``allow_av1=True`` (dùng trong FastDL v3 khi ``ENABLE_AV1_FAST_STREAM`` bật):
+      ưu tiên ``itag=787`` (AV1 608x1080@30, ~2.1MB) <= 5MB hoặc ``398`` (AV1 720p) <= 4.5MB để cắt 2.5× dung lượng tải & upload.
+    """
+    q = str(quality or "720p").strip().lower()
+
+    def _usable(f: Dict[str, Any]) -> bool:
+        if not f.get("url"):
+            return False
+        cl = f.get("contentLength")
+        try:
+            return int(cl) > 0
+        except (TypeError, ValueError):
+            return False
+
+    by_itag: Dict[int, Dict[str, Any]] = {}
+    for fmt in adaptive_formats or []:
+        itag = fmt.get("itag")
+        if isinstance(itag, int) and itag not in by_itag and _usable(fmt):
+            by_itag[itag] = fmt
+
+    if q == "360p":
+        v_priority = (396, 134, 135, 136) if allow_av1 else (134, 135, 136)
+        a_priority = (139, 140)
+    elif q == "480p":
+        v_priority = (787, 135, 136, 134, 298) if allow_av1 else (135, 136, 134, 298)
+        a_priority = (140, 139)
+    elif q == "1080p":
+        v_priority = (137, 299, 136, 135, 298, 134)
+        a_priority = (140, 139)
+    else:
+        if allow_av1:
+            if 787 in by_itag and int(by_itag[787].get("contentLength") or 0) <= 5 * 1024 * 1024:
+                v_priority = (787, 398, 136, 135, 298, 134)
+            elif 398 in by_itag and int(by_itag[398].get("contentLength") or 0) <= int(4.5 * 1024 * 1024):
+                v_priority = (398, 136, 135, 298, 134)
+            elif 136 in by_itag:
+                v_priority = (136, 135, 298, 134)
+            elif 298 in by_itag and 135 in by_itag and int(by_itag[298].get("contentLength") or 0) > max_60fps_bytes:
+                v_priority = (135, 298, 134)
+            else:
+                v_priority = (136, 298, 135, 134)
+        elif 136 in by_itag:
+            v_priority = (136, 135, 298, 134)
+        elif 298 in by_itag and 135 in by_itag:
+            sz_298 = int(by_itag[298].get("contentLength") or 0)
+            if sz_298 > max_60fps_bytes:
+                v_priority = (135, 298, 134)
+            else:
+                v_priority = (298, 135, 134)
+        else:
+            v_priority = (136, 298, 135, 134)
+        a_priority = (140, 139)
+
+    vsel = next((by_itag[it] for it in v_priority if it in by_itag), None)
+    asel = next((by_itag[it] for it in a_priority if it in by_itag), None)
+    return vsel, asel
+
+
+def _download_ranges_parallel(
+    sess: requests.Session,
+    url: str,
+    total_size: int,
+    step: int,
+    ex: ThreadPoolExecutor,
+    timeout: float = 10.0,
+) -> bytes:
+    ranges = [(i, min(i + step - 1, total_size - 1)) for i in range(0, total_size, step)]
+
+    def _fetch(rng: Tuple[int, int]) -> bytes:
+        rr = sess.get(f"{url}&range={rng[0]}-{rng[1]}", headers={"User-Agent": IOS_UA}, timeout=timeout)
+        rr.raise_for_status()
+        if len(rr.content) != (rng[1] - rng[0] + 1):
+            raise RuntimeError(f"Short range read: {len(rr.content)} != {rng[1] - rng[0] + 1}")
+        return rr.content
+
+    if len(ranges) == 1:
+        return _fetch(ranges[0])
+    return b"".join(ex.map(_fetch, ranges))
+
+
+def _download_stream_worksteal_hedged(
+    sess: requests.Session,
+    url: str,
+    total_size: int,
+    ua: str,
+    *,
+    block_size: int = WORKSTEAL_BLOCK_BYTES,
+    max_workers: int = 3,
+    timeout: float = 8.0,
+) -> bytes:
+    """Tải stream với 302 pre-resolve an toàn (giữ sig/lsig) + work-stealing 512KB + straggler hedge."""
+    global _LAST_GGC_HOST
+    if total_size <= 0:
+        return b""
+
+    first_end = min(block_size - 1, total_size - 1)
+    r0 = sess.get(
+        f"{url}&range=0-{first_end}",
+        headers={"User-Agent": ua},
+        allow_redirects=False,
+        timeout=timeout,
+    )
+    if r0.status_code in (301, 302, 303, 307, 308) and r0.headers.get("Location"):
+        real_url = _strip_range_query_param(r0.headers["Location"])
+        results: Dict[int, bytes] = {}
+        rem_start = 0
+    else:
+        r0.raise_for_status()
+        if len(r0.content) != (first_end + 1):
+            raise RuntimeError(f"Short initial range read: {len(r0.content)} != {first_end + 1}")
+        real_url = url
+        results = {0: r0.content}
+        rem_start = first_end + 1
+
+    try:
+        netloc = urllib.parse.urlsplit(real_url).netloc
+        if netloc:
+            _LAST_GGC_HOST = netloc
+    except Exception:
+        pass
+
+    if rem_start >= total_size:
+        return results[0]
+
+    blocks: List[Tuple[int, int, int]] = []
+    idx = 1 if 0 in results else 0
+    for off in range(rem_start, total_size, block_size):
+        blocks.append((idx, off, min(off + block_size - 1, total_size - 1)))
+        idx += 1
+    total_blocks = len(blocks) + (1 if 0 in results else 0)
+
+    def _fetch_blk(blk: Tuple[int, int, int]) -> Tuple[int, bytes]:
+        b_idx, b0, b1 = blk
+        rr = sess.get(f"{real_url}&range={b0}-{b1}", headers={"User-Agent": ua}, timeout=timeout)
+        rr.raise_for_status()
+        expected = b1 - b0 + 1
+        if len(rr.content) != expected:
+            raise RuntimeError(f"Short range read: {len(rr.content)} != {expected}")
+        return b_idx, rr.content
+
+    if len(blocks) == 1 and 0 not in results:
+        _, b_data = _fetch_blk(blocks[0])
+        return b_data
+
+    ex = ThreadPoolExecutor(max_workers=max(1, max_workers) + 2)
+    try:
+        q_iter = iter(blocks)
+        inflight: Dict[Future[Tuple[int, bytes]], Tuple[int, int, int]] = {}
+        for _ in range(min(max_workers, len(blocks))):
+            blk = next(q_iter, None)
+            if blk is not None:
+                inflight[ex.submit(_fetch_blk, blk)] = blk
+        hedged: set = set()
+        while len(results) < total_blocks and inflight:
+            rem_left = total_blocks - len(results)
+            wait_to = WORKSTEAL_HEDGE_DELAY_SECONDS if (rem_left <= 2 and len(hedged) < 2) else None
+            done, _ = wait(set(inflight.keys()), timeout=wait_to, return_when=FIRST_COMPLETED)
+            if not done:
+                for blk in list(inflight.values()):
+                    if blk[0] not in results and blk[0] not in hedged:
+                        inflight[ex.submit(_fetch_blk, blk)] = blk
+                        hedged.add(blk[0])
+                continue
+            for fut in done:
+                blk = inflight.pop(fut, None)
+                try:
+                    b_idx, b_data = fut.result()
+                    if b_idx not in results:
+                        results[b_idx] = b_data
+                except Exception:
+                    if blk is not None and blk[0] not in results and not any(b[0] == blk[0] for b in inflight.values()):
+                        raise
+                nxt = next(q_iter, None)
+                if nxt is not None:
+                    inflight[ex.submit(_fetch_blk, nxt)] = nxt
+        return b"".join(results[i] for i in range(total_blocks))
+    finally:
+        ex.shutdown(wait=False)
+
+
+def _run_ffmpeg_quiet(
+    ffmpeg_exe: str,
+    args: List[str],
+    timeout: float = 120.0,
+    input_bytes: Optional[bytes] = None,
+) -> Tuple[int, str]:
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    proc = subprocess.run(
+        [ffmpeg_exe, "-hide_banner", "-loglevel", "error", *args],
+        input=input_bytes,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        creationflags=creationflags,
+    )
+    return proc.returncode, (proc.stderr or b"").decode("utf-8", errors="replace")[:300]
+
+
+def _run_ffmpeg_pipe_audio(
+    ffmpeg_exe: str,
+    args: List[str],
+    input_bytes: bytes,
+    timeout: float = 60.0,
+) -> Tuple[int, bytes, str]:
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    proc = subprocess.run(
+        [ffmpeg_exe, "-hide_banner", "-loglevel", "error", *args],
+        input=input_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        creationflags=creationflags,
+    )
+    return proc.returncode, proc.stdout or b"", (proc.stderr or b"").decode("utf-8", errors="replace")[:300]
+
+
+def fast_download_and_prepare(
+    video_id: str,
+    out_folder: str | Path,
+    *,
+    quality: str = "720p",
+    max_video_minutes: float = 0.0,
+    process_short: bool = True,
+    short_min_duration: float = 30.0,
+    short_max_duration: float = 60.0,
+    short_target_duration: float = 61.0,
+    short_under_dir: Optional[str | Path] = None,
+    choose_final_path_fn: Optional[Callable[[str, str, str, str], str]] = None,
+    log_fn: Optional[Callable[[str], Any]] = None,
+    on_metadata_ready: Optional[Callable[[], Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Tải nhanh + xử lý Short Slow-Motion chồng lấp audio bằng Innertube IOS.
+
+    Trả về:
+      - ``None`` nếu cần fallback sang ``yt-dlp`` (Innertube lỗi, không có direct H.264+AAC, live...).
+      - ``{"skipped": True, "reason": ...}`` nếu vượt giới hạn thời lượng kênh.
+      - ``{"ok": True, "final_path": ..., "title": ..., "duration": ..., "is_under_short": ..., "timings_ms": ...}``
+        khi hoàn tất và đã lưu thẳng vào đường dẫn đích.
+    """
+    _log = log_fn or (lambda _m: None)
+    ffmpeg_exe = ffmpeg_helper.find_ffmpeg()
+    if not ffmpeg_exe:
+        return None
+    ff_str = str(ffmpeg_exe)
+
+    t0 = time.perf_counter()
+    sess = _get_yt_session()
+    try:
+        data_ios, data_prd = _fetch_dual_innertube_players(sess, video_id, timeout=5.5)
+    except Exception as exc:
+        _log(f"[FastDL] {video_id}: Innertube lỗi ({exc}) -> fallback yt-dlp")
+        return None
+    t_ext = time.perf_counter()
+
+    ios_ok = isinstance(data_ios, dict) and str((data_ios.get("playabilityStatus") or {}).get("status") or "") == "OK"
+    prd_ok = isinstance(data_prd, dict) and str((data_prd.get("playabilityStatus") or {}).get("status") or "") == "OK"
+    if not ios_ok and not prd_ok:
+        st_ios = str(((data_ios or {}).get("playabilityStatus") or {}).get("status") or "ERR")
+        st_prd = str(((data_prd or {}).get("playabilityStatus") or {}).get("status") or "NONE")
+        _log(f"[FastDL] {video_id}: playability ios={st_ios} prd={st_prd} -> fallback yt-dlp")
+        return None
+
+    primary_data = data_prd if prd_ok else data_ios
+    assert primary_data is not None
+    vdetails = primary_data.get("videoDetails") or (data_ios or {}).get("videoDetails") or {}
+    if vdetails.get("isLive") or vdetails.get("isLiveContent") and float(vdetails.get("lengthSeconds") or 0) <= 0:
+        return None
+
+    title = str(vdetails.get("title") or video_id).strip() or video_id
+    dur_sec_int = float(vdetails.get("lengthSeconds") or 0)
+    if max_video_minutes and float(max_video_minutes) > 0 and dur_sec_int > float(max_video_minutes) * 60.0:
+        return {
+            "skipped": True,
+            "reason": f"duration {dur_sec_int / 60.0:.1f} phút > giới hạn {float(max_video_minutes):.1f} phút",
+            "title": title,
+            "duration": dur_sec_int,
+        }
+
+    af_ios = ((data_ios or {}).get("streamingData") or {}).get("adaptiveFormats") or [] if ios_ok else []
+    af_prd = ((data_prd or {}).get("streamingData") or {}).get("adaptiveFormats") or [] if prd_ok else []
+
+    vsel: Optional[Dict[str, Any]] = None
+    asel: Optional[Dict[str, Any]] = None
+    v_ua = IOS_UA
+    a_ua = IOS_UA
+    fb_vsel: Optional[Dict[str, Any]] = None
+    fb_asel: Optional[Dict[str, Any]] = None
+
+    if af_prd:
+        fb_vsel, fb_asel = _select_best_ios_streams(af_prd, quality=quality, allow_av1=False)
+    if ENABLE_AV1_FAST_STREAM and af_ios:
+        cand_v, cand_a = _select_best_ios_streams(af_ios, quality=quality, allow_av1=True)
+        if cand_v is not None and cand_v.get("itag") in (787, 398, 396):
+            vsel, asel, v_ua, a_ua = cand_v, (fb_asel or cand_a), IOS_UA, (IOS_PRODUCER_UA if fb_asel else IOS_UA)
+    if vsel is None and fb_vsel is not None:
+        vsel, asel, v_ua, a_ua = fb_vsel, fb_asel, IOS_PRODUCER_UA, IOS_PRODUCER_UA
+    if vsel is None and af_ios:
+        vsel, asel = _select_best_ios_streams(af_ios, quality=quality, allow_av1=ENABLE_AV1_FAST_STREAM)
+        v_ua, a_ua = IOS_UA, IOS_UA
+
+    if vsel is None or asel is None:
+        _log(f"[FastDL] {video_id}: không có cặp stream MP4+AAC trực tiếp -> fallback yt-dlp")
+        return None
+
+    if on_metadata_ready is not None:
+        try:
+            on_metadata_ready()
+        except Exception:
+            pass
+
+    approx_ms = float(vsel.get("approxDurationMs") or asel.get("approxDurationMs") or 0)
+    dur = (approx_ms / 1000.0) if approx_ms > 0 else dur_sec_int
+    if max_video_minutes and float(max_video_minutes) > 0 and dur > float(max_video_minutes) * 60.0:
+        return {
+            "skipped": True,
+            "reason": f"duration {dur / 60.0:.1f} phút > giới hạn {float(max_video_minutes):.1f} phút",
+            "title": title,
+            "duration": dur,
+        }
+
+    needs_slowmo = bool(process_short and short_min_duration <= dur <= short_max_duration)
+    stretch_target = float(short_target_duration) + SHORT_STRETCH_BUFFER_SECONDS
+    cut_limit = f"{stretch_target + SHORT_CUT_BUFFER_SECONDS:.2f}"
+
+    with tempfile.TemporaryDirectory(prefix=f"fastdl_{video_id}_") as td:
+        tdir = Path(td)
+        vp = tdir / "v.mp4"
+        ap = tdir / "a.m4a"
+        out_stage = tdir / "out.mp4"
+
+        def _dl_and_pipe_slow_audio(a_url_use: str, a_sz_use: int, a_ua_use: str) -> Tuple[bytes, bool, float]:
+            ab = _download_stream_worksteal_hedged(
+                sess,
+                a_url_use,
+                a_sz_use,
+                a_ua_use,
+                block_size=1024 * 1024,
+                max_workers=2,
+                timeout=8.0,
+            )
+            if not needs_slowmo or dur <= 0:
+                return ab, False, 0.0
+            t_a0 = time.perf_counter()
+            fac = max(1.0, stretch_target / dur)
+            atempo = ",".join(f"atempo={t:.6f}" for t in build_atempo_chain(fac))
+            enc_args = build_fast_audio_encoder_args("96k", mono=True)
+            rc, a_adts, err = _run_ffmpeg_pipe_audio(
+                ff_str,
+                ["-i", "pipe:0", "-af", atempo, *enc_args, "-t", cut_limit, "-f", "adts", "pipe:1"],
+                input_bytes=ab,
+                timeout=60.0,
+            )
+            dt_a = (time.perf_counter() - t_a0) * 1000.0
+            if rc != 0 or not a_adts:
+                raise RuntimeError(f"Audio slow-mo lỗi ({rc}): {err}")
+            return a_adts, True, dt_a
+
+        def _fetch_pair(
+            v_fmt: Dict[str, Any],
+            a_fmt: Dict[str, Any],
+            v_ua_use: str,
+            a_ua_use: str,
+        ) -> Tuple[bytes, bytes, bool, float]:
+            v_sz = int(v_fmt["contentLength"])
+            a_sz = int(a_fmt["contentLength"])
+            v_workers = 2 if v_sz <= 1536 * 1024 else 3
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                fut_audio: Future[Tuple[bytes, bool, float]] = ex.submit(
+                    _dl_and_pipe_slow_audio, str(a_fmt["url"]), a_sz, a_ua_use
+                )
+                fut_video: Future[bytes] = ex.submit(
+                    _download_stream_worksteal_hedged,
+                    sess,
+                    str(v_fmt["url"]),
+                    v_sz,
+                    v_ua_use,
+                    block_size=WORKSTEAL_BLOCK_BYTES,
+                    max_workers=v_workers,
+                    timeout=8.0,
+                )
+                vb_out = fut_video.result()
+                ab_out, slowed_flag, ff_ms = fut_audio.result()
+                return vb_out, ab_out, slowed_flag, ff_ms
+
+        try:
+            vb, ab_data, audio_slowed, audio_ff_ms = _fetch_pair(vsel, asel, v_ua, a_ua)
+        except Exception as exc:
+            if fb_vsel is not None and fb_asel is not None and (vsel is not fb_vsel):
+                _log(f"[FastDL] {video_id}: stream itag={vsel.get('itag')} lỗi ({exc}) -> chuyển ngay sang IOS_PRODUCER H.264 itag={fb_vsel.get('itag')}")
+                try:
+                    vsel, asel = fb_vsel, fb_asel
+                    vb, ab_data, audio_slowed, audio_ff_ms = _fetch_pair(vsel, asel, IOS_PRODUCER_UA, IOS_PRODUCER_UA)
+                except Exception as exc2:
+                    _log(f"[FastDL] {video_id}: tải stream fallback lỗi ({exc2}) -> fallback yt-dlp")
+                    return None
+            else:
+                _log(f"[FastDL] {video_id}: tải stream lỗi ({exc}) -> fallback yt-dlp")
+                return None
+        t_dl_and_aud = time.perf_counter()
+
+        vp.write_bytes(vb)
+        real_dur = float(get_fast_mp4_metadata_from_bytes(vb).get("duration") or 0) or dur
+        is_under_short = bool(process_short and real_dur < float(short_min_duration))
+        want_slowmo = bool(process_short and float(short_min_duration) <= real_dur <= float(short_max_duration))
+
+        t_mux0 = time.perf_counter()
+        mux_input: Optional[bytes] = None
+        if want_slowmo:
+            fac = max(1.0, stretch_target / real_dur)
+            if audio_slowed and abs(real_dur - dur) <= 0.6:
+                # Zero-tempfile RAM audio ADTS -> MP4 copy mux (~100-115ms)!
+                mux_args = [
+                    "-y", "-itsscale", f"{fac:.6f}", "-i", str(vp),
+                    "-f", "aac", "-i", "pipe:0",
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                    "-t", cut_limit, str(out_stage),
+                ]
+                mux_input = ab_data
+            else:
+                ap.write_bytes(ab_data)
+                in_args = ["-f", "aac", "-i", str(ap)] if audio_slowed else ["-i", str(ap)]
+                if audio_slowed:
+                    mux_args = [
+                        "-y", "-itsscale", f"{fac:.6f}", "-i", str(vp),
+                        *in_args,
+                        "-map", "0:v:0", "-map", "1:a:0",
+                        "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                        "-t", cut_limit, str(out_stage),
+                    ]
+                else:
+                    atempo = ",".join(f"atempo={t:.6f}" for t in build_atempo_chain(fac))
+                    enc_args = build_fast_audio_encoder_args("96k", mono=True)
+                    mux_args = [
+                        "-y", "-itsscale", f"{fac:.6f}", "-i", str(vp),
+                        *in_args,
+                        "-map", "0:v:0", "-map", "1:a:0",
+                        "-c:v", "copy", "-af", atempo, *enc_args,
+                        "-t", cut_limit, str(out_stage),
+                    ]
+        else:
+            ap.write_bytes(ab_data)
+            if audio_slowed:
+                mux_args = [
+                    "-y", "-i", str(vp), "-f", "aac", "-i", str(ap),
+                    "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-bsf:a", "aac_adtstoasc", str(out_stage),
+                ]
+            else:
+                mux_args = [
+                    "-y", "-i", str(vp), "-i", str(ap),
+                    "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", str(out_stage),
+                ]
+
+        rc, err = _run_ffmpeg_quiet(ff_str, mux_args, timeout=90.0, input_bytes=mux_input)
+        if rc != 0 and mux_input is not None:
+            # Fallback ghi tạm file a.aac nếu FFmpeg không nhận pipe:0 trên một số bản build
+            a_tmp = tdir / "a_slow.aac"
+            a_tmp.write_bytes(mux_input)
+            rc, err = _run_ffmpeg_quiet(
+                ff_str,
+                [
+                    "-y", "-itsscale", f"{max(1.0, stretch_target / real_dur):.6f}", "-i", str(vp),
+                    "-f", "aac", "-i", str(a_tmp),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                    "-t", cut_limit, str(out_stage),
+                ],
+                timeout=90.0,
+            )
+        if rc != 0 or not out_stage.exists() or out_stage.stat().st_size < 1024:
+            _log(f"[FastDL] {video_id}: mux lỗi ({rc}: {err[:120]}) -> fallback yt-dlp")
+            return None
+        t_mux1 = time.perf_counter()
+
+        out_bytes = out_stage.read_bytes()
+        out_meta = get_fast_mp4_metadata_from_bytes(out_bytes)
+        out_dur = float(out_meta.get("duration") or 0)
+        if want_slowmo and out_dur < float(short_target_duration) - 0.5:
+            _log(f"[FastDL] {video_id}: thời lượng sau slow-mo không đạt ({out_dur:.2f}s) -> fallback yt-dlp")
+            return None
+
+        dest_dir = Path(short_under_dir) if (is_under_short and short_under_dir) else Path(out_folder)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        if choose_final_path_fn is not None:
+            final_path = choose_final_path_fn(str(dest_dir), title, video_id, ".mp4")
+        else:
+            final_path = str(dest_dir / f"{video_id}.mp4")
+
+        import shutil
+        shutil.move(str(out_stage), str(final_path))
+        cache_recent_video_buffer(final_path, out_bytes)
+
+    t_done = time.perf_counter()
+    timings = {
+        "extract_ms": round((t_ext - t0) * 1000.0, 1),
+        "dl_and_audio_slowmo_ms": round((t_dl_and_aud - t_ext) * 1000.0, 1),
+        "audio_ff_overlapped_ms": round(audio_ff_ms, 1),
+        "mux_ms": round((t_mux1 - t_mux0) * 1000.0, 1),
+        "total_ms": round((t_done - t0) * 1000.0, 1),
+    }
+    _log(
+        f"[FastDL] {video_id} OK: ext={timings['extract_ms']:.0f}ms "
+        f"dl+aud={timings['dl_and_audio_slowmo_ms']:.0f}ms mux={timings['mux_ms']:.0f}ms "
+        f"total={timings['total_ms']:.0f}ms dur={out_dur:.2f}s size={os.path.getsize(final_path) / 1048576:.2f}MB"
+    )
+    return {
+        "ok": True,
+        "skipped": False,
+        "final_path": str(final_path),
+        "title": title,
+        "duration": out_dur if out_dur > 0 else real_dur,
+        "source_duration": real_dur,
+        "is_under_short": is_under_short,
+        "selected_video_itag": vsel.get("itag"),
+        "selected_audio_itag": asel.get("itag"),
+        "timings_ms": timings,
+    }

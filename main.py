@@ -53,6 +53,7 @@ from account_io import (
     DEFAULT_FORMAT,
     LEGACY_FORMAT,
     SENSITIVE_FIELDS,
+    apply_speed_optimal_defaults as _apply_speed_optimal_defaults,
     normalize_tiktok_id,
     parse_format,
     parse_data_into_records,
@@ -6373,19 +6374,7 @@ def batch_check_selected_proxies():
 
 def apply_speed_optimal_defaults(cfg: Dict[str, Any], preserve_api_mode: bool = True) -> Dict[str, Any]:
     """Áp dụng bộ thông số tối ưu tốc độ chuẩn cho config của 1 profile."""
-    if not isinstance(cfg, dict):
-        return cfg
-    current_mode = str(cfg.get("upload_mode") or "").strip().lower()
-    if preserve_api_mode and current_mode == "api":
-        cfg["upload_mode"] = "api"
-    else:
-        cfg["upload_mode"] = "auto"
-    cfg["upload_bypass_hosts"] = True
-    cfg["headless"] = True
-    cfg["open_only_when_video"] = True
-    if not str(cfg.get("browser_engine") or "").strip():
-        cfg["browser_engine"] = "patchright"
-    return cfg
+    return _apply_speed_optimal_defaults(cfg, preserve_api_mode=preserve_api_mode)
 
 
 def _extract_vod_runtime_inputs(cfg: Dict[str, Any]):
@@ -6469,6 +6458,11 @@ def _prewarm_profile_by_name(profile_name: str) -> None:
     mode = str(cfg.get("upload_mode", "auto") or "auto").strip().lower()
     if mode not in ("api", "auto"):
         return
+    try:
+        from youtube_monitor.fast_youtube_dl import prewarm_youtube_fast_client
+        prewarm_youtube_fast_client()
+    except Exception:
+        pass
     res = warmup_single_profile(profile_name, cfg, force_refresh=False, apply_defaults=False)
     if res == "warmed":
         try:
@@ -6481,17 +6475,24 @@ def _prewarm_profile_by_name(profile_name: str) -> None:
                     proxy_cfg=proxy_cfg,
                     user_agent=ua,
                     force_refresh_auth=False,
+                    prime_bandwidth=False,
+                    bypass_hosts_for_chunks=False,
                 )
         except Exception as err:
             logger.debug(f"[Warmup] Prefetch Step 2 lỗi cho {profile_name}: {err}")
 
 
 def run_periodic_warmup_cycle() -> int:
-    """Làm nóng định kỳ Node Signer, GPU Encoder cache và toàn bộ profile đang chạy (API/Auto)."""
+    """Làm nóng định kỳ Node Signer, GPU Encoder cache, FastYT client và toàn bộ profile đang chạy (API/Auto)."""
     from concurrent.futures import ThreadPoolExecutor
     try:
         from tiktok_signer_bridge import warmup_signer_daemon
         warmup_signer_daemon()
+    except Exception:
+        pass
+    try:
+        from youtube_monitor.fast_youtube_dl import prewarm_youtube_fast_client
+        prewarm_youtube_fast_client()
     except Exception:
         pass
     try:
@@ -7033,7 +7034,7 @@ def _apply_import_plans(plans, proxy_type='http', default_project='Mặc định
                 "headless": True,
                 "open_only_when_video": True,
                 "upload_mode": "auto",
-                "upload_bypass_hosts": True,
+                "upload_bypass_hosts": False,
                 "browser_engine": "patchright",
                 "max_uploads_per_day": 3,
                 "fingerprint": fingerprint,
