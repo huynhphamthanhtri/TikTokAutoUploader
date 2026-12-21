@@ -94,6 +94,35 @@ class TestScheduleLearner(unittest.TestCase):
         # manual_win must be kept intact
         self.assertTrue(any(w.id == "manual_custom" and w.locked for w in final_windows))
 
+    def test_circular_midnight_clustering_and_dynamic_margin(self):
+        from youtube_monitor.schedule_learner import compute_dynamic_window_margin
+
+        learner = ScheduleLearner(timezone_str="UTC")
+        # Midnight wrap cluster: 23:58..00:02 across 10 days -> must merge into ~00:00 with tight ±3m margin
+        ts_midnight = [
+            f"2026-12-{d:02d}T23:59:00Z" if d % 2 == 0 else f"2026-12-{d:02d}T00:01:00Z"
+            for d in range(1, 11)
+        ]
+        res = learner.analyze_timestamps(ts_midnight)
+        wins = res["predicted_windows"]
+        self.assertEqual(len(wins), 1)
+        w = wins[0]
+        self.assertIn(w["expected_time"], ("23:59", "00:00", "00:01"))
+        self.assertEqual(w["margin_minutes"], 4)  # std=1.0, p90=1.0 -> ceil(2*1 + 2) = 4
+        self.assertEqual(res["explained_ratio"], 1.0)
+        self.assertIsNotNone(res["day_gap_median_hours"])
+
+        # Exact-on-the-dot schedule -> floor ±3m; noisy cluster -> capped ±15m
+        self.assertEqual(compute_dynamic_window_margin(0.2, 0.3), 3)
+        self.assertEqual(compute_dynamic_window_margin(18.0, 26.0), 15)
+
+        ts_exact = [f"2026-12-{d:02d}T10:00:05Z" for d in range(1, 15)]
+        res_exact = learner.analyze_timestamps(ts_exact)
+        self.assertEqual(res_exact["predicted_windows"][0]["margin_minutes"], 3)
+        self.assertEqual(res_exact["predicted_windows"][0]["start_time"], "09:57")
+        self.assertEqual(res_exact["predicted_windows"][0]["end_time"], "10:03")
+        self.assertGreaterEqual(res_exact["confidence_score"], 0.95)
+
 
 if __name__ == "__main__":
     unittest.main()

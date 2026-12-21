@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import hmac
 import json
@@ -234,7 +235,7 @@ stop_event = threading.Event()
 _state_lock = threading.RLock()
 _store_lock = threading.RLock()
 _config_json_lock = threading.RLock()
-_encode_sem = threading.Semaphore(1)
+_encode_sem = threading.Semaphore(4)
 _download_sem = threading.Semaphore(CONFIG_DEFAULTS["download_workers"])
 _active_downloads = {}
 _active_downloads_lock = threading.Lock()
@@ -1652,6 +1653,8 @@ class ChannelsStore:
                 "folder": meta.get("folder"),
                 "profile_name": meta.get("profile_name", ""),
                 "active": bool(meta.get("active", True)),
+                "hot_poll": bool(meta.get("hot_poll")) or str(meta.get("priority") or "").strip().lower() == "hot",
+                "priority": str(meta.get("priority") or ("hot" if meta.get("hot_poll") else "")).strip().lower(),
                 "seen": sorted(list(meta.get("seen", set()))),
                 "last_pub_utc": meta.get("last_pub_utc"),
                 "last_known_video_id": meta.get("last_known_video_id", ""),
@@ -1690,6 +1693,8 @@ class ChannelsStore:
                         "folder": meta.get("folder") or str(DOWNLOADS_DIR / cid),
                         "profile_name": meta.get("profile_name", ""),
                         "active": meta.get("active", True),
+                        "hot_poll": bool(meta.get("hot_poll")) or str(meta.get("priority") or "").strip().lower() == "hot",
+                        "priority": str(meta.get("priority") or ("hot" if meta.get("hot_poll") else "")).strip().lower(),
                         "seen": set(meta.get("seen", [])),
                         "last_pub_utc": meta.get("last_pub_utc"),
                         "last_known_video_id": meta.get("last_known_video_id", ""),
@@ -2294,7 +2299,7 @@ def _register_detected_video(channel_id, video_id, published_iso, detected_iso, 
         return False
     _get_video_state_store().transition(channel_id, video_id, "QUEUED_DOWNLOAD")
     use_hot_direct = (
-        (source == "API_HOT_POLL" or _is_hot_channel(channel_id))
+        (source in ("API_HOT_POLL", "API_PREDICTIVE") or _is_hot_channel(channel_id))
         and not hasattr(download_queue.put, "assert_called")
         and _monitor_started
     )
@@ -2357,7 +2362,13 @@ def _dispatch_hot_download_direct(channel_id, video_id, published_iso, detected_
     """Zero-Queue Direct Dispatch: bỏ qua download_queue, chạy ngay FastDL -> Upload trên thread ưu tiên."""
     def _hot_worker():
         try:
-            _download_one_result(channel_id, video_id, published_iso=published_iso, detected_iso=detected_iso)
+            _download_one_result(
+                channel_id,
+                video_id,
+                published_iso=published_iso,
+                detected_iso=detected_iso,
+                bypass_download_sem=True,
+            )
         except Exception as err:
             log(f"[HOT_DIRECT] Lỗi tải trực tiếp {video_id}: {err}")
             _remove_pending(channel_id, video_id)
@@ -2370,24 +2381,31 @@ def _dispatch_hot_download_direct(channel_id, video_id, published_iso, detected_
 
 
 def _hot_prewarm_worker(run_gen):
-    """Giữ nóng liên tục YouTube TLS/GGC (10s), TikTok CDN cwnd 1MB ?speedtest (20s), và STS/Apply/Proxy (60s)."""
+    """Giữ nóng liên tục YouTube TLS/GGC (5s), TikTok CDN cwnd 1MB ?speedtest (20s), và STS/Apply/Proxy (60s)."""
     last_tiktok_warm = 0.0
     last_cwnd_warm = 0.0
-    log("[HotPrewarm] Started (YouTube GGC 10s + TikTok cwnd 20s + Apply/Proxy 60s)")
+    log("[HotPrewarm] Started (YouTube GGC 5s + TikTok cwnd 20s + Apply/Proxy 60s)")
     while not stop_event.is_set() and (run_gen is None or _get_monitor_gen() == run_gen):
         try:
             hot_profiles = []
+            warm_cids = set()
+            scheduler = _predictive_scheduler
+            if scheduler is not None:
+                try:
+                    warm_cids.update(scheduler.get_upcoming_or_active_channel_ids(lookahead_seconds=120.0))
+                except Exception:
+                    pass
             for cid, meta in channels_store.all_items().items():
                 if not meta.get("active", True):
                     continue
-                if _is_hot_channel(cid):
+                if _is_hot_channel(cid) or cid in warm_cids:
                     pname = str(meta.get("profile_name") or "").strip()
                     if pname and pname not in hot_profiles:
                         hot_profiles.append(pname)
             if hot_profiles:
                 with _ACTIVE_FASTDL_LOCK:
                     _busy = (_ACTIVE_FASTDL_COUNT > 0) or (
-                        _LAST_FASTDL_END_MONO > 0.0 and (time.monotonic() - _LAST_FASTDL_END_MONO) < 6.0
+                        _LAST_FASTDL_END_MONO > 0.0 and (time.monotonic() - _LAST_FASTDL_END_MONO) < 2.0
                     )
                 if not _busy:
                     fast_youtube_dl.prewarm_youtube_fast_client(warm_ggc_sockets=6)
@@ -2413,7 +2431,7 @@ def _hot_prewarm_worker(run_gen):
                             _safe_trigger_prewarm_profile(pname)
         except Exception as err:
             log(f"[HotPrewarm] Lỗi nhẹ: {err}")
-        if stop_event.wait(10.0):
+        if stop_event.wait(5.0):
             break
 
 
@@ -3453,7 +3471,7 @@ def apply_short_processing(downloaded_path, duration, process_short, log_fn=log,
     return processed_path, created_paths
 
 
-def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=None, target_folder=None, process_short=None, explicit_proxy=None, activity_profile=None):
+def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=None, target_folder=None, process_short=None, explicit_proxy=None, activity_profile=None, bypass_download_sem=False):
     """Execute the direct-first yt-dlp attempt chain for one video.
 
     Returns a :class:`DownloadOutcome`. The first attempt is always direct with
@@ -3535,7 +3553,8 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
                 _ACTIVE_FASTDL_COUNT += 1
             try:
                 _safe_trigger_prewarm_profile(profile_name)
-                with _download_sem:
+                dl_guard = contextlib.nullcontext() if bypass_download_sem else _download_sem
+                with dl_guard:
                     fast_res = fast_youtube_dl.fast_download_and_prepare(
                         video_id,
                         out_folder,
@@ -3572,6 +3591,25 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
                 total_s = time.perf_counter() - t_start
                 _det_epoch = iso_to_epoch(detected_iso) if detected_iso else None
                 _q_wait_ms = round(max(0.0, (time.time() - total_s - _det_epoch) * 1000.0), 1) if _det_epoch else -1.0
+                # Emit upload intent NGAY lập tức trước khi ghi telemetry/log/CSV/index
+                delivery_state = "DOWNLOADED"
+                delivery_reason = "download_only"
+                if is_under_short:
+                    delivery_state = "LOCAL_SHORT_SAVED"
+                    delivery_reason = "under_min_duration"
+                elif profile_name:
+                    intent = VideoReadyIntent(
+                        profile_name=profile_name,
+                        final_path=str(final_path),
+                        channel_id=channel_id,
+                        youtube_video_id=video_id,
+                        title=title,
+                        published_iso=published_iso or "",
+                        detected_iso=detected_iso or "",
+                    )
+                    enqueued, delivery_reason = _safe_emit_video_ready(intent)
+                    delivery_state = "ENQUEUED_UPLOAD" if enqueued else "DELIVERY_WAITING"
+
                 _record_fastdl_telemetry(str(final_path), {
                     "video_id": video_id,
                     "published_iso": published_iso or "",
@@ -3590,25 +3628,6 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
                     f"size={float(fast_res.get('video_bytes') or 0) / 1048576:.2f}MB "
                     f"timings={fast_res.get('timings_ms', {})}"
                 )
-
-                # Emit upload intent NGAY lập tức trước khi ghi CSV/index (cắt ~0.3-0.45s handoff latency)
-                delivery_state = "DOWNLOADED"
-                delivery_reason = "download_only"
-                if is_under_short:
-                    delivery_state = "LOCAL_SHORT_SAVED"
-                    delivery_reason = "under_min_duration"
-                elif profile_name:
-                    intent = VideoReadyIntent(
-                        profile_name=profile_name,
-                        final_path=str(final_path),
-                        channel_id=channel_id,
-                        youtube_video_id=video_id,
-                        title=title,
-                        published_iso=published_iso or "",
-                        detected_iso=detected_iso or "",
-                    )
-                    enqueued, delivery_reason = _safe_emit_video_ready(intent)
-                    delivery_state = "ENQUEUED_UPLOAD" if enqueued else "DELIVERY_WAITING"
 
                 append_csv_log(channel_id, video_id, published_iso, detected_iso or datetime.now(timezone.utc).isoformat(), final_path)
                 activity_detail = f"channel={channel_id}" if not is_under_short else f"channel={channel_id} (short_under_threshold: {dur:.1f}s < {short_min_dur:.0f}s, no upload)"
@@ -3678,7 +3697,8 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
         wait_s = 0.0
         dl_s = 0.0
         try:
-            with _download_sem:
+            dl_guard = contextlib.nullcontext() if bypass_download_sem else _download_sem
+            with dl_guard:
                 wait_s = time.perf_counter() - t_meta
                 t_dl_start = time.perf_counter()
                 idx = 0
@@ -5630,6 +5650,138 @@ def _extract_playlist_item_info(item: dict) -> Optional[Dict[str, Any]]:
         "duration_seconds": None,
         "is_live_or_upcoming": False,
     }
+
+
+def extract_youtube_video_id(url_or_id: str) -> str:
+    """Trích xuất YouTube video ID (11 ký tự) từ URL (watch, shorts, youtu.be, embed, live) hoặc ID thuần."""
+    raw = str(url_or_id or "").strip()
+    if not raw:
+        return ""
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", raw):
+        return raw
+    try:
+        parsed = urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}")
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+        if host in ("youtu.be", "www.youtu.be"):
+            cand = path.strip("/").split("/")[0]
+            if re.fullmatch(r"[A-Za-z0-9_-]{11}", cand):
+                return cand
+        if "youtube.com" in host or "youtube-nocookie.com" in host:
+            qs = urllib.parse.parse_qs(parsed.query)
+            if qs.get("v"):
+                cand = str(qs["v"][0]).strip()
+                if re.fullmatch(r"[A-Za-z0-9_-]{11}", cand):
+                    return cand
+            m = re.search(r"/(?:shorts|embed|live|v|reel)/([A-Za-z0-9_-]{11})", path)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    m_fb = re.search(r"(?:v=|youtu\.be/|/(?:shorts|embed|live)/)([A-Za-z0-9_-]{11})", raw)
+    return m_fb.group(1) if m_fb else ""
+
+
+def fetch_video_publish_time(url_or_id: str) -> Dict[str, Any]:
+    """Lấy thời gian publish chính xác của 1 video YouTube từ URL/ID (Data API v3, 1 unit).
+
+    Trả về dict: ``ok``, ``video_id``, ``title``, ``channel_id``, ``channel_title``,
+    ``published_at_utc``, ``published_at_local``, ``duration_seconds``, ``privacy_status``,
+    ``live_broadcast``, ``scheduled_start_utc``, ``actual_start_utc``, ``source``, ``error``.
+    """
+    vid = extract_youtube_video_id(url_or_id)
+    if not vid:
+        return {
+            "ok": False,
+            "video_id": "",
+            "error": "Link hoặc Video ID YouTube không hợp lệ.",
+        }
+
+    def _fmt_local(iso_str: str) -> str:
+        ep = iso_to_epoch(iso_str)
+        if not ep:
+            return ""
+        dt_vn = datetime.fromtimestamp(ep, tz=timezone(timedelta(hours=7)))
+        return dt_vn.strftime("%Y-%m-%d %H:%M:%S (UTC+7)")
+
+    # Ưu tiên YouTube Data API v3 (1 unit, chính xác đến từng giây + privacyStatus + liveStreamingDetails)
+    try:
+        def _call(yt):
+            return yt.videos().list(
+                part="snippet,contentDetails,status,liveStreamingDetails",
+                id=vid,
+            ).execute()
+
+        resp = execute_api_request(_call, action_desc=f"check_publish_time {vid}")
+        items = (resp or {}).get("items") or []
+        if not items:
+            return {
+                "ok": False,
+                "video_id": vid,
+                "error": f"Không tìm thấy video {vid} (có thể đã xóa hoặc đang riêng tư).",
+            }
+        it = items[0]
+        sn = it.get("snippet") or {}
+        cd = it.get("contentDetails") or {}
+        st = it.get("status") or {}
+        ld = it.get("liveStreamingDetails") or {}
+        pub_utc = str(sn.get("publishedAt") or "").strip()
+        sched_utc = str(ld.get("scheduledStartTime") or "").strip()
+        actual_utc = str(ld.get("actualStartTime") or "").strip()
+        return {
+            "ok": True,
+            "video_id": vid,
+            "title": str(sn.get("title") or "").strip(),
+            "channel_id": str(sn.get("channelId") or "").strip(),
+            "channel_title": str(sn.get("channelTitle") or "").strip(),
+            "published_at_utc": pub_utc,
+            "published_at_local": _fmt_local(pub_utc),
+            "scheduled_start_utc": sched_utc,
+            "scheduled_start_local": _fmt_local(sched_utc),
+            "actual_start_utc": actual_utc,
+            "actual_start_local": _fmt_local(actual_utc),
+            "duration_seconds": parse_iso8601_duration(cd.get("duration", "")),
+            "privacy_status": str(st.get("privacyStatus") or "").strip(),
+            "live_broadcast": str(sn.get("liveBroadcastContent") or "none").strip(),
+            "source": "YouTube Data API v3",
+            "error": "",
+        }
+    except Exception as api_err:
+        # Fallback Innertube player microformat (0 API unit) khi chưa có key hoặc hết quota
+        try:
+            from . import fast_youtube_dl as _fdl
+            sess = _fdl._get_yt_session()
+            data_ios, data_prd = _fdl._fetch_dual_innertube_players(sess, vid, timeout=5.0)
+            pdata = data_prd if isinstance(data_prd, dict) else data_ios
+            if not isinstance(pdata, dict):
+                raise RuntimeError(str(api_err))
+            mf = (pdata.get("microformat") or {}).get("playerMicroformatRenderer") or {}
+            vd = pdata.get("videoDetails") or {}
+            pub_utc = str(mf.get("publishDate") or mf.get("uploadDate") or "").strip()
+            return {
+                "ok": bool(pub_utc or vd.get("title")),
+                "video_id": vid,
+                "title": str(vd.get("title") or "").strip(),
+                "channel_id": str(vd.get("channelId") or "").strip(),
+                "channel_title": str(vd.get("author") or "").strip(),
+                "published_at_utc": pub_utc,
+                "published_at_local": _fmt_local(pub_utc) if "T" in pub_utc else pub_utc,
+                "scheduled_start_utc": "",
+                "scheduled_start_local": "",
+                "actual_start_utc": "",
+                "actual_start_local": "",
+                "duration_seconds": float(vd.get("lengthSeconds") or 0) or None,
+                "privacy_status": "",
+                "live_broadcast": "live" if vd.get("isLive") else "none",
+                "source": "Innertube (fallback — chỉ chính xác ngày)",
+                "error": "" if (pub_utc or vd.get("title")) else f"Không lấy được thời gian publish: {api_err}",
+            }
+        except Exception:
+            return {
+                "ok": False,
+                "video_id": vid,
+                "error": f"Lỗi kiểm tra video {vid}: {api_err}",
+            }
 
 
 def fetch_videos_durations_api(video_ids, cancellation_event=None) -> Dict[str, Dict[str, Any]]:

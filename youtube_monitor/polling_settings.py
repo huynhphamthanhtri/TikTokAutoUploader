@@ -2,7 +2,7 @@
 import math
 
 DEFAULTS = {
-    "poll_interval_seconds": 1.0,
+    "poll_interval_seconds": 0.5,
     "window_before_minutes": 10,
     "window_after_minutes": 10,
     "stop_after_detection": True,

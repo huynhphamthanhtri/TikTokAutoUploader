@@ -105,29 +105,33 @@ class TestPeriodicScheduleRelearner(unittest.TestCase):
         self.assertEqual(final_windows[0].id, "pred_1200_locked")
 
     def test_periodic_relearn_interval_gating(self):
-        """Chỉ kích hoạt re-learn khi kênh chưa từng phân tích hoặc đã quá 3 ngày (259,200s)."""
+        """Chỉ kích hoạt re-learn khi kênh chưa từng đánh giá trong ngày lịch hôm nay (qua 00:00 hoặc chưa có mốc)."""
         mock_store = MagicMock()
         mock_key_mgr = MagicMock()
 
         now_utc = datetime(2026, 11, 6, 12, 0, 0, tzinfo=timezone.utc)
-        one_day_ago = (now_utc - timedelta(days=1)).isoformat()
+        same_day_earlier = (now_utc - timedelta(hours=2)).isoformat()
         four_days_ago = (now_utc - timedelta(days=4)).isoformat()
 
         mock_store.all_items.return_value = {
             "channel_fresh": {
                 "active": True,
-                "schedule_learned": {"last_analyzed_at": one_day_ago},
+                "timezone": "UTC",
+                "schedule_learned": {"last_analyzed_at": same_day_earlier, "last_daily_eval_date": "2026-11-06"},
             },
             "channel_due": {
                 "active": True,
-                "schedule_learned": {"last_analyzed_at": four_days_ago},
+                "timezone": "UTC",
+                "schedule_learned": {"last_analyzed_at": four_days_ago, "last_daily_eval_date": "2026-11-02"},
             },
             "channel_never": {
                 "active": True,
+                "timezone": "UTC",
                 "schedule_learned": {},
             },
             "channel_paused": {
                 "active": False,
+                "timezone": "UTC",
                 "schedule_learned": {"last_analyzed_at": four_days_ago},
             },
         }

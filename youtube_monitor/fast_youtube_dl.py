@@ -65,9 +65,9 @@ DEFAULT_RANGE_STEP_BYTES = 1024 * 1024  # 1 MB ranges (fallback helper)
 WORKSTEAL_BLOCK_BYTES = 512 * 1024      # 512 KB work-stealing blocks
 WORKSTEAL_HEDGE_DELAY_SECONDS = 0.25    # Straggler hedge cho <=2 block cuối
 WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.65 # Straggler hedge cho block treo bất thường giữa luồng
-WORKSTEAL_MAX_HEDGED_BLOCKS = 3         # Tối đa 3 block được hedge/stream để tránh spam CDN
+WORKSTEAL_MAX_HEDGED_BLOCKS = 3         # Cứu tối đa 3 block/stream để tránh tự tranh băng thông trên cùng host GGC
 ENABLE_AV1_FAST_STREAM = True           # Ưu tiên AV1 khi được bật qua FASTDL_TRY_IOS_AV1=1 hoặc mock unit test
-IOS_403_COOLDOWN_SECONDS = 1800.0       # Tạm tắt nhánh IOS 30 phút nếu gặp HTTP 403 trên videoplayback
+IOS_403_COOLDOWN_SECONDS = 0.0          # Đã gỡ khóa toàn cục 30 phút nhánh IOS khi 1 video gặp 403
 SHORT_STRETCH_BUFFER_SECONDS = 0.25     # Bảo đảm đầu ra >= 61.20s với approxDurationMs chính xác
 SHORT_CUT_BUFFER_SECONDS = 0.07
 
@@ -87,6 +87,9 @@ def _is_ios_cooled_down() -> bool:
 
 def _trip_ios_cooldown(reason: str = "") -> None:
     global _IOS_COOLDOWN_UNTIL
+    if IOS_403_COOLDOWN_SECONDS <= 0:
+        logger.debug(f"[FastDL] Nhánh IOS gặp lỗi ({reason[:120]}); bỏ qua cooldown toàn cục để giữ tốc độ.")
+        return
     with _IOS_COOLDOWN_LOCK:
         _IOS_COOLDOWN_UNTIL = time.monotonic() + IOS_403_COOLDOWN_SECONDS
     logger.warning(f"[FastDL] Tạm tắt nhánh IOS trong {int(IOS_403_COOLDOWN_SECONDS // 60)} phút do lỗi: {reason[:120]}")
@@ -680,6 +683,7 @@ def fast_download_and_prepare(
     stretch_target = float(short_target_duration) + SHORT_STRETCH_BUFFER_SECONDS
     cut_limit = f"{stretch_target + SHORT_CUT_BUFFER_SECONDS:.2f}"
 
+    # Luôn stage trên Temp mặc định (SSD C:) — thực đo nhanh hơn ổ H: tới ~371ms (mux 105ms vs 286ms, io 3.8ms vs 118ms)
     with tempfile.TemporaryDirectory(prefix=f"fastdl_{video_id}_") as td:
         tdir = Path(td)
         vp = tdir / "v.mp4"
@@ -858,8 +862,33 @@ def fast_download_and_prepare(
             final_path = str(dest_dir / f"{video_id}.mp4")
 
         import shutil
-        shutil.move(str(out_stage), str(final_path))
         cache_recent_video_buffer(final_path, out_bytes)
+        async_save = os.environ.get("FASTDL_ASYNC_SAVE", "1") != "0"
+        if async_save and not is_under_short:
+            # Mặc định lưu file ra đĩa nền (API upload đọc thẳng từ RAM buffer -> cắt ~200-280ms handoff trên ổ chậm/USB)
+            _dst_final = str(final_path)
+            _save_bytes = out_bytes
+
+            def _persist_bg():
+                tmp_dst = f"{_dst_final}.tmp.{os.getpid()}.{threading.get_ident()}"
+                try:
+                    Path(tmp_dst).write_bytes(_save_bytes)
+                    os.replace(tmp_dst, _dst_final)
+                except Exception:
+                    try:
+                        Path(_dst_final).write_bytes(_save_bytes)
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            if os.path.exists(tmp_dst):
+                                os.unlink(tmp_dst)
+                        except OSError:
+                            pass
+
+            threading.Thread(target=_persist_bg, name=f"fastdl-save-{video_id}", daemon=True).start()
+        else:
+            shutil.move(str(out_stage), str(final_path))
 
     t_done = time.perf_counter()
     timings = {
@@ -875,11 +904,12 @@ def fast_download_and_prepare(
         "video_blocks": int(v_dl_stats.get("blocks") or 0),
     }
     v_client_lbl = "IOS" if v_ua == IOS_UA else "IOS_PRODUCER"
+    _sz_final = len(out_bytes) if (async_save and not is_under_short) else os.path.getsize(final_path)
     summary_msg = (
         f"[FastDL] {video_id} OK: ext={timings['extract_ms']:.0f}ms "
         f"dl+aud={timings['dl_and_audio_slowmo_ms']:.0f}ms mux={timings['mux_ms']:.0f}ms "
         f"total={timings['total_ms']:.0f}ms dur={out_dur:.2f}s "
-        f"size={os.path.getsize(final_path) / 1048576:.2f}MB "
+        f"size={_sz_final / 1048576:.2f}MB "
         f"itag={vsel.get('itag')}/{asel.get('itag')} client={v_client_lbl} "
         f"ggc={timings['ggc_host']} max_blk={timings['slowest_chunk_ms']:.0f}ms "
         f"hedged={timings['hedged_blocks']}/{timings['video_blocks']}"
@@ -895,7 +925,7 @@ def fast_download_and_prepare(
         "source_duration": real_dur,
         "video_client": v_client_lbl,
         "selected_itag": f"{vsel.get('itag')}/{asel.get('itag')}",
-        "video_bytes": os.path.getsize(final_path),
+        "video_bytes": _sz_final,
         "is_under_short": is_under_short,
         "selected_video_itag": vsel.get("itag"),
         "selected_audio_itag": asel.get("itag"),

@@ -877,10 +877,11 @@ def test_phase1_ios_producer_first_and_403_circuit_breaker(monkeypatch):
     assert d_prd is not None
     assert called == ["prd"]
 
-    # Circuit breaker sets cooldown and resets cleanly
+    # Global IOS 403 cooldown is disabled for maximum speed (0.0s)
+    assert fast_youtube_dl.IOS_403_COOLDOWN_SECONDS == 0.0
     assert fast_youtube_dl._is_ios_cooled_down() is False
     fast_youtube_dl._trip_ios_cooldown("HTTP 403 Forbidden")
-    assert fast_youtube_dl._is_ios_cooled_down() is True
+    assert fast_youtube_dl._is_ios_cooled_down() is False
     fast_youtube_dl._reset_ios_cooldown()
     assert fast_youtube_dl._is_ios_cooled_down() is False
 
@@ -917,14 +918,15 @@ def test_phase2_activities_hot_poll_and_budget_guard(monkeypatch):
     monkeypatch.delenv("YOUTUBE_HOT_CHANNELS", raising=False)
     assert sched._get_hot_channel_ids() == ["UC_HOT"]
 
-    # 2. Budget guard scaling: <70% -> base, 70% -> 1.5s, 85% -> 3.0s, >=95% -> None
+    # 2. BudgetGuard throttling removed: always keep configured interval even at 70%/85%/95%+
     assert sched._effective_hot_interval(0.5) == 0.5
+    assert sched._effective_hot_interval(0.25) == 0.25
     sched._record_api_units(14500)  # 72.5%
-    assert sched._effective_hot_interval(0.5) == 1.5
+    assert sched._effective_hot_interval(0.5) == 0.5
     sched._record_api_units(3000)   # 87.5%
-    assert sched._effective_hot_interval(0.5) == 3.0
+    assert sched._effective_hot_interval(0.5) == 0.5
     sched._record_api_units(2000)   # 97.5%
-    assert sched._effective_hot_interval(0.5) is None
+    assert sched._effective_hot_interval(0.5) == 0.5
 
     # 3. API_HOT_POLL uses activities.list and detects new video
     seen_urls = []
@@ -1451,6 +1453,114 @@ def test_request_profile_refresh_never_calls_root_after_from_worker_thread(monke
     assert len(after_calls) == 1
     assert after_calls[0][0][0] == 150
     main._profile_refresh_poller_started = False
+
+
+def test_channels_store_persists_hot_poll_and_priority_roundtrip(tmp_path):
+    from youtube_monitor.core import ChannelsStore
+
+    path = tmp_path / "channels.json"
+    store1 = ChannelsStore(path)
+    store1._channels["UC_RT_HOT"] = {
+        "folder": str(tmp_path / "vid"),
+        "profile_name": "RT 1",
+        "active": True,
+        "seen": set(),
+    }
+    assert store1.toggle_hot_poll("UC_RT_HOT") is True
+    store1.save_now()
+
+    store2 = ChannelsStore(path)
+    store2.load()
+    meta = store2.get_meta("UC_RT_HOT")
+    assert meta["hot_poll"] is True
+    assert meta["priority"] == "hot"
+
+    # Toggle OFF and reload
+    assert store2.toggle_hot_poll("UC_RT_HOT") is False
+    store2.save_now()
+    store3 = ChannelsStore(path)
+    store3.load()
+    meta3 = store3.get_meta("UC_RT_HOT")
+    assert meta3["hot_poll"] is False
+    assert meta3["priority"] == ""
+
+
+def test_hot_direct_bypasses_download_semaphore(monkeypatch, tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from youtube_monitor import core, fast_youtube_dl
+
+    called = {}
+    done = threading.Event()
+
+    def fake_dl(cid, vid, published_iso=None, detected_iso=None, **kw):
+        called["bypass"] = kw.get("bypass_download_sem")
+        done.set()
+
+    monkeypatch.setattr(core, "_download_one_result", fake_dl)
+    core._dispatch_hot_download_direct("UC_1", "VID_SEM", "2026-12-21T00:00:00Z", "2026-12-21T00:00:01Z", "API_PREDICTIVE")
+    assert done.wait(timeout=2.0)
+    assert called["bypass"] is True
+
+    # Verify _download_one_result with bypass_download_sem=True runs even if _download_sem is held at 0
+    monkeypatch.undo()
+    held_sem = threading.Semaphore(0)
+    monkeypatch.setattr(core, "_download_sem", held_sem)
+    monkeypatch.setattr(core, "_claim_download", lambda vid: True)
+    monkeypatch.setattr(core, "_release_download", lambda vid: None)
+    monkeypatch.setattr(core.channels_store, "get_meta", lambda cid: {
+        "active": True, "folder": str(tmp_path), "profile_name": "RT 1", "process_short": False,
+    })
+    monkeypatch.setattr(core, "get_config", lambda: {"max_video_minutes": 10, "concurrent_fragments": 8})
+    monkeypatch.setattr(core, "get_video_quality", lambda: "720p")
+    monkeypatch.setattr(core, "_safe_trigger_prewarm_profile", lambda *_a, **_kw: None)
+    monkeypatch.setattr(core, "append_activity", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fast_youtube_dl, "fast_download_and_prepare", lambda *_a, **_kw: {
+        "skipped": True, "reason": "test_stop_after_entering_fast_path",
+    })
+
+    result_box = {}
+    finished = threading.Event()
+
+    def run_dl():
+        result_box["out"] = core._download_one_result("UC_1", "VID_BYPASS", bypass_download_sem=True)
+        finished.set()
+
+    t = threading.Thread(target=run_dl, daemon=True)
+    t.start()
+    assert finished.wait(timeout=2.0), "_download_one_result blocked on _download_sem despite bypass_download_sem=True"
+    assert result_box["out"].failure_class == "skipped"
+
+
+def test_daily_relearn_yields_to_hot_channel(monkeypatch):
+    from unittest.mock import MagicMock
+    from youtube_monitor.key_manager import ApiKeyManager
+    from youtube_monitor.predictive_scheduler import PredictiveScheduler
+
+    class MemStore:
+        def __init__(self, data):
+            self._data = data
+        def all_items(self):
+            return self._data
+        def get_meta(self, cid):
+            return self._data.get(cid)
+        def update_meta(self, cid, **kw):
+            self._data[cid].update(kw)
+
+    store = MemStore({
+        "UC_HOT": {"active": True, "timezone": "UTC", "hot_poll": True, "priority": "hot", "seen": set()},
+        "UC_NORMAL": {"active": True, "timezone": "UTC", "seen": set()},
+    })
+    key_mgr = ApiKeyManager(["K1"])
+    sched = PredictiveScheduler(store, key_mgr, lambda *a, **kw: True)
+    reanalyze_mock = MagicMock(return_value=True)
+    monkeypatch.setattr(sched, "reanalyze_channel_schedule", reanalyze_mock)
+
+    sched._check_and_run_periodic_relearn()
+    reanalyze_mock.assert_not_called()
+
+
+
 
 
 

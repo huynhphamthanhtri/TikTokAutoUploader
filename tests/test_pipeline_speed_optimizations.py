@@ -148,7 +148,7 @@ class TestStage1DetectionSpeed(unittest.TestCase):
         self.assertEqual(cnt, 1)
         self.assertEqual(detected, [("UC_ROT", "VID_ROT_OK", "API_PREDICTIVE")])
         self.assertEqual([k for k, _ in calls], ["KEY_QUOTA", "KEY_RATE", "KEY_OK"])
-        self.assertTrue(all("videoPublishedAt" in fields for _, fields in calls))
+        self.assertTrue(all("publishedAt" in fields for _, fields in calls))
         statuses = {s["key"]: s["status"] for s in key_mgr.get_all_status()}
         self.assertEqual(statuses["KEY_QUOTA"], "QUOTA_EXCEEDED")
         self.assertEqual(statuses["KEY_RATE"], "RATE_LIMITED")

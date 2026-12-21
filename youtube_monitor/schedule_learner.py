@@ -13,7 +13,9 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_TIMEZONE = "Asia/Ho_Chi_Minh"
-WINDOW_MARGIN_MINUTES = 10  # Cửa sổ quét: giờ dự kiến ± 10 phút (tổng cộng 20 phút)
+WINDOW_MARGIN_MINUTES = 10  # Giá trị fallback tương thích ngược
+MIN_WINDOW_MARGIN_MINUTES = 3   # Sàn biên độ động: ±3 phút (kênh đăng chuẩn giờ)
+MAX_WINDOW_MARGIN_MINUTES = 15  # Trần biên độ động: ±15 phút (kênh dao động rộng)
 DEFAULT_MAX_HISTORY_AGE_DAYS = 45  # Loại bỏ video quá 45 ngày so với video mới nhất
 
 _TIMEZONE_OFFSETS = {
@@ -69,6 +71,8 @@ class PollingWindow:
     sample_count: int = 0
     confidence: float = 1.0
     miss_count: int = 0
+    margin_minutes: int = WINDOW_MARGIN_MINUTES
+    spread_p90_minutes: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -88,7 +92,43 @@ class PollingWindow:
             sample_count=int(data.get("sample_count") or 0),
             confidence=float(data.get("confidence") or 1.0),
             miss_count=int(data.get("miss_count") or 0),
+            margin_minutes=int(data.get("margin_minutes") if data.get("margin_minutes") is not None else WINDOW_MARGIN_MINUTES),
+            spread_p90_minutes=float(data.get("spread_p90_minutes") or 0.0),
         )
+
+
+def _circular_mean_minutes(minutes: List[float]) -> float:
+    if not minutes:
+        return 0.0
+    s = sum(math.sin(2.0 * math.pi * m / 1440.0) for m in minutes)
+    c = sum(math.cos(2.0 * math.pi * m / 1440.0) for m in minutes)
+    ang = math.atan2(s, c)
+    if ang < 0.0:
+        ang += 2.0 * math.pi
+    return (ang * 1440.0 / (2.0 * math.pi)) % 1440.0
+
+
+def _circular_distance_minutes(a: float, b: float) -> float:
+    diff = abs(a - b) % 1440.0
+    return min(diff, 1440.0 - diff)
+
+
+def _percentile(values: List[float], q: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = (len(ordered) - 1) * q
+    lo = math.floor(idx)
+    hi = math.ceil(idx)
+    if lo == hi:
+        return float(ordered[int(idx)])
+    return float(ordered[lo] * (hi - idx) + ordered[hi] * (idx - lo))
+
+
+def compute_dynamic_window_margin(std_dev_minutes: float, p90_minutes: float) -> int:
+    """Tính biên độ hẹn lịch động ±X phút, chốt sàn ±3p và trần ±15p."""
+    spread = max(float(p90_minutes or 0.0), 2.0 * float(std_dev_minutes or 0.0)) + 2.0
+    return int(max(MIN_WINDOW_MARGIN_MINUTES, min(MAX_WINDOW_MARGIN_MINUTES, math.ceil(spread))))
 
 
 def _time_str_to_minutes(t_str: str) -> int:
@@ -194,31 +234,50 @@ class ScheduleLearner:
                 "confidence_score": 0.0,
                 "predicted_windows": [],
                 "analyzed_count": 0,
+                "day_gap_median_hours": None,
+                "day_gap_std_hours": None,
             }
 
-        # Đổi thành phút trong ngày [0..1440]
-        entries = [(dt.hour * 60 + dt.minute, dt.weekday(), dt) for dt in valid_dts]
+        valid_dts_desc = sorted(valid_dts, reverse=True)
+        gaps_h = [
+            (valid_dts_desc[i] - valid_dts_desc[i + 1]).total_seconds() / 3600.0
+            for i in range(len(valid_dts_desc) - 1)
+            if (valid_dts_desc[i] - valid_dts_desc[i + 1]).total_seconds() > 0
+        ]
+        gap_median_h = round(_percentile(gaps_h, 0.5), 1) if gaps_h else None
+        gap_std_h = None
+        if gaps_h:
+            g_mean = sum(gaps_h) / len(gaps_h)
+            gap_std_h = round(math.sqrt(sum((g - g_mean) ** 2 for g in gaps_h) / len(gaps_h)), 1)
+
+        # Đổi thành phút thực trong ngày [0..1440) giữ độ chính xác giây
+        entries = [(dt.hour * 60 + dt.minute + dt.second / 60.0, dt.weekday(), dt) for dt in valid_dts]
         entries.sort(key=lambda x: x[0])
 
-        # Gom cụm 1D (Greedy clustering theo khoảng cách phút)
-        clusters: List[List[Tuple[int, int, datetime]]] = []
+        # Gom cụm vòng tròn (Circular 1D clustering) xử lý chính xác qua nửa đêm (23:55 <-> 00:05)
+        clusters: List[List[Tuple[float, int, datetime]]] = []
         for item in entries:
             minute = item[0]
-            assigned = False
+            best_c = None
+            best_diff = float("inf")
             for c in clusters:
-                # Kiểm tra khoảng cách với điểm trung bình của cụm
-                c_mean = sum(x[0] for x in c) / len(c)
-                diff = abs(minute - c_mean)
-                # Xử lý vòng quanh nửa đêm (0h vs 24h)
-                diff = min(diff, 1440 - diff)
-                if diff <= cluster_tolerance_minutes:
-                    c.append(item)
-                    assigned = True
-                    break
-            if not assigned:
+                c_mean = _circular_mean_minutes([x[0] for x in c])
+                diff = _circular_distance_minutes(minute, c_mean)
+                if diff <= cluster_tolerance_minutes and diff < best_diff:
+                    best_diff = diff
+                    best_c = c
+            if best_c is not None:
+                best_c.append(item)
+            else:
                 clusters.append([item])
 
-        # Lọc cụm đạt kích thước tối thiểu
+        if len(clusters) > 1:
+            m_first = _circular_mean_minutes([x[0] for x in clusters[0]])
+            m_last = _circular_mean_minutes([x[0] for x in clusters[-1]])
+            if _circular_distance_minutes(m_first, m_last) <= cluster_tolerance_minutes:
+                clusters[0].extend(clusters.pop())
+
+        # Lọc cụm đạt kích thước tối thiểu & tính biên độ động ±[3..15] phút
         predicted_windows: List[PollingWindow] = []
         total_samples = len(valid_dts)
 
@@ -227,11 +286,11 @@ class ScheduleLearner:
                 continue
 
             c_minutes = [x[0] for x in cluster]
-            mean_minute = sum(c_minutes) / len(c_minutes)
-
-            # Tính độ lệch chuẩn
-            variance = sum((m - mean_minute) ** 2 for m in c_minutes) / len(c_minutes)
-            std_dev = math.sqrt(variance)
+            mean_minute = _circular_mean_minutes(c_minutes)
+            dists = [_circular_distance_minutes(m, mean_minute) for m in c_minutes]
+            std_dev = math.sqrt(sum(d * d for d in dists) / len(dists))
+            p90_min = _percentile(dists, 0.90)
+            margin_min = compute_dynamic_window_margin(std_dev, p90_min)
 
             # Các thứ trong tuần xuất hiện
             weekdays = sorted(list({x[1] for x in cluster}))
@@ -239,13 +298,15 @@ class ScheduleLearner:
             if len(weekdays) >= 4:
                 weekdays = [0, 1, 2, 3, 4, 5, 6]
 
-            expected_time_str = _minutes_to_time_str(int(round(mean_minute)))
-            start_min = (int(round(mean_minute)) - WINDOW_MARGIN_MINUTES) % 1440
-            end_min = (int(round(mean_minute)) + WINDOW_MARGIN_MINUTES) % 1440
+            center_int = int(round(mean_minute)) % 1440
+            expected_time_str = _minutes_to_time_str(center_int)
+            start_min = (center_int - margin_min) % 1440
+            end_min = (center_int + margin_min) % 1440
 
-            sample_ratio = len(cluster) / total_samples
-            # Độ tin cậy cao nếu mẫu nhiều và độ lệch chuẩn thấp
-            confidence = min(1.0, (sample_ratio * 1.5) * max(0.5, 1.0 - (std_dev / 60.0)))
+            # Điểm tin cậy theo độ chặt chẽ của khung giờ (slot tightness) & số mẫu
+            tightness = max(0.30, 1.0 - (std_dev / 45.0))
+            sample_factor = min(1.0, len(cluster) / 5.0)
+            confidence = min(1.0, tightness * (0.6 + 0.4 * sample_factor))
 
             pw = PollingWindow(
                 id=f"pred_{expected_time_str.replace(':', '')}_{idx}",
@@ -259,10 +320,15 @@ class ScheduleLearner:
                 std_dev_minutes=round(std_dev, 1),
                 sample_count=len(cluster),
                 confidence=round(confidence, 2),
+                margin_minutes=margin_min,
+                spread_p90_minutes=round(p90_min, 1),
             )
             predicted_windows.append(pw)
 
-        # Tính tổng điểm tin cậy
+        predicted_windows.sort(key=lambda w: (-w.sample_count, w.expected_time))
+
+        # Điểm tin cậy tổng thể = tỷ lệ video nằm trong các cụm × độ chặt trung bình của cụm
+        explained_samples = sum(w.sample_count for w in predicted_windows)
         overall_confidence = (
             sum(w.confidence * w.sample_count for w in predicted_windows) / total_samples
             if total_samples > 0 and predicted_windows
@@ -274,6 +340,9 @@ class ScheduleLearner:
             "confidence_score": round(min(1.0, overall_confidence), 2),
             "predicted_windows": [w.to_dict() for w in predicted_windows],
             "analyzed_count": total_samples,
+            "explained_ratio": round(explained_samples / total_samples, 2) if total_samples > 0 else 0.0,
+            "day_gap_median_hours": gap_median_h,
+            "day_gap_std_hours": gap_std_h,
             "last_analyzed_at": datetime.now(self.tz).isoformat(),
         }
 

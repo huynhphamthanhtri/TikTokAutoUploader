@@ -27,6 +27,8 @@ from .key_manager import ApiKeyManager
 from .polling_settings import normalize_settings
 from .schedule_learner import (
     DEFAULT_TIMEZONE,
+    MAX_WINDOW_MARGIN_MINUTES,
+    MIN_WINDOW_MARGIN_MINUTES,
     PollingWindow,
     ScheduleLearner,
     resolve_timezone,
@@ -35,7 +37,7 @@ from .schedule_learner import (
 logger = logging.getLogger(__name__)
 
 SAFETY_NET_INTERVAL_SECONDS = 60  # 1 phút quét thưa khi ngoài khung giờ
-MICRO_POLL_INTERVAL_SECONDS = 1.0  # 1 giây/lần khi trong khung giờ dự đoán
+MICRO_POLL_INTERVAL_SECONDS = 0.5  # 0.5 giây/lần (2 req/s) khi trong khung giờ dự đoán
 RELEARN_INTERVAL_SECONDS = 86400  # 1 ngày = 86,400s (1 unit/kênh/ngày)
 MAX_CONSECUTIVE_WINDOW_MISSES = 3  # Tự loại bỏ khung giờ LEARNED nếu miss 3 lần liên tiếp
 RELEARN_STAGGER_DELAY_SECONDS = 10.0  # Giãn cách 10s giữa các kênh
@@ -45,8 +47,8 @@ YOUTUBE_ATOM_FEED_URL = "https://www.youtube.com/xml/feeds/videos.xml?channel_id
 YOUTUBE_RSS_CONTENT_URL = "https://www.youtube.com/feeds/videos.xml?channel_id={}"
 YOUTUBE_PLAYLIST_ITEMS_REST_URL = "https://www.googleapis.com/youtube/v3/playlistItems"
 YOUTUBE_ACTIVITIES_REST_URL = "https://www.googleapis.com/youtube/v3/activities"
-HOT_POLL_DEFAULT_INTERVAL_SECONDS = 1.0
-HOT_POLL_MIN_INTERVAL_SECONDS = 0.5
+HOT_POLL_DEFAULT_INTERVAL_SECONDS = 0.5  # 0.5 giây/lần (2 req/s)
+HOT_POLL_MIN_INTERVAL_SECONDS = 0.1  # Sàn an toàn thấp, không chặn cấu hình > 2 req/s
 API_UNITS_PER_KEY_DAY = 10000
 
 
@@ -82,7 +84,7 @@ def _channel_to_uploads_playlist(channel_id: str) -> str:
 class PredictiveScheduler:
     """Bộ điều phối 2 tầng cho YouTube Monitor."""
 
-    BAD_PLAYLIST_COOLDOWN_SECONDS = 3600.0
+    BAD_PLAYLIST_COOLDOWN_SECONDS = 300.0  # 5 phút thay vì 60 phút để tránh khóa kênh lâu khi lỗi 404 tạm thời
 
     def __init__(
         self,
@@ -108,6 +110,8 @@ class PredictiveScheduler:
         self._runtime_status = {}
         self._hub_ping_thread: Optional[threading.Thread] = None
         self._hub_ping_lock = threading.Lock()
+        self._relearn_thread: Optional[threading.Thread] = None
+        self._relearn_lock = threading.Lock()
 
         self._wake_event = threading.Event()
         self._fast_track_channels: Set[str] = set()
@@ -145,6 +149,21 @@ class PredictiveScheduler:
         meta = self.channels_store.get_meta(channel_id) or {}
         local = dt.astimezone(resolve_timezone(meta.get("timezone") or DEFAULT_TIMEZONE))
         cfg = self.settings()
+        learned_raw = ((meta.get("schedule_learned") or {}).get("predicted_windows") or [])
+        manual_offset = sum(1 for mw in (meta.get("manual_windows") or []) if isinstance(mw, dict))
+        explicit_margins: Dict[str, int] = {}
+        for r_idx, raw_w in enumerate(learned_raw):
+            if isinstance(raw_w, dict) and raw_w.get("margin_minutes") is not None:
+                try:
+                    m_val = int(raw_w["margin_minutes"])
+                    if m_val > 0:
+                        key_id = str(raw_w.get("id") or str(manual_offset + r_idx))
+                        explicit_margins[key_id] = max(
+                            MIN_WINDOW_MARGIN_MINUTES,
+                            min(MAX_WINDOW_MARGIN_MINUTES, m_val),
+                        )
+                except (TypeError, ValueError):
+                    pass
         found = {}
         for index, window in enumerate(self.get_channel_active_windows(meta)):
             if not window.enabled:
@@ -152,11 +171,18 @@ class PredictiveScheduler:
             learned = bool(window.expected_time and window.source == "LEARNED")
             anchor_time = window.expected_time if learned else window.start_time
             h, m = map(int, anchor_time.split(":"))
-            # Find candidate anchor dates using the actual configured span.
-            before = timedelta(minutes=cfg["window_before_minutes"]) if learned else timedelta(0)
+            # Ưu tiên margin_minutes động (3–15p) khi khung giờ đã được học kèm biên độ động.
             if learned:
-                after = timedelta(minutes=cfg["window_after_minutes"])
+                w_key = str(window.id or str(index))
+                eff_margin = explicit_margins.get(w_key)
+                if eff_margin is not None:
+                    before = timedelta(minutes=eff_margin)
+                    after = timedelta(minutes=eff_margin)
+                else:
+                    before = timedelta(minutes=cfg["window_before_minutes"])
+                    after = timedelta(minutes=cfg["window_after_minutes"])
             else:
+                before = timedelta(0)
                 eh, em = map(int, window.end_time.split(":"))
                 after = timedelta(minutes=(eh * 60 + em - h * 60 - m) % 1440)
             first = (local - after).date()
@@ -330,6 +356,24 @@ class PredictiveScheduler:
 
         return active_cids
 
+    def get_upcoming_or_active_channel_ids(
+        self,
+        lookahead_seconds: float = 120.0,
+        dt: Optional[datetime] = None,
+    ) -> List[str]:
+        """Trả các kênh đang trong khung quét hoặc sắp mở khung trong vòng ``lookahead_seconds``."""
+        dt = dt or self.clock()
+        probe_future = dt + timedelta(seconds=max(0.0, float(lookahead_seconds)))
+        out: List[str] = []
+        for cid, meta in self.channels_store.all_items().items():
+            if not meta.get("active", True):
+                continue
+            if self.current_windows(cid, dt) and not self._window_completed(cid, dt):
+                out.append(cid)
+            elif lookahead_seconds > 0 and self.current_windows(cid, probe_future):
+                out.append(cid)
+        return out
+
     def _use_mocked_google_client(self) -> bool:
         """Preserve compatibility with unit tests that mock key_manager client methods."""
         get_client = getattr(self.key_manager, "get_youtube_client", None)
@@ -374,22 +418,11 @@ class PredictiveScheduler:
         return API_UNITS_PER_KEY_DAY
 
     def _effective_hot_interval(self, base_interval: float) -> Optional[float]:
-        """Điều tiết chu kỳ Tier 1 HOT theo % quota đã dùng trong ngày."""
-        base = max(HOT_POLL_MIN_INTERVAL_SECONDS, float(base_interval or HOT_POLL_DEFAULT_INTERVAL_SECONDS))
-        budget = max(1, self._daily_quota_budget())
-        ratio = self._get_daily_units_used() / budget
-        if ratio >= 0.95:
-            now_ts = time.time()
-            with self._lock:
-                if now_ts - self._budget_log_ts >= 60.0:
-                    self._budget_log_ts = now_ts
-                    logger.warning(f"[BudgetGuard] Quota ngày đạt {ratio * 100:.1f}% -> tạm dừng Tier 1 HOT poll, chỉ giữ WebSub.")
-            return None
-        if ratio >= 0.85:
-            return max(base, 3.0)
-        if ratio >= 0.70:
-            return max(base, 1.5)
-        return base
+        """Trả về đúng chu kỳ đã cấu hình (đã gỡ BudgetGuard tự hãm 70/85/95%).
+
+        Chỉ dừng khi ApiKeyManager không còn key ACTIVE nào sau phản hồi lỗi thật từ Google.
+        """
+        return max(HOT_POLL_MIN_INTERVAL_SECONDS, float(base_interval or HOT_POLL_DEFAULT_INTERVAL_SECONDS))
 
     def _get_hot_channel_ids(self) -> List[str]:
         """Lấy danh sách kênh Tier 1 HOT từ config kênh (hot_poll/priority=hot) hoặc env YOUTUBE_HOT_CHANNELS."""
@@ -466,10 +499,11 @@ class PredictiveScheduler:
                 raw_items = (r.json() or {}).get("items") or []
                 norm_items = []
                 for it in raw_items:
-                    vid = (((it.get("contentDetails") or {}).get("upload") or {}).get("videoId"))
+                    cd = it.get("contentDetails") or {}
+                    vid = ((cd.get("upload") or {}).get("videoId")) or cd.get("videoId")
                     if not vid:
                         continue
-                    pub = (it.get("snippet") or {}).get("publishedAt") or ""
+                    pub = cd.get("videoPublishedAt") or (it.get("snippet") or {}).get("publishedAt") or ""
                     norm_items.append({
                         "snippet": {"publishedAt": pub},
                         "contentDetails": {"videoId": vid, "videoPublishedAt": pub},
@@ -550,7 +584,8 @@ class PredictiveScheduler:
         if callable(status_fn):
             try:
                 statuses = status_fn()
-                return any(str(s.get("status") or "").upper() == "ACTIVE" for s in (statuses or []))
+                if isinstance(statuses, (list, tuple)):
+                    return any(str(s.get("status") or "").upper() == "ACTIVE" for s in statuses)
             except Exception:
                 return True
         return self._use_mocked_google_client()
@@ -591,7 +626,7 @@ class PredictiveScheduler:
         uploads_id = meta.get("uploads_playlist_id") or _channel_to_uploads_playlist(channel_id)
         detected_count = 0
         now_iso = self.clock().isoformat()
-        use_activities = bool(prefer_activities or source == "API_HOT_POLL")
+        use_activities = bool(prefer_activities or source in ("API_HOT_POLL", "API_PREDICTIVE"))
 
         try:
             if self._use_mocked_google_client():
@@ -791,18 +826,44 @@ class PredictiveScheduler:
         learned_payload = dict(analysis)
         learned_payload["history"] = history
         learned_payload["predicted_windows"] = [w.to_dict() for w in final_windows if w.source == "LEARNED"]
-        learned_payload["last_analyzed_at"] = self.clock().isoformat()
+        now_dt = self.clock()
+        learned_payload["last_analyzed_at"] = now_dt.isoformat()
+        learned_payload["last_daily_eval_date"] = now_dt.astimezone(resolve_timezone(channel_tz)).strftime("%Y-%m-%d")
 
         self.channels_store.update_meta(channel_id, schedule_learned=learned_payload)
         logger.info(
-            f"[Learner] Đã tự động tính lại lịch định kỳ cho kênh {channel_id}: "
+            f"[Learner] Đã tự động tính lại lịch ngày {learned_payload['last_daily_eval_date']} cho kênh {channel_id}: "
             f"{len(learned_payload['predicted_windows'])} khung giờ mới "
             f"(tin cậy: {learned_payload.get('confidence_score')})"
         )
         return True
 
+    def _channel_needs_daily_eval(self, meta: Dict[str, Any], now_dt: datetime) -> bool:
+        """Trả True nếu kênh chưa được đánh giá trong ngày lịch hôm nay (hoặc mới qua 00:00)."""
+        learned = meta.get("schedule_learned") or {}
+        tz = resolve_timezone(meta.get("timezone") or DEFAULT_TIMEZONE)
+        today_str = now_dt.astimezone(tz).strftime("%Y-%m-%d")
+        last_eval_date = str(learned.get("last_daily_eval_date") or "").strip()
+        if last_eval_date:
+            return last_eval_date != today_str
+        last_iso = learned.get("last_analyzed_at")
+        if not last_iso:
+            return True
+        try:
+            last_clean = str(last_iso).replace("Z", "+00:00")
+            last_dt = datetime.fromisoformat(last_clean)
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=timezone.utc)
+            if last_dt.astimezone(tz).strftime("%Y-%m-%d") != today_str:
+                return True
+            if (now_dt - last_dt).total_seconds() >= RELEARN_INTERVAL_SECONDS:
+                return True
+        except Exception:
+            return True
+        return False
+
     def _check_and_run_periodic_relearn(self) -> None:
-        """Kiểm tra và thực hiện tính lại lịch định kỳ 3 ngày cho kênh active."""
+        """Đánh giá lại lịch hẹn động mỗi ngày (lần đầu mở tool trong ngày hoặc qua ngày mới)."""
         if not self._has_usable_api_key():
             self._log_no_key_throttled("RELEARN")
             return
@@ -813,31 +874,18 @@ class PredictiveScheduler:
             if not meta.get("active", True):
                 continue
 
-            # Kiểm tra ưu tiên: nếu có kênh cần micro-poll ngay -> nhường quyền
-            if self.get_active_channels_now(now_dt):
+            # Kiểm tra ưu tiên: nếu có kênh HOT hoặc kênh trong khung micro-poll -> nhường quyền ngay
+            if self._get_hot_channel_ids() or self.get_active_channels_now(now_dt):
                 break
 
-            learned = meta.get("schedule_learned") or {}
-            last_iso = learned.get("last_analyzed_at")
-            needs_relearn = False
-            if not last_iso:
-                needs_relearn = True
-            else:
-                try:
-                    last_clean = last_iso.replace("Z", "+00:00")
-                    last_dt = datetime.fromisoformat(last_clean)
-                    if last_dt.tzinfo is None:
-                        last_dt = last_dt.replace(tzinfo=timezone.utc)
-                    if (now_dt - last_dt).total_seconds() >= RELEARN_INTERVAL_SECONDS:
-                        needs_relearn = True
-                except Exception:
-                    needs_relearn = True
-
-            if needs_relearn:
+            if self._channel_needs_daily_eval(meta, now_dt):
+                learned = dict(meta.get("schedule_learned") or {})
                 success = self.reanalyze_channel_schedule(cid)
                 if not success:
-                    # Ghi nhận last_analyzed_at = now_dt để tránh retry dồn dập khi API lỗi
+                    # Ghi nhận mốc ngày hiện tại để tránh retry dồn dập khi API lỗi/404
+                    tz = resolve_timezone(meta.get("timezone") or DEFAULT_TIMEZONE)
                     learned["last_analyzed_at"] = now_dt.isoformat()
+                    learned["last_daily_eval_date"] = now_dt.astimezone(tz).strftime("%Y-%m-%d")
                     self.channels_store.update_meta(cid, schedule_learned=learned)
 
                 # Nghỉ giãn cách (stagger delay) có kiểm tra stop_event
@@ -845,6 +893,19 @@ class PredictiveScheduler:
                     break
                 # Chỉ xử lý 1 kênh mỗi lượt để không làm chậm vòng lặp chính
                 break
+
+    def _trigger_daily_relearn_async(self) -> bool:
+        """Chạy đánh giá lại lịch hàng ngày trên thread nền, tuyệt đối không chặn vòng lặp polling."""
+        with self._relearn_lock:
+            if self._relearn_thread and self._relearn_thread.is_alive():
+                return False
+            self._relearn_thread = threading.Thread(
+                target=self._check_and_run_periodic_relearn,
+                name="yt-daily-relearn",
+                daemon=True,
+            )
+            self._relearn_thread.start()
+            return True
 
     def ping_all_active_hubs(self) -> int:
         """Gửi publish ping song song tới Google Hub cho toàn bộ các kênh active."""
@@ -876,7 +937,7 @@ class PredictiveScheduler:
         - Tier 1 WINDOW (cửa sổ dự đoán): micro-poll song song qua `playlistItems.list` / `activities.list`.
         - Tier 2 WARM (ngoài cửa sổ): WebSub + Safety Net định kỳ.
         """
-        logger.info("[Scheduler] Predictive Scheduler started (3-Tier + activities.list Budget Guard)")
+        logger.info("[Scheduler] Predictive Scheduler started (3-Tier + activities.list Full-Speed)")
         last_hub_pulse_at = 0.0
         while not self.stop_event.is_set():
             now = time.time()
@@ -891,45 +952,57 @@ class PredictiveScheduler:
 
             if hot_cids and hot_interval is not None:
                 t_hot0 = time.monotonic()
-                if len(hot_cids) == 1:
-                    self.poll_channel_via_api(hot_cids[0], source="API_HOT_POLL", max_results=1, prefer_activities=True)
-                else:
-                    with ThreadPoolExecutor(max_workers=min(12, len(hot_cids))) as executor:
-                        list(executor.map(
-                            lambda c: self.poll_channel_via_api(c, source="API_HOT_POLL", max_results=1, prefer_activities=True) if not self.stop_event.is_set() else 0,
-                            hot_cids,
-                        ))
                 extra_cids = [c for c in active_cids if c not in hot_cids]
-                for c in extra_cids:
-                    if self.stop_event.is_set():
-                        break
-                    self.poll_channel_via_api(c, source="API_PREDICTIVE", max_results=1)
+                poll_targets = list(hot_cids) + extra_cids
+                if len(poll_targets) == 1:
+                    cid0 = poll_targets[0]
+                    src0 = "API_HOT_POLL" if cid0 in hot_cids else "API_PREDICTIVE"
+                    self.poll_channel_via_api(cid0, source=src0, max_results=1, prefer_activities=True)
+                else:
+                    with ThreadPoolExecutor(max_workers=min(64, len(poll_targets))) as executor:
+                        list(executor.map(
+                            lambda c: self.poll_channel_via_api(
+                                c,
+                                source="API_HOT_POLL" if c in hot_cids else "API_PREDICTIVE",
+                                max_results=1,
+                                prefer_activities=True,
+                            ) if not self.stop_event.is_set() else 0,
+                            poll_targets,
+                        ))
                 if now - self._last_safety_net_at >= self.safety_net_interval:
                     self.run_safety_net_check()
                 wait_s = max(0.05, hot_interval - (time.monotonic() - t_hot0))
                 self._wake_event.wait(timeout=wait_s)
                 self._wake_event.clear()
             elif active_cids:
-                # GIAI ĐOẠN 1: Micro-Polling song song trong cửa sổ dự đoán
-                if len(active_cids) == 1:
-                    self.poll_channel_via_api(active_cids[0], source="API_PREDICTIVE", max_results=1)
+                # GIAI ĐOẠN 1: Micro-Polling song song qua activities.list (~92ms RTT) + Budget Guard
+                pred_interval = self._effective_hot_interval(self.settings()["poll_interval_seconds"])
+                if pred_interval is not None:
+                    t_p0 = time.monotonic()
+                    if len(active_cids) == 1:
+                        self.poll_channel_via_api(active_cids[0], source="API_PREDICTIVE", max_results=1, prefer_activities=True)
+                    else:
+                        with ThreadPoolExecutor(max_workers=min(64, len(active_cids))) as executor:
+                            list(executor.map(
+                                lambda c: self.poll_channel_via_api(c, source="API_PREDICTIVE", max_results=1, prefer_activities=True) if not self.stop_event.is_set() else 0,
+                                active_cids,
+                            ))
+                    wait_s = max(0.05, pred_interval - (time.monotonic() - t_p0))
+                    self._wake_event.wait(timeout=wait_s)
+                    self._wake_event.clear()
                 else:
-                    with ThreadPoolExecutor(max_workers=min(16, len(active_cids))) as executor:
-                        list(executor.map(
-                            lambda c: self.poll_channel_via_api(c, source="API_PREDICTIVE", max_results=1) if not self.stop_event.is_set() else 0,
-                            active_cids,
-                        ))
-
-                # Đọc lại khoảng cách quét sau mỗi lượt.
-                self._wake_event.wait(timeout=self.settings()["poll_interval_seconds"])
-                self._wake_event.clear()
+                    # Quota >= 95%: nhường WebSub + Safety Net
+                    if now - self._last_safety_net_at >= self.safety_net_interval:
+                        self.run_safety_net_check()
+                    self._wake_event.wait(timeout=5.0)
+                    self._wake_event.clear()
             else:
                 # GIAI ĐOẠN 2: Ngoài cửa sổ dự đoán -> Safety Net
                 if now - self._last_safety_net_at >= self.safety_net_interval:
                     self.run_safety_net_check()
 
-                # GIAI ĐOẠN 3: Kiểm tra định kỳ 3 ngày tự động tính lại lịch
-                self._check_and_run_periodic_relearn()
+                # GIAI ĐOẠN 3: Đánh giá lại lịch mỗi ngày trên thread nền (không chặn vòng lặp chính)
+                self._trigger_daily_relearn_async()
 
                 # Ngủ ngắn 5 giây để kiểm tra xem đã đến giờ mở cửa sổ dự đoán tiếp theo chưa
                 self._wake_event.wait(timeout=5.0)

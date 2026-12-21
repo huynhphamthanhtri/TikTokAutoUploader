@@ -403,6 +403,7 @@ _UI_SUPPRESSED_PATTERNS = (
     "bước 1/4",
     "bước 2/4",
     "bước 3/4",
+    "bước 3+4",
     "bước 4/4",
     "bước 5/5",
     "-> đang tải phần",

@@ -106,6 +106,188 @@ class TestPredictiveScheduler(unittest.TestCase):
         self.assertEqual(len(detected_calls), 1)
         self.assertEqual(detected_calls[0], ("UC_TEST", "VID_123", "API_PREDICTIVE"))
 
+    def test_api_predictive_uses_activities_and_daily_date_rollover(self):
+        channel_meta = {
+            "active": True,
+            "timezone": "Asia/Ho_Chi_Minh",
+            "uploads_playlist_id": "UU_PRED",
+            "schedule_learned": {
+                "last_analyzed_at": "2026-12-21T16:59:00+00:00",  # 23:59 VN on 2026-12-21
+                "last_daily_eval_date": "2026-12-21",
+            },
+        }
+        store = MockChannelsStore({"UC_PRED": channel_meta})
+        key_mgr = ApiKeyManager(["K1", "K2"])
+        detected = []
+        clock_val = [datetime.fromisoformat("2026-12-21T23:59:30+07:00")]
+        sched = PredictiveScheduler(store, key_mgr, lambda c, v, p, d, s: detected.append((c, v, s)) or True, clock=lambda: clock_val[0])
+
+        # 1. API_PREDICTIVE hits /activities endpoint (same ~92ms fast path as HOT)
+        seen_urls = []
+
+        def fake_get(url, params=None, timeout=None):
+            seen_urls.append(url)
+            r = MagicMock(status_code=200)
+            r.json.return_value = {
+                "items": [{
+                    "snippet": {"publishedAt": "2026-12-21T16:59:25Z"},
+                    "contentDetails": {"upload": {"videoId": "PRED_ACT_1"}},
+                }]
+            }
+            return r
+
+        sched._api_session.get = MagicMock(side_effect=fake_get)
+        cnt = sched.poll_channel_via_api("UC_PRED", source="API_PREDICTIVE", max_results=1)
+        self.assertEqual(cnt, 1)
+        self.assertTrue(any("/activities" in u for u in seen_urls))
+        self.assertEqual(detected, [("UC_PRED", "PRED_ACT_1", "API_PREDICTIVE")])
+
+        # 2. Same calendar day (23:59 VN) -> does NOT need daily eval; after midnight (00:01 VN) -> MUST eval
+        self.assertFalse(sched._channel_needs_daily_eval(channel_meta, clock_val[0]))
+        clock_val[0] = datetime.fromisoformat("2026-12-22T00:01:00+07:00")
+        self.assertTrue(sched._channel_needs_daily_eval(channel_meta, clock_val[0]))
+
+    def test_core_uses_hot_direct_for_api_predictive(self):
+        from unittest.mock import patch
+        from youtube_monitor import core as yt_core
+
+        dispatched = []
+        enqueued = []
+
+        class FakeStore:
+            def get_meta(self, _cid):
+                return {"active": True, "profile_name": "RT 1", "seen": set()}
+
+            def should_reject_by_watermark(self, *_a):
+                return False
+
+            def update_watermark(self, *_a):
+                pass
+
+        with patch.object(yt_core, "channels_store", FakeStore()), \
+             patch.object(yt_core, "_monitor_started", True), \
+             patch.object(yt_core, "_is_hot_channel", return_value=False), \
+             patch.object(yt_core, "_try_pending", return_value=True), \
+             patch.object(yt_core, "_safe_trigger_prewarm_profile"), \
+             patch.object(yt_core, "_dispatch_hot_download_direct", side_effect=lambda *a: dispatched.append(a)), \
+             patch.object(yt_core, "_get_video_state_store") as mock_vs, \
+             patch.object(yt_core, "download_queue") as mock_q:
+            mock_vs.return_value.register_detection.return_value = (True, {})
+            mock_q.put = lambda x: enqueued.append(x)  # plain function (no assert_called)
+            ok = yt_core._register_detected_video("UC_SCHED", "VID_DIRECT_1", "", "", "API_PREDICTIVE")
+
+        self.assertTrue(ok)
+        self.assertEqual(len(dispatched), 1)
+        self.assertEqual(enqueued, [])
+
+    def test_current_windows_uses_dynamic_margin_minutes_and_lookahead(self):
+        class MemStore:
+            def __init__(self, data):
+                self._data = data
+
+            def all_items(self):
+                return self._data
+
+            def get_meta(self, cid):
+                return self._data.get(cid)
+
+            def update_meta(self, cid, **kw):
+                self._data[cid].update(kw)
+
+        store = MemStore({
+            "UC_DYN": {
+                "active": True,
+                "timezone": "Asia/Ho_Chi_Minh",
+                "schedule_learned": {
+                    "predicted_windows": [
+                        {
+                            "id": "dyn_1700",
+                            "expected_time": "17:00",
+                            "start_time": "16:57",
+                            "end_time": "17:03",
+                            "days": [0, 1, 2, 3, 4, 5, 6],
+                            "enabled": True,
+                            "source": "LEARNED",
+                            "margin_minutes": 3,
+                        }
+                    ]
+                },
+            },
+            "UC_LEGACY": {
+                "active": True,
+                "timezone": "Asia/Ho_Chi_Minh",
+                "schedule_learned": {
+                    "predicted_windows": [
+                        {
+                            "id": "leg_1700",
+                            "expected_time": "17:00",
+                            "start_time": "16:50",
+                            "end_time": "17:10",
+                            "days": [0, 1, 2, 3, 4, 5, 6],
+                            "enabled": True,
+                            "source": "LEARNED",
+                        }
+                    ]
+                },
+            },
+        })
+        settings = {"poll_interval_seconds": 0.5, "window_before_minutes": 10, "window_after_minutes": 10, "stop_after_detection": True}
+        sched = PredictiveScheduler(store, None, lambda *a: True, settings_provider=lambda: settings)
+
+        # At 16:55 VN: dynamic ±3m is CLOSED, legacy ±10m is OPEN
+        dt_1655 = datetime.fromisoformat("2026-12-22T16:55:00+07:00")
+        self.assertEqual(sched.current_windows("UC_DYN", dt_1655), {})
+        self.assertTrue(sched.current_windows("UC_LEGACY", dt_1655))
+
+        # Lookahead 120s at 16:55:00 -> 16:57:00 hits dynamic ±3m window!
+        self.assertIn("UC_DYN", sched.get_upcoming_or_active_channel_ids(lookahead_seconds=120.0, dt=dt_1655))
+        self.assertNotIn("UC_DYN", sched.get_upcoming_or_active_channel_ids(lookahead_seconds=60.0, dt=dt_1655))
+
+        # Inside 16:57–17:03: OPEN; at 17:04: CLOSED
+        dt_1658 = datetime.fromisoformat("2026-12-22T16:58:00+07:00")
+        dt_1704 = datetime.fromisoformat("2026-12-22T17:04:00+07:00")
+        self.assertTrue(sched.current_windows("UC_DYN", dt_1658))
+        self.assertEqual(sched.current_windows("UC_DYN", dt_1704), {})
+
+        # Legacy window still respects global settings override (e.g. ±3m)
+        settings["window_before_minutes"] = 3
+        settings["window_after_minutes"] = 3
+        self.assertEqual(sched.current_windows("UC_LEGACY", dt_1655), {})
+
+    def test_extract_video_id_and_fetch_publish_time(self):
+        from unittest.mock import patch
+        from youtube_monitor import core as yt_core
+
+        self.assertEqual(yt_core.extract_youtube_video_id("https://www.youtube.com/watch?v=2SKtgzKlkgU&t=5s"), "2SKtgzKlkgU")
+        self.assertEqual(yt_core.extract_youtube_video_id("https://youtube.com/shorts/2SKtgzKlkgU?feature=share"), "2SKtgzKlkgU")
+        self.assertEqual(yt_core.extract_youtube_video_id("https://youtu.be/2SKtgzKlkgU"), "2SKtgzKlkgU")
+        self.assertEqual(yt_core.extract_youtube_video_id("2SKtgzKlkgU"), "2SKtgzKlkgU")
+        self.assertEqual(yt_core.extract_youtube_video_id("https://example.com/not-a-video"), "")
+
+        fake_resp = {
+            "items": [{
+                "id": "2SKtgzKlkgU",
+                "snippet": {
+                    "title": "Test Video",
+                    "channelId": "UC_TEST",
+                    "channelTitle": "Test Channel",
+                    "publishedAt": "2026-12-21T19:18:08Z",
+                    "liveBroadcastContent": "none",
+                },
+                "contentDetails": {"duration": "PT46S"},
+                "status": {"privacyStatus": "public"},
+                "liveStreamingDetails": {},
+            }]
+        }
+        with patch.object(yt_core, "execute_api_request", return_value=fake_resp):
+            info = yt_core.fetch_video_publish_time("https://youtube.com/shorts/2SKtgzKlkgU")
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["video_id"], "2SKtgzKlkgU")
+        self.assertEqual(info["published_at_utc"], "2026-12-21T19:18:08Z")
+        self.assertEqual(info["published_at_local"], "2026-12-22 02:18:08 (UTC+7)")
+        self.assertEqual(info["duration_seconds"], 46.0)
+        self.assertEqual(info["privacy_status"], "public")
+
 
 if __name__ == "__main__":
     unittest.main()

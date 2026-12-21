@@ -93,8 +93,8 @@ class TestPredictivePollingSettings(unittest.TestCase):
 
     def test_defaults_and_estimate(self):
         self.assertEqual(normalize_settings(), DEFAULTS)
-        self.assertEqual(estimate_requests(DEFAULTS), 1200)
-        self.assertEqual(PredictiveScheduler(None, None, None).settings()["poll_interval_seconds"], 1)
+        self.assertEqual(estimate_requests(DEFAULTS), 2400)
+        self.assertEqual(PredictiveScheduler(None, None, None).settings()["poll_interval_seconds"], 0.5)
 
     def test_invalid_interval_rejected(self):
         for value in [0, -1, "abc", float("nan"), float("inf"), True, None]:
@@ -124,7 +124,7 @@ class TestPredictivePollingSettings(unittest.TestCase):
             scheduler._wake_event = MagicMock()
             scheduler._wake_event.wait.side_effect = wait
             scheduler.run_loop()
-            self.assertEqual(observed, [1, 4])
+            self.assertEqual(observed, [0.5, 4])
 
     def test_invalid_boundaries(self):
         for field in ["window_before_minutes", "window_after_minutes"]:
@@ -135,7 +135,7 @@ class TestPredictivePollingSettings(unittest.TestCase):
 
     def test_partial_legacy_defaults_preserve_unknown_fields(self):
         settings = normalize_settings({"window_before_minutes": 2, "future_option": "keep"})
-        self.assertEqual(settings["poll_interval_seconds"], 1)
+        self.assertEqual(settings["poll_interval_seconds"], 0.5)
         self.assertEqual(settings["window_after_minutes"], 10)
         self.assertEqual(settings["future_option"], "keep")
 

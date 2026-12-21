@@ -268,7 +268,10 @@ class TestFastPathCoordinatorIntegration(unittest.TestCase):
             pass
         import watchdog_service as ws
         with ws._DELIVERY_REGISTRY_LOCK:
+            reg = ws._GLOBAL_DELIVERY_REGISTRY
             ws._GLOBAL_DELIVERY_REGISTRY = None
+        if reg is not None and hasattr(reg, "flush"):
+            reg.flush()
         self.tmp.cleanup()
 
     def _start_profile(self, gen=None):
@@ -473,7 +476,10 @@ class TestStartupReconcileCutoff(unittest.TestCase):
             pass
         import watchdog_service as ws
         with ws._DELIVERY_REGISTRY_LOCK:
+            reg = ws._GLOBAL_DELIVERY_REGISTRY
             ws._GLOBAL_DELIVERY_REGISTRY = None
+        if reg is not None and hasattr(reg, "flush"):
+            reg.flush()
         self.tmp.cleanup()
 
     def _start(self, watch_started_at):
@@ -647,7 +653,10 @@ class TestAccountBlockStopsQueue(unittest.TestCase):
             pass
         import watchdog_service as ws
         with ws._DELIVERY_REGISTRY_LOCK:
+            reg = ws._GLOBAL_DELIVERY_REGISTRY
             ws._GLOBAL_DELIVERY_REGISTRY = None
+        if reg is not None and hasattr(reg, "flush"):
+            reg.flush()
         self.tmp.cleanup()
 
     def _enqueue(self, name):

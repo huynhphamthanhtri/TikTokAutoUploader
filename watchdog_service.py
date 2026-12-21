@@ -159,6 +159,8 @@ class DeliveryRegistry:
 
     def __init__(self, ledger_path: Optional[Path] = None, save_on_mutation: bool = True):
         self._lock = threading.RLock()
+        self._save_lock = threading.Lock()
+        self._save_seq = 0
         self._records: Dict[str, DeliveryRecord] = {}
         self._path_index: Dict[str, str] = {}
         self._ledger_path = Path(ledger_path) if ledger_path else None
@@ -195,7 +197,33 @@ class DeliveryRegistry:
             self._records[rec.delivery_id] = rec
             self._path_index[rec.canonical_path] = rec.delivery_id
 
-    def save(self) -> bool:
+    def _write_disk_snapshot(self, target_path: Path, raw_txt: str, my_seq: int) -> None:
+        with self._save_lock:
+            if my_seq < self._save_seq:
+                return  # A newer snapshot is already queued/written
+            try:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target_path.with_suffix(".tmp")
+                tmp.write_text(raw_txt, encoding="utf-8")
+                if target_path.exists():
+                    try:
+                        bak = Path(str(target_path) + ".bak")
+                        if bak.exists():
+                            bak.unlink(missing_ok=True)
+                        os.replace(target_path, bak)
+                    except OSError:
+                        pass
+                os.replace(tmp, target_path)
+            except Exception:
+                pass
+
+    def flush(self, timeout: float = 2.0) -> None:
+        """Wait briefly for any in-flight async ledger save thread to finish."""
+        t = getattr(self, "_save_thread", None)
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+
+    def save(self, async_write: bool = False) -> bool:
         """Atomically persist the ledger. No-op when not configured."""
         if self._ledger_path is None or not self._save_on_mutation:
             return True
@@ -205,18 +233,23 @@ class DeliveryRegistry:
                 "version": 1,
                 "records": [r.as_dict() for r in self._records.values()],
             }
-            self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._ledger_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-            if self._ledger_path.exists():
-                try:
-                    bak = Path(str(self._ledger_path) + ".bak")
-                    if bak.exists():
-                        bak.unlink(missing_ok=True)
-                    os.replace(self._ledger_path, bak)
-                except OSError:
-                    pass
-            os.replace(tmp, self._ledger_path)
+            raw_txt = json.dumps(payload, ensure_ascii=False, indent=1)
+            target_path = self._ledger_path
+
+            with self._lock:
+                self._save_seq += 1
+                my_seq = self._save_seq
+
+            if async_write and os.environ.get("FAST_ASYNC_LEDGER", "1") != "0":
+                t = threading.Thread(
+                    target=self._write_disk_snapshot,
+                    args=(target_path, raw_txt, my_seq),
+                    daemon=True,
+                )
+                self._save_thread = t
+                t.start()
+                return True
+            self._write_disk_snapshot(target_path, raw_txt, my_seq)
             return True
         except Exception:
             return False
@@ -481,7 +514,7 @@ class DeliveryRegistry:
             )
             self._records[did] = rec
             self._path_index[c] = did
-            self.save()
+            self.save(async_write=True)
             return True, rec, "claimed"
 
     def _transition_unlocked(self, rec: DeliveryRecord, new_state: DeliveryState) -> bool:
@@ -505,7 +538,7 @@ class DeliveryRegistry:
             if error_detail is not None:
                 rec.error_detail = error_detail
             rec.updated_at = time.time()
-            self.save()
+            self.save(async_write=(new_state in (DeliveryState.ENQUEUED, DeliveryState.PROCESSING)))
             return True
 
     def release_delivery(self, path: str | Path, error_code: Optional[str] = None,

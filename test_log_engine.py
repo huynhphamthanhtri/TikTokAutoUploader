@@ -123,6 +123,8 @@ class TestConciseUiAndDebugLog(unittest.TestCase):
             "[RT 1] Bước 1/4 (API): Xác thực quyền tải lên VOD...",
             "[RT 1] Bước 2/4 (API): Dùng phiên VOD đã khởi tạo sẵn (Vid: v123)",
             "[RT 1] Bước 3/4 (API): Tải 3 phần video (13.0 MB)",
+            "[RT 1] Bước 3+4 (1-Shot): Upload & ghép mảnh hoàn tất (Vid: v123, 480x854, 61.324s)",
+            "[RT 1] Bước 3+4 (1-Shot): Vé chính quá 1.27s -> bắn vé dự phòng (tos16)...",
             "[RT 1]   -> Đang tải phần 1/3 (4.3 MB)...",
             "[RT 1]   -> Ký số thành công (X-Bogus & X-Gnarly đã sẵn sàng)",
             "[RT 1] Bước 5/5 (API): ĐÃ ĐĂNG THÀNH CÔNG! Link: https://www.tiktok.com/video/123",

@@ -1174,6 +1174,50 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
 
 
+        # Video Publish Time Checker Row (quick lookup by YouTube link/ID)
+        ctk.CTkLabel(
+            card_cfg,
+            text="🕒 Kiểm tra giờ publish video YouTube:",
+            font=UIThemeTokens.FONT_SUBTITLE,
+            text_color=UIThemeTokens.TEXT_MUTED,
+        ).pack(anchor="w", padx=10, pady=(4, 2))
+
+        pub_check_row = ctk.CTkFrame(card_cfg, fg_color="transparent")
+        pub_check_row.pack(fill="x", padx=10, pady=(0, 3))
+
+        self.pub_check_url_var = ctk.StringVar(value="")
+        self.pub_check_entry = ctk.CTkEntry(
+            pub_check_row,
+            textvariable=self.pub_check_url_var,
+            placeholder_text="Dán link video / Shorts / Video ID...",
+            height=28,
+            font=UIThemeTokens.FONT_BODY,
+        )
+        self.pub_check_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.pub_check_entry.bind("<Return>", lambda _e: self._check_video_publish_time())
+
+        self.btn_check_pub_time = ctk.CTkButton(
+            pub_check_row,
+            text="Check giờ",
+            font=UIThemeTokens.FONT_BUTTON,
+            width=76,
+            height=28,
+            command=self._check_video_publish_time,
+        )
+        self.btn_check_pub_time.pack(side="right")
+
+        self.pub_check_result_var = ctk.StringVar(value="")
+        self.lbl_pub_check_result = ctk.CTkLabel(
+            card_cfg,
+            textvariable=self.pub_check_result_var,
+            font=UIThemeTokens.FONT_BADGE,
+            text_color=UIThemeTokens.TEXT_PRIMARY,
+            anchor="w",
+            justify="left",
+            wraplength=290,
+        )
+        self.lbl_pub_check_result.pack(fill="x", padx=10, pady=(0, 6))
+
         # Diagnostics & Status Badges
 
         diag_frame = ctk.CTkFrame(card_cfg, corner_radius=6, fg_color=UIThemeTokens.BG_HOVER)
@@ -3363,6 +3407,71 @@ class YouTubeMonitorView(ctk.CTkFrame):
         threading.Thread(target=run, daemon=True).start()
 
 
+
+    def _check_video_publish_time(self):
+        raw = self.pub_check_url_var.get().strip() if hasattr(self, "pub_check_url_var") else ""
+        if not raw:
+            self.pub_check_result_var.set("Vui lòng dán link video YouTube hoặc ID.")
+            return
+        self.pub_check_result_var.set("Đang kiểm tra thời gian publish...")
+        try:
+            self.btn_check_pub_time.configure(state="disabled")
+        except Exception:
+            pass
+
+        def _run():
+            try:
+                from .core import fetch_video_publish_time
+                info = fetch_video_publish_time(raw)
+            except Exception as exc:
+                info = {"ok": False, "error": str(exc)}
+
+            def _apply():
+                try:
+                    self.btn_check_pub_time.configure(state="normal")
+                except Exception:
+                    pass
+                if not info.get("ok"):
+                    err = str(info.get("error") or "Không kiểm tra được.")
+                    self.pub_check_result_var.set(f"❌ {err}")
+                    self.append_log(f"[PubCheck] {err}", error=True)
+                    return
+                lines = []
+                title = str(info.get("title") or "").strip()
+                if title:
+                    lines.append(title[:60] + ("..." if len(title) > 60 else ""))
+                pub_local = str(info.get("published_at_local") or "").strip()
+                pub_utc = str(info.get("published_at_utc") or "").strip()
+                if pub_local:
+                    lines.append(f"🕒 Publish (VN): {pub_local}")
+                if pub_utc:
+                    lines.append(f"🌐 UTC: {pub_utc}")
+                sched_local = str(info.get("scheduled_start_local") or "").strip()
+                if sched_local:
+                    lines.append(f"📅 Lịch hẹn: {sched_local}")
+                actual_local = str(info.get("actual_start_local") or "").strip()
+                if actual_local:
+                    lines.append(f"▶ Thực tế phát: {actual_local}")
+                extra = []
+                if info.get("channel_title"):
+                    extra.append(str(info["channel_title"]))
+                if info.get("privacy_status"):
+                    extra.append(str(info["privacy_status"]))
+                if info.get("duration_seconds"):
+                    extra.append(f"{float(info['duration_seconds']):.0f}s")
+                if extra:
+                    lines.append(" | ".join(extra))
+                self.pub_check_result_var.set("\n".join(lines))
+                self.append_log(
+                    f"[PubCheck] {info.get('video_id')} | Publish: {pub_local or pub_utc} | UTC: {pub_utc} | {title}"
+                )
+
+            try:
+                self.after(0, _apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def _save_max_minutes(self):
 
