@@ -4409,17 +4409,18 @@ def _profile_ui(name):
     ui.setdefault('last_error', '')
     return ui
 
+_profile_refresh_poller_started = False
+
+
 def request_profile_refresh(delay_ms=150):
-    """Coalesce table refreshes: at most one pending redraw."""
+    """Coalesce table refreshes safely without ever calling root.after() from worker threads."""
     global _profile_refresh_pending
-    if _profile_refresh_pending:
-        return
     _profile_refresh_pending = True
-    try:
-        root.after(delay_ms, _flush_profile_refresh)
-    except Exception:
-        _profile_refresh_pending = False
-        if threading.current_thread() is threading.main_thread():
+    if threading.current_thread() is threading.main_thread() and not _profile_refresh_poller_started:
+        try:
+            root.after(delay_ms, _flush_profile_refresh)
+        except Exception:
+            _profile_refresh_pending = False
             try:
                 update_profile_list()
             except Exception:
@@ -4428,11 +4429,27 @@ def request_profile_refresh(delay_ms=150):
 
 def _flush_profile_refresh():
     global _profile_refresh_pending
+    if not _profile_refresh_pending:
+        return
     _profile_refresh_pending = False
     try:
         update_profile_list()
     except Exception:
         pass
+
+
+def _poll_profile_refresh():
+    """Main-thread timer draining dirty profile refresh requests every 150ms."""
+    global _profile_refresh_poller_started
+    _profile_refresh_poller_started = True
+    if _shutting_down:
+        return
+    if _profile_refresh_pending:
+        _flush_profile_refresh()
+    try:
+        root.after(150, _poll_profile_refresh)
+    except Exception:
+        _profile_refresh_poller_started = False
 
 
 def _update_action_buttons(*_):
@@ -10865,6 +10882,7 @@ get_log_engine().initialize_ui(
     important_widget=important_log_text,
     trim_func=trim_text_widget_lines,
 )
+_poll_profile_refresh()
 
 def _start_youtube_monitor_safe():
     if os.environ.get('FROZEN_SMOKE_TEST', '').strip().lower() in ('1', 'true'):

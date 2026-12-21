@@ -1423,6 +1423,37 @@ def test_same_host_1shot_hedge_guard_and_midstream_block_hedge(tmp_path, monkeyp
     assert stats["ggc_host"] == "rr9---sn-mid.googlevideo.com"
 
 
+def test_request_profile_refresh_never_calls_root_after_from_worker_thread(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    import main
+
+    after_calls = []
+    list_calls = []
+    fake_root = SimpleNamespace(after=lambda *a, **kw: after_calls.append((a, kw)))
+    monkeypatch.setattr(main, "root", fake_root)
+    monkeypatch.setattr(main, "update_profile_list", lambda: list_calls.append(True))
+    monkeypatch.setattr(main, "_profile_refresh_pending", False)
+    monkeypatch.setattr(main, "_shutting_down", False)
+
+    # Worker thread: ONLY flips dirty flag, NEVER calls root.after()
+    t = threading.Thread(target=main.request_profile_refresh)
+    t.start()
+    t.join(timeout=5.0)
+    assert main._profile_refresh_pending is True
+    assert after_calls == []
+    assert list_calls == []
+
+    # Main thread poller drains pending refresh and re-schedules itself
+    main._poll_profile_refresh()
+    assert main._profile_refresh_pending is False
+    assert list_calls == [True]
+    assert len(after_calls) == 1
+    assert after_calls[0][0][0] == 150
+    main._profile_refresh_poller_started = False
+
+
+
 
 
 
