@@ -353,7 +353,7 @@ class TestStage3VodAndPublishSpeed(unittest.TestCase):
             self.assertEqual(crc5, ["deadbeef"])
             self.assertEqual(mock_px_5.post.call_count, 1)
 
-            # 3) 12 MB (8 - 16 MB) -> 3 chunks via Proxy HTTP/1.1 Keep-Alive
+            # 3) 12 MB <= 25 MB -> vẫn giữ 1 stream Keep-Alive qua Proxy HTTP/1.1 (tránh contention)
             up_m = TikTokVodUploader(self.cookies, proxy_cfg=self.proxy_cfg, bypass_hosts_for_chunks=True, use_session_pool=False)
             f12 = Path(tmp) / "v12.mp4"
             f12.write_bytes(b"m" * (12 * 1024 * 1024))
@@ -362,20 +362,20 @@ class TestStage3VodAndPublishSpeed(unittest.TestCase):
             with patch("tiktok_vod_uploader._get_proxy_http1_pool", return_value=mock_px_12), \
                  patch("tiktok_vod_uploader._get_direct_http_pool", new=_forbid_direct):
                 crc12 = up_m.step3_upload_chunks(apply_data, f12)
-            self.assertEqual(len(crc12), 3)
-            self.assertEqual(mock_px_12.post.call_count, 3)
+            self.assertEqual(len(crc12), 1)
+            self.assertEqual(mock_px_12.post.call_count, 1)
 
-            # 4) 20 MB (16 - 60 MB) -> 4 chunks via Proxy HTTP/1.1 Keep-Alive
+            # 4) 28 MB (> 25 MB) -> 4 chunks via Proxy HTTP/1.1 Keep-Alive (không hedge trùng lặp)
             up3 = TikTokVodUploader(self.cookies, proxy_cfg=self.proxy_cfg, bypass_hosts_for_chunks=True, use_session_pool=False)
-            f20 = Path(tmp) / "v20.mp4"
-            f20.write_bytes(b"c" * (20 * 1024 * 1024))
-            mock_px_20 = MagicMock()
-            mock_px_20.post.return_value = mock_resp
-            with patch("tiktok_vod_uploader._get_proxy_http1_pool", return_value=mock_px_20), \
+            f28 = Path(tmp) / "v28.mp4"
+            f28.write_bytes(b"c" * (28 * 1024 * 1024))
+            mock_px_28 = MagicMock()
+            mock_px_28.post.return_value = mock_resp
+            with patch("tiktok_vod_uploader._get_proxy_http1_pool", return_value=mock_px_28), \
                  patch("tiktok_vod_uploader._get_direct_http_pool", new=_forbid_direct):
-                crc20 = up3.step3_upload_chunks(apply_data, f20)
-            self.assertEqual(len(crc20), 4)
-            self.assertEqual(mock_px_20.post.call_count, 4)
+                crc28 = up3.step3_upload_chunks(apply_data, f28)
+            self.assertEqual(len(crc28), 4)
+            self.assertEqual(mock_px_28.post.call_count, 4)
 
     def test_step4_commit_reuses_proxy_h1_pool_then_proxy_session_fallback(self):
         up = TikTokVodUploader(self.cookies, proxy_cfg=self.proxy_cfg, bypass_hosts_for_chunks=False, use_session_pool=False)

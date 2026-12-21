@@ -225,14 +225,23 @@ def run_direct_upload(
                 prefetched_vids = []
         if can_presign and prefetched_vids:
             from concurrent.futures import ThreadPoolExecutor
+            from tiktok_vod_uploader import MERGED_SINGLE_SHOT_MAX_BYTES
+
+            try:
+                v_size = Path(video_path).stat().st_size
+            except OSError:
+                v_size = 0
+            # Chỉ ký trước vé dự phòng thứ 2 khi file đủ nhỏ cho 1-Shot merged POST
+            max_presign_vids = 2 if (0 < v_size <= MERGED_SINGLE_SHOT_MAX_BYTES) else 1
+            presign_targets = prefetched_vids[:max_presign_vids]
 
             presign_meta = {
                 "Width": fast_meta.get("width", 1080),
                 "Height": fast_meta.get("height", 1920),
                 "Duration": fast_meta.get("duration", 15.0),
             }
-            presign_executor = ThreadPoolExecutor(max_workers=min(2, len(prefetched_vids)))
-            for pv in prefetched_vids[:2]:
+            presign_executor = ThreadPoolExecutor(max_workers=min(2, len(presign_targets)))
+            for pv in presign_targets:
                 presign_futures[pv] = presign_executor.submit(
                     publish_client.build_signed_post_request,
                     vid=pv,
@@ -247,12 +256,14 @@ def run_direct_upload(
                     playlist_id=playlist_id,
                 )
 
+        t_vod0 = time.perf_counter()
         try:
             vod_res = vod_uploader.upload_video(video_path)
         except Exception:
             if presign_executor is not None:
                 presign_executor.shutdown(wait=False)
             raise
+        vod_wall_ms = round((time.perf_counter() - t_vod0) * 1000.0, 1)
 
         # 5. Nếu bật chế độ Dry-run (dừng trước khi Post)
         if stop_before_post:
@@ -279,7 +290,9 @@ def run_direct_upload(
         if not final_meta.get("Duration"):
             final_meta["Duration"] = fast_meta.get("duration", 15.0)
 
+        t_s50 = time.perf_counter()
         pub_res = None
+        presign_hit = False
         if presign_futures:
             try:
                 matched_fut = presign_futures.get(vod_res.vid)
@@ -290,11 +303,13 @@ def run_direct_upload(
                         signed_req.get("vid") == vod_res.vid
                         and abs(actual_dur_ms - int(signed_req.get("duration_ms") or 0)) < 1500
                     ):
+                        presign_hit = True
                         pub_res = publish_client.execute_signed_post_request(signed_req)
             except (TikTokAccountBlockedError, TikTokLoginRequiredError, TikTokPublishError):
                 raise
             except Exception as presign_err:
                 logger.debug(f"Pre-sign Bước 5 fallback sang ký lại: {presign_err}")
+                presign_hit = False
                 pub_res = None
             finally:
                 if presign_executor is not None:
@@ -316,6 +331,13 @@ def run_direct_upload(
                 server_time_ref=server_time_ref,
                 server_time_mono=server_time_mono,
             )
+        step5_ms = round((time.perf_counter() - t_s50) * 1000.0, 1)
+        xray_timings = dict(getattr(vod_res, "timings_ms", None) or {})
+        xray_timings.update({
+            "vod_wall_ms": vod_wall_ms,
+            "step5_ms": step5_ms,
+            "presign_hit": presign_hit,
+        })
 
         final_sched_time = pub_res.schedule_time if pub_res.is_scheduled else None
         msg_action = "Đã lên lịch đăng thành công lên TikTok" if pub_res.is_scheduled else "Đã đăng thành công lên TikTok"
@@ -332,6 +354,7 @@ def run_direct_upload(
                 "engine": "api_direct",
                 "is_scheduled": pub_res.is_scheduled,
                 "schedule_time": final_sched_time,
+                "timings_ms": xray_timings,
             },
         )
 

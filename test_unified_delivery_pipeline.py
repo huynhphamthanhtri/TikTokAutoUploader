@@ -309,32 +309,36 @@ class TestFastPathCoordinatorIntegration(unittest.TestCase):
         self.assertIn(reason2, ("already_in_progress", "already_claimed"))
         self.assertTrue(self.queue.empty())
 
-    def test_waiting_profile_keeps_file_then_consumes(self):
+    def test_waiting_profile_deletes_file_and_skips_recovery(self):
         video = self.root / "waiting.mp4"
         video.write_bytes(b"data")
         ok, reason = self.main.enqueue_video(self.profile, str(video), source="FAST_PATH")
         self.assertFalse(ok)
         self.assertEqual(reason, "waiting_profile")
-        rec = get_delivery_registry().get_delivery(video)
-        self.assertEqual(rec.state, DeliveryState.WAITING_PROFILE)
-        self.assertEqual(rec.profile_name, self.profile)
-        # profile starts -> startup scan adopts it
+        self.assertFalse(video.exists())
+        self.assertIsNone(get_delivery_registry().get_delivery(video))
+        # Even if an old WAITING_PROFILE record exists on disk, startup scan skips it by default
+        stale = self.root / "stale_wait.mp4"
+        stale.write_bytes(b"stale")
+        old_ts = time.time() - 3600
+        os.utime(stale, (old_ts, old_ts))
+        get_delivery_registry().mark_waiting_profile(str(stale), self.profile, source="FAST_PATH")
         self._start_profile()
+        self.main.profiles[self.profile]["watch_started_at"] = time.time()
         adopted = self.main._reconcile_startup_folder(
             self.profile, str(self.root), get_lifecycle(self.profile).generation
         )
-        self.assertEqual(adopted, 1)
-        self.assertFalse(self.queue.empty())
+        self.assertEqual(adopted, 0)
+        self.assertTrue(self.queue.empty())
 
-    def test_profile_missing_marks_waiting(self):
+    def test_profile_missing_deletes_file_without_waiting(self):
         video = self.root / "orphan.mp4"
         video.write_bytes(b"data")
         ok, reason = self.main.enqueue_video("GHOST_PROFILE", str(video), source="FAST_PATH")
         self.assertFalse(ok)
         self.assertEqual(reason, "profile_missing")
-        rec = get_delivery_registry().get_delivery(video)
-        self.assertEqual(rec.state, DeliveryState.WAITING_PROFILE)
-        self.assertEqual(rec.profile_name, "GHOST_PROFILE")
+        self.assertFalse(video.exists())
+        self.assertIsNone(get_delivery_registry().get_delivery(video))
 
     def test_complete_delivery_maps_post_uncertain_tombstone(self):
         self._start_profile()
@@ -538,15 +542,15 @@ class TestStartupReconcileCutoff(unittest.TestCase):
         self.assertEqual(rec.state, DeliveryState.ENQUEUED)
         self.assertFalse(self.queue.empty())
 
-    def test_waiting_profile_record_is_recovered_even_when_old(self):
+    def test_waiting_profile_record_is_not_recovered_by_default(self):
         self._start(watch_started_at=time.time())
         waiting = self._old_file("waiting.mp4")
         get_delivery_registry().mark_waiting_profile(str(waiting), self.profile, source="FAST_PATH")
         adopted = self.main._reconcile_startup_folder(
             self.profile, str(self.root), get_lifecycle(self.profile).generation
         )
-        self.assertEqual(adopted, 1)
-        self.assertFalse(self.queue.empty())
+        self.assertEqual(adopted, 0)
+        self.assertTrue(self.queue.empty())
 
     def test_waiting_profile_for_other_profile_is_not_recovered(self):
         self._start(watch_started_at=time.time())

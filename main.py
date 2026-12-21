@@ -471,11 +471,25 @@ def _release_video_path(video_path):
     get_delivery_registry().release_delivery(video_path)
 
 
+def _skip_and_delete_unready_video(profile_name, video_path, reason_text):
+    """Chính sách 1B: khi profile chưa chạy / không tồn tại, không giữ hàng đợi chờ và xóa luôn file."""
+    fname = Path(video_path).name
+    removed = False
+    try:
+        if video_path and os.path.isfile(video_path):
+            os.remove(video_path)
+            removed = True
+    except OSError as rm_err:
+        update_status(f"[{profile_name}] [WARN] Không xóa được file bị bỏ qua {fname}: {rm_err}")
+    action = "đã xóa file" if removed else "bỏ qua"
+    update_status(f"[{profile_name}] Bỏ qua video (không chờ đăng bù, {action}): {fname} ({reason_text})")
+
+
 def enqueue_video(profile_name, video_path, source="FAST_PATH", channel_id=None, youtube_video_id=None, title=None):
     """Single coordinator for enqueueing a video into a profile's queue.
 
     Applies at-most-once semantics per session through the unified delivery registry:
-      - profile missing / not running  -> marks WAITING_PROFILE (keeps the file)
+      - profile missing / not running  -> skip immediately & delete file (no WAITING_PROFILE queue)
       - claim is atomic; only one producer (Fast Path / Watchdog / startup scan) wins
       - generation is re-checked immediately before queue.put()
       - any pre-enqueue failure rolls the claim back so the video can be picked up later
@@ -483,15 +497,12 @@ def enqueue_video(profile_name, video_path, source="FAST_PATH", channel_id=None,
     """
     reg = get_delivery_registry()
     if profile_name not in profiles:
-        reg.mark_waiting_profile(video_path, profile_name, source=source,
-                                 channel_id=channel_id, youtube_video_id=youtube_video_id)
+        _skip_and_delete_unready_video(profile_name, video_path, "profile không tồn tại")
         return False, "profile_missing"
     profile = profiles[profile_name]
     lc = get_lifecycle(profile_name)
     if not profile.get('running', False) or lc.is_cancelled:
-        reg.mark_waiting_profile(video_path, profile_name, source=source,
-                                 channel_id=channel_id, youtube_video_id=youtube_video_id)
-        update_status(f"[{profile_name}] Video đang chờ hồ sơ đích khởi động: {Path(video_path).name}")
+        _skip_and_delete_unready_video(profile_name, video_path, "profile chưa chạy")
         return False, "waiting_profile"
 
     gen = lc.generation
@@ -614,18 +625,11 @@ def _watchdog_enqueue_callback(profile_name, file_path, generation):
         logging.warning(f"[{profile_name}] Watchdog enqueue lỗi: {e}")
 
 
-def _reconcile_startup_folder(profile_name, folder, generation, skip_waiting=False):
-    """Startup scan: adopt only videos that must be resumed for THIS profile.
+def _reconcile_startup_folder(profile_name, folder, generation, skip_waiting=True):
+    """Startup scan: only adopt genuinely new files created after watch_started_at.
 
-    A file is adopted when either:
-    - it is genuinely new (mtime after watch_started_at) and has a known origin, or
-    - it has an existing delivery record for this profile that is reclaimable
-      (e.g. WAITING_PROFILE queued while the profile was down) and skip_waiting is False.
-
-    Files that already existed before watching started are never adopted on metadata
-    alone: the download-index basename fallback is disabled here so a video belonging to
-    another profile/folder cannot be mistaken for this profile's file. Skipped files do
-    not create a delivery record, so a later manual claim stays clean.
+    WAITING_PROFILE recovery is permanently disabled by default (skip_waiting=True)
+    so starting a profile never uploads stale/missed videos from when it was stopped.
     """
     reg = get_delivery_registry()
     folder_path = Path(folder)
@@ -3537,6 +3541,30 @@ def _on_video_detected(intent):
     _preparation_coordinator.submit(profile_name, lc.generation, _prewarm_browser)
 
 
+def _is_profile_accepting_new_video(profile_name: str):
+    """Chính sách 2B: kiểm tra profile đích trước khi tải video YouTube mới."""
+    pname = str(profile_name or "").strip()
+    if not pname:
+        return True, "no_profile"
+    prof = profiles.get(pname)
+    if not prof:
+        return False, "profile_missing"
+    lc = get_lifecycle(pname)
+    if not prof.get('running', False) or lc.is_cancelled:
+        return False, "profile_not_running"
+    cfg = prof.get('config') or {}
+    try:
+        limit = int(cfg.get('max_uploads_per_day', 0) or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    if limit > 0:
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_count = int(prof.get('uploads_today_count', 0) or 0) if prof.get('uploads_today_date') == today_str else 0
+        if today_count >= limit:
+            return False, f"daily_limit_reached ({today_count}/{limit})"
+    return True, "ok"
+
+
 def _on_youtube_video_ready(intent):
     """Bridge a finalized YouTube video into the application delivery coordinator."""
     return enqueue_video(
@@ -3746,11 +3774,18 @@ def upload_video(profile_name, video_path):
     finally:
         if profile_name in profiles:
             profiles[profile_name]['uploading'] = False
+        _xray_meta = {}
         try:
             if result is not None:
                 timings = result.details.get("timings") or {}
                 for timing_key, timing_value in timings.items():
                     benchmark_phases[timing_key] = timing_value
+                if isinstance(result.details.get("timings_ms"), dict):
+                    _xray_meta.update(result.details["timings_ms"])
+            from youtube_monitor import core as _yt_core_ref
+            _fdl_tel = _yt_core_ref.get_recent_fastdl_telemetry(video_path)
+            if _fdl_tel:
+                _xray_meta["fastdl"] = _fdl_tel
         except Exception:
             pass
         try:
@@ -3766,6 +3801,7 @@ def upload_video(profile_name, video_path):
                     'post_clicked': benchmark_post_clicked,
                     'outcome': benchmark_outcome,
                     'driver_mode': 'warm' if driver_reused_before else 'cold',
+                    **({'xray': _xray_meta} if _xray_meta else {}),
                 },
             )
         except Exception as benchmark_error:
@@ -5607,7 +5643,7 @@ def stop_all_in_project():
 # =========================
 # Single Profile Actions
 # =========================
-def start_profile(name=None, skip_waiting_startup=False):
+def start_profile(name=None, skip_waiting_startup=True):
     if not _license_guard(): return
     if name is None:
         sel = tree.selection()
@@ -6470,6 +6506,11 @@ def _prewarm_profile_by_name(profile_name: str) -> None:
 
             cookies, proxy_cfg, ua = _extract_vod_runtime_inputs(cfg)
             if cookies:
+                try:
+                    from tiktok_vod_uploader import prewarm_proxy_post_connection
+                    prewarm_proxy_post_connection(session_cookies=cookies, proxy_cfg=proxy_cfg, user_agent=ua)
+                except Exception:
+                    pass
                 prefetch_vod_apply(
                     session_cookies=cookies,
                     proxy_cfg=proxy_cfg,
@@ -8461,6 +8502,7 @@ def on_closing():
         youtube_monitor.stop_monitor()
         youtube_monitor.set_video_detected_callback(None)
         youtube_monitor.set_video_ready_callback(None)
+        youtube_monitor.set_profile_accepting_callback(None)
     except Exception as e:
         update_status(f"[YouTube] Lỗi dừng monitor khi đóng app: {e}")
 
@@ -10655,6 +10697,7 @@ def _start_youtube_monitor_safe():
             try:
                 youtube_monitor.set_video_detected_callback(_on_video_detected)
                 youtube_monitor.set_video_ready_callback(_on_youtube_video_ready)
+                youtube_monitor.set_profile_accepting_callback(_is_profile_accepting_new_video)
                 youtube_monitor.set_prewarm_profile_callback(_prewarm_profile_by_name)
                 _start_periodic_warmup_thread()
                 ok, msg = youtube_monitor.start_monitor()

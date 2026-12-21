@@ -25,6 +25,7 @@ from .core import (
     set_max_video_minutes,
     set_prewarm_profile_callback,
     set_video_detected_callback,
+    set_profile_accepting_callback,
     set_video_ready_callback,
     set_video_quality,
     get_short_under_threshold_dir,

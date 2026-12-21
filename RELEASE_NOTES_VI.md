@@ -1,3 +1,29 @@
+# Phiên bản 1.5.8
+
+## Điểm mới
+- **Tối ưu đột phá tốc độ tải & xuất bản TikTok (`FastDL` + `VOD 1-Shot` + `Step 5` — đo thực tế từ `37.6s` xuống `~1.8–2.8s` API Upload / `~4.9–6.4s` detect→LIVE trên `RT 1`)**:
+  - **Ưu tiên `IOS_PRODUCER` (`~125 ms`, `0%` HTTP `403`)** thay vì chờ `IOS` hay gặp lỗi `403 Forbidden`, kèm circuit-breaker tự tạm tắt `IOS` 30 phút và tăng `v_workers=6` cho video `>= 3 MB` (`youtube_monitor/fast_youtube_dl.py`).
+  - **Mở rộng `1-Shot Merged Step 3+4` lên `16 MB` & `1-stream` HTTP/1.1 Keep-Alive qua Proxy lên `25 MB`** (`tiktok_vod_uploader.py`), tắt `Early Straggler Hedge` khi đi qua proxy để tránh nghẽn băng thông.
+  - **Bơm nóng TCP `cwnd` (`1 MB ?speedtest`)** trên cả `tos16` & `tos19`, ưu tiên host có EWMA độ trễ thấp hơn, giữ nóng TLS `Step 5` (`prewarm_proxy_post_connection`), tính sẵn `CRC32` dùng chung và hạ ngưỡng hedge `1-Shot` xuống `1.15s` (`6/6` video test gần nhất đạt `0` lỗi vé đầu, kỷ lục `API Upload = 1.787s`, `Step 5 = 790 ms`).
+  - **Bổ sung X-Ray Telemetry chi tiết từng pha** (`queue_wait_ms`, `extract_ms`, `dl_and_audio_slowmo_ms`, `mux_ms`, `io_ms`, `oneshot_ms`, `hedge_winner`, `primary_error`, `step5_ms`, `presign_hit`) vào `upload_benchmarks.jsonl` (`main.py`, `tiktok_direct_uploader.py`, `tiktok_vod_uploader.py`).
+  - **Chế độ `API_HOT_POLL` 3-Tier tùy chọn** (`activities.list` `~92 ms` RTT + Budget Guard bảo vệ quota ngày + Zero-Queue Direct Dispatch) bật qua biến môi trường `YOUTUBE_HOT_CHANNELS` / `YOUTUBE_HOT_POLL_INTERVAL` hoặc cấu hình kênh `priority="hot"` (`youtube_monitor/predictive_scheduler.py`, mặc định tắt để an toàn cho proxy/quota máy khách).
+
+## Cải thiện
+- **Bỏ cơ chế giữ hàng đợi `WAITING_PROFILE` đăng bù video lỡ (`1B + 2B`)**:
+  - **`1B` (`main.py`):** Khi profile chưa chạy / đã dừng / không tồn tại, không đánh dấu `WAITING_PROFILE` để chờ đăng bù mà **xóa luôn file** tránh đầy ổ đĩa; khi bấm **Start** profile chỉ nhận video **mới phát sinh sau thời điểm Start** (`skip_waiting_startup=True`).
+  - **`2B` (`youtube_monitor/core.py`, `main.py`):** Khi YouTube Monitor phát hiện video mới lúc profile đích chưa chạy hoặc đã đủ giới hạn ngày, **bỏ qua ngay từ lúc phát hiện (không tải về)**.
+- **Chống đầy ổ đĩa `[Errno 28]` & hiển thị rõ lỗi `transcode` (`youtube_monitor/core.py`)**:
+  - Kiểm tra dung lượng trống (`>= 250 MB`) trên ổ đĩa chứa thư mục tải và `%TEMP%` trước khi tải; phân loại riêng `FAILURE_DISK_FULL` và tự dọn `dl_staging` khi gặp `[Errno 28] No space left on device`.
+  - Giữ lại phần đuôi stderr FFmpeg (`_summarize_ffmpeg_err`) trong thông báo lỗi `_finalize_video()` thay vì chỉ hiện `"transcode thất bại"`.
+- **Giới hạn dung lượng H.264 trên video mới đăng (`youtube_monitor/fast_youtube_dl.py`)**:
+  - Khi `AV1` chưa kịp transcode và `itag=136` (`720p H.264`) vượt `10 MB`, tự hạ xuống `135` (`480p <= 12 MB`) hoặc `134` (`360p`), ưu tiên audio `139` khi video `> 8 MB` & `140 > 1.5 MB` (hỗ trợ tùy chọn `FASTDL_PREFER_360P=1` cho proxy chậm).
+
+## Sửa lỗi
+- **Đồng bộ pool API key ngay khi khởi động `PredictiveScheduler`** (`youtube_monitor/core.py`): gọi `_sync_api_key_manager_if_needed()` trước khi tạo scheduler để nạp đủ API key từ `youtube_config.json`, tránh lỗi thiếu key giả khi startup.
+- **Tạm dừng API poll `60 phút` với kênh dính `HTTP 404 playlistNotFound`** (`youtube_monitor/predictive_scheduler.py`): tránh lặp cảnh báo mỗi 60 giây.
+- **Tối ưu retry upload VOD & tránh lặp xin vé khi timeout** (`tiktok_vod_uploader.py`, `tiktok_direct_uploader.py`): timeout động theo kích thước chunk (`20–60s`), ghi log `[WARN]` kèm `ms` & `last_err`, chỉ xin lại vé `ApplyUploadInner` khi server từ chối vé (không lặp khi `ReadTimeout`/`ProxyError`), và chỉ pre-sign vé dự phòng thứ 2 khi file `<= 16 MB`.
+- **Sửa cắt trễ handoff** (`youtube_monitor/core.py`): phát intent upload ngay trước khi ghi CSV/activity/index, và tạm dừng prewarm/speedtest nền khi đang có video tải/upload.
+
 # Phiên bản 1.5.7
 
 ## Điểm mới

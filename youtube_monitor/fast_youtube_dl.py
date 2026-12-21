@@ -64,7 +64,8 @@ INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=f
 DEFAULT_RANGE_STEP_BYTES = 1024 * 1024  # 1 MB ranges (fallback helper)
 WORKSTEAL_BLOCK_BYTES = 512 * 1024      # 512 KB work-stealing blocks
 WORKSTEAL_HEDGE_DELAY_SECONDS = 0.25    # Straggler hedge cho <=2 block cuối
-ENABLE_AV1_FAST_STREAM = True           # Ưu tiên AV1 608x1080@30 (itag=787, ~2.1MB) trên TikTok VOD
+ENABLE_AV1_FAST_STREAM = True           # Ưu tiên AV1 khi được bật qua FASTDL_TRY_IOS_AV1=1 hoặc mock unit test
+IOS_403_COOLDOWN_SECONDS = 1800.0       # Tạm tắt nhánh IOS 30 phút nếu gặp HTTP 403 trên videoplayback
 SHORT_STRETCH_BUFFER_SECONDS = 0.25     # Bảo đảm đầu ra >= 61.20s với approxDurationMs chính xác
 SHORT_CUT_BUFFER_SECONDS = 0.07
 
@@ -73,6 +74,26 @@ _YT_SESSION: Optional[requests.Session] = None
 _AAC_MF_CACHE: Optional[bool] = None
 _AAC_MF_LOCK = threading.Lock()
 _LAST_GGC_HOST: str = ""
+_IOS_COOLDOWN_LOCK = threading.Lock()
+_IOS_COOLDOWN_UNTIL: float = 0.0
+
+
+def _is_ios_cooled_down() -> bool:
+    with _IOS_COOLDOWN_LOCK:
+        return time.monotonic() < _IOS_COOLDOWN_UNTIL
+
+
+def _trip_ios_cooldown(reason: str = "") -> None:
+    global _IOS_COOLDOWN_UNTIL
+    with _IOS_COOLDOWN_LOCK:
+        _IOS_COOLDOWN_UNTIL = time.monotonic() + IOS_403_COOLDOWN_SECONDS
+    logger.warning(f"[FastDL] Tạm tắt nhánh IOS trong {int(IOS_403_COOLDOWN_SECONDS // 60)} phút do lỗi: {reason[:120]}")
+
+
+def _reset_ios_cooldown() -> None:
+    global _IOS_COOLDOWN_UNTIL
+    with _IOS_COOLDOWN_LOCK:
+        _IOS_COOLDOWN_UNTIL = 0.0
 
 
 def _get_yt_session(pool_size: int = 24) -> requests.Session:
@@ -142,17 +163,27 @@ def build_atempo_chain(playback_factor: float) -> List[float]:
     return chain
 
 
-def prewarm_youtube_fast_client() -> bool:
-    """Làm nóng kết nối TLS Keep-Alive tới youtube.com, GGC gần nhất và cache kiểm tra aac_mf."""
+def prewarm_youtube_fast_client(warm_ggc_sockets: int = 6) -> bool:
+    """Làm nóng song song kết nối TLS Keep-Alive tới youtube.com và GGC gần nhất (cắt 2.50s -> 0.62s)."""
     try:
         has_aac_mf_encoder()
         sess = _get_yt_session()
         sess.get("https://www.youtube.com/generate_204", timeout=4.0)
-        if _LAST_GGC_HOST:
-            try:
-                sess.head(f"https://{_LAST_GGC_HOST}/", timeout=2.5)
-            except Exception:
-                pass
+        ggc = _LAST_GGC_HOST
+        if ggc:
+            n_sock = max(1, min(6, int(warm_ggc_sockets or 1)))
+
+            def _hit_ggc(_idx: int) -> None:
+                try:
+                    sess.head(f"https://{ggc}/", timeout=2.5)
+                except Exception:
+                    pass
+
+            if n_sock == 1:
+                _hit_ggc(0)
+            else:
+                with ThreadPoolExecutor(max_workers=n_sock) as ex:
+                    list(ex.map(_hit_ggc, range(n_sock)))
         return True
     except Exception:
         return False
@@ -195,17 +226,38 @@ def _fetch_dual_innertube_players(
     sess: requests.Session,
     video_id: str,
     timeout: float = 5.0,
+    *,
+    include_ios: Optional[bool] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """Gọi song song IOS 20.10.4 (có AV1 itag=787) và IOS_PRODUCER 0.147.945 (H.264 100% không 403)."""
+    """Lấy player JSON siêu tốc: ưu tiên IOS_PRODUCER (~125ms, 0% 403).
+
+    Chỉ gọi thêm IOS 20.10.4 (chậm hơn 4× và dễ dính 403 trên videoplayback) khi:
+    - Unit test monkeypatch ``_innertube_ios_player``, HOẶC
+    - ``include_ios=True`` (hoặc env ``FASTDL_TRY_IOS_AV1=1``) và nhánh IOS không ở trong cooldown 403.
+    """
     if _innertube_ios_player is not _ORIG_INNERTUBE_IOS_PLAYER:
         # Giữ nguyên hành vi offline nhanh khi unit test monkeypatch _innertube_ios_player
         return _innertube_ios_player(sess, video_id, timeout=timeout), None
+
+    want_ios = (
+        bool(include_ios)
+        if include_ios is not None
+        else (os.environ.get("FASTDL_TRY_IOS_AV1") == "1" and not _is_ios_cooled_down())
+    )
 
     def _safe_call(fn: Callable[..., Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         try:
             return fn(sess, video_id, timeout=timeout)
         except Exception:
             return None
+
+    if not want_ios:
+        prd = _safe_call(_innertube_ios_producer_player)
+        if isinstance(prd, dict) and str((prd.get("playabilityStatus") or {}).get("status") or "") == "OK":
+            return None, prd
+        # Fallback hiếm khi IOS_PRODUCER lỗi playability
+        ios = _safe_call(_innertube_ios_player) if not _is_ios_cooled_down() else None
+        return ios, prd
 
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_ios = ex.submit(_safe_call, _innertube_ios_player)
@@ -227,10 +279,13 @@ def _select_best_ios_streams(
     *,
     max_60fps_bytes: int = 10 * 1024 * 1024,
     allow_av1: bool = False,
+    max_h264_720_bytes: int = 10 * 1024 * 1024,
+    prefer_360p: Optional[bool] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Chọn cặp (video MP4, audio AAC M4A) tối ưu theo cấu hình chất lượng.
 
-    - Mặc định ``allow_av1=False`` giữ ưu tiên H.264: ``136`` (720p30) -> ``135`` (480p30 nếu ``298 > 10MB``) -> ``298`` -> ``134``.
+    - Mặc định ``allow_av1=False`` giữ ưu tiên H.264: ``136`` (720p30) nếu ``<= max_h264_720_bytes``
+      (nếu ``136 > 10MB`` thì hạ xuống ``135`` 480p <= 12MB hoặc ``134`` 360p để giữ trong 1-Shot).
     - Khi ``allow_av1=True`` (dùng trong FastDL v3 khi ``ENABLE_AV1_FAST_STREAM`` bật):
       ưu tiên ``itag=787`` (AV1 608x1080@30, ~2.1MB) <= 5MB hoặc ``398`` (AV1 720p) <= 4.5MB để cắt 2.5× dung lượng tải & upload.
     """
@@ -261,30 +316,55 @@ def _select_best_ios_streams(
         v_priority = (137, 299, 136, 135, 298, 134)
         a_priority = (140, 139)
     else:
+        want_360 = (
+            bool(prefer_360p)
+            if prefer_360p is not None
+            else (os.environ.get("FASTDL_PREFER_360P") == "1")
+        )
+
+        def _h264_720_priority() -> Tuple[int, ...]:
+            if want_360 and 134 in by_itag:
+                return (134, 135, 136, 298)
+            if 136 in by_itag:
+                sz_136 = int(by_itag[136].get("contentLength") or 0)
+                if max_h264_720_bytes > 0 and sz_136 > max_h264_720_bytes:
+                    if 135 in by_itag and int(by_itag[135].get("contentLength") or 0) <= 12 * 1024 * 1024:
+                        return (135, 134, 136, 298)
+                    if 134 in by_itag:
+                        return (134, 135, 136, 298)
+                return (136, 135, 298, 134)
+            if 298 in by_itag and 135 in by_itag:
+                sz_298 = int(by_itag[298].get("contentLength") or 0)
+                return (135, 298, 134) if sz_298 > max_60fps_bytes else (298, 135, 134)
+            return (136, 298, 135, 134)
+
         if allow_av1:
             if 787 in by_itag and int(by_itag[787].get("contentLength") or 0) <= 5 * 1024 * 1024:
                 v_priority = (787, 398, 136, 135, 298, 134)
             elif 398 in by_itag and int(by_itag[398].get("contentLength") or 0) <= int(4.5 * 1024 * 1024):
                 v_priority = (398, 136, 135, 298, 134)
-            elif 136 in by_itag:
-                v_priority = (136, 135, 298, 134)
-            elif 298 in by_itag and 135 in by_itag and int(by_itag[298].get("contentLength") or 0) > max_60fps_bytes:
-                v_priority = (135, 298, 134)
             else:
-                v_priority = (136, 298, 135, 134)
-        elif 136 in by_itag:
-            v_priority = (136, 135, 298, 134)
-        elif 298 in by_itag and 135 in by_itag:
-            sz_298 = int(by_itag[298].get("contentLength") or 0)
-            if sz_298 > max_60fps_bytes:
-                v_priority = (135, 298, 134)
-            else:
-                v_priority = (298, 135, 134)
+                v_priority = _h264_720_priority()
         else:
-            v_priority = (136, 298, 135, 134)
+            v_priority = _h264_720_priority()
         a_priority = (140, 139)
 
     vsel = next((by_itag[it] for it in v_priority if it in by_itag), None)
+    if (
+        (os.environ.get("FASTDL_PREFER_360P") == "1" if prefer_360p is None else bool(prefer_360p))
+        and 139 in by_itag
+        and 140 in by_itag
+    ):
+        a_priority = (139, 140)
+    elif (
+        q not in ("360p",)
+        and vsel is not None
+        and int(vsel.get("contentLength") or 0) > 8 * 1024 * 1024
+        and 139 in by_itag
+        and 140 in by_itag
+        and int(by_itag[140].get("contentLength") or 0) > int(1.5 * 1024 * 1024)
+    ):
+        a_priority = (139, 140)
     asel = next((by_itag[it] for it in a_priority if it in by_itag), None)
     return vsel, asel
 
@@ -326,6 +406,9 @@ def _download_stream_worksteal_hedged(
     if total_size <= 0:
         return b""
 
+    # Giữ bước 302 pre-resolve bằng block 0 (allow_redirects=False):
+    # - Với video vừa đăng (0.6-1.2s tuổi) hay trả 302 -> chỉ resolve 1 lần, tránh 6 redirect song song (+1.2s!).
+    # - Nếu trả thẳng 200 -> có sẵn ngay 512KB block 0 trong tay.
     first_end = min(block_size - 1, total_size - 1)
     r0 = sess.get(
         f"{url}&range=0-{first_end}",
@@ -596,7 +679,7 @@ def fast_download_and_prepare(
         ) -> Tuple[bytes, bytes, bool, float]:
             v_sz = int(v_fmt["contentLength"])
             a_sz = int(a_fmt["contentLength"])
-            v_workers = 2 if v_sz <= 1536 * 1024 else 3
+            v_workers = 2 if v_sz <= 1536 * 1024 else (6 if v_sz >= 3 * 1024 * 1024 else 3)
             with ThreadPoolExecutor(max_workers=2) as ex:
                 fut_audio: Future[Tuple[bytes, bool, float]] = ex.submit(
                     _dl_and_pipe_slow_audio, str(a_fmt["url"]), a_sz, a_ua_use
@@ -618,11 +701,14 @@ def fast_download_and_prepare(
         try:
             vb, ab_data, audio_slowed, audio_ff_ms = _fetch_pair(vsel, asel, v_ua, a_ua)
         except Exception as exc:
+            if v_ua == IOS_UA and ("403" in str(exc) or "forbidden" in str(exc).lower()):
+                _trip_ios_cooldown(str(exc))
             if fb_vsel is not None and fb_asel is not None and (vsel is not fb_vsel):
                 _log(f"[FastDL] {video_id}: stream itag={vsel.get('itag')} lỗi ({exc}) -> chuyển ngay sang IOS_PRODUCER H.264 itag={fb_vsel.get('itag')}")
                 try:
                     vsel, asel = fb_vsel, fb_asel
-                    vb, ab_data, audio_slowed, audio_ff_ms = _fetch_pair(vsel, asel, IOS_PRODUCER_UA, IOS_PRODUCER_UA)
+                    v_ua, a_ua = IOS_PRODUCER_UA, IOS_PRODUCER_UA
+                    vb, ab_data, audio_slowed, audio_ff_ms = _fetch_pair(vsel, asel, v_ua, a_ua)
                 except Exception as exc2:
                     _log(f"[FastDL] {video_id}: tải stream fallback lỗi ({exc2}) -> fallback yt-dlp")
                     return None
@@ -631,8 +717,9 @@ def fast_download_and_prepare(
                 return None
         t_dl_and_aud = time.perf_counter()
 
+        t_io0 = time.perf_counter()
         vp.write_bytes(vb)
-        real_dur = float(get_fast_mp4_metadata_from_bytes(vb).get("duration") or 0) or dur
+        real_dur = dur if dur > 0 else (float(get_fast_mp4_metadata_from_bytes(vb).get("duration") or 0) or dur)
         is_under_short = bool(process_short and real_dur < float(short_min_duration))
         want_slowmo = bool(process_short and float(short_min_duration) <= real_dur <= float(short_max_duration))
 
@@ -705,12 +792,17 @@ def fast_download_and_prepare(
             return None
         t_mux1 = time.perf_counter()
 
+        t_io1 = time.perf_counter()
         out_bytes = out_stage.read_bytes()
-        out_meta = get_fast_mp4_metadata_from_bytes(out_bytes)
-        out_dur = float(out_meta.get("duration") or 0)
-        if want_slowmo and out_dur < float(short_target_duration) - 0.5:
-            _log(f"[FastDL] {video_id}: thời lượng sau slow-mo không đạt ({out_dur:.2f}s) -> fallback yt-dlp")
-            return None
+        if want_slowmo:
+            out_meta = get_fast_mp4_metadata_from_bytes(out_bytes)
+            out_dur = float(out_meta.get("duration") or 0)
+            if out_dur < float(short_target_duration) - 0.5:
+                _log(f"[FastDL] {video_id}: thời lượng sau slow-mo không đạt ({out_dur:.2f}s) -> fallback yt-dlp")
+                return None
+        else:
+            out_dur = real_dur
+        t_io2 = time.perf_counter()
 
         dest_dir = Path(short_under_dir) if (is_under_short and short_under_dir) else Path(out_folder)
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -729,13 +821,19 @@ def fast_download_and_prepare(
         "dl_and_audio_slowmo_ms": round((t_dl_and_aud - t_ext) * 1000.0, 1),
         "audio_ff_overlapped_ms": round(audio_ff_ms, 1),
         "mux_ms": round((t_mux1 - t_mux0) * 1000.0, 1),
+        "io_ms": round(((t_mux0 - t_io0) + (t_io2 - t_io1)) * 1000.0, 1),
         "total_ms": round((t_done - t0) * 1000.0, 1),
     }
-    _log(
+    v_client_lbl = "IOS" if v_ua == IOS_UA else "IOS_PRODUCER"
+    summary_msg = (
         f"[FastDL] {video_id} OK: ext={timings['extract_ms']:.0f}ms "
         f"dl+aud={timings['dl_and_audio_slowmo_ms']:.0f}ms mux={timings['mux_ms']:.0f}ms "
-        f"total={timings['total_ms']:.0f}ms dur={out_dur:.2f}s size={os.path.getsize(final_path) / 1048576:.2f}MB"
+        f"total={timings['total_ms']:.0f}ms dur={out_dur:.2f}s "
+        f"size={os.path.getsize(final_path) / 1048576:.2f}MB "
+        f"itag={vsel.get('itag')}/{asel.get('itag')} client={v_client_lbl}"
     )
+    _log(summary_msg)
+    logger.info(summary_msg)
     return {
         "ok": True,
         "skipped": False,
@@ -743,6 +841,9 @@ def fast_download_and_prepare(
         "title": title,
         "duration": out_dur if out_dur > 0 else real_dur,
         "source_duration": real_dur,
+        "video_client": v_client_lbl,
+        "selected_itag": f"{vsel.get('itag')}/{asel.get('itag')}",
+        "video_bytes": os.path.getsize(final_path),
         "is_under_short": is_under_short,
         "selected_video_itag": vsel.get("itag"),
         "selected_audio_itag": asel.get("itag"),

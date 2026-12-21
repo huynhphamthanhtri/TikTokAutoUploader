@@ -582,4 +582,589 @@ def test_dual_ticket_hedged_1shot_and_dual_vid_presign(tmp_path, monkeypatch):
     assert elapsed < 0.22
 
 
+def test_group_a_proxy_thresholds_retry_logging_and_ticket_error_filter(tmp_path, monkeypatch):
+    """Group A: 16MB 1-Shot, 25MB proxy 1-stream, retry logs last_err + dynamic timeout, no ticket refresh on timeout."""
+    assert tiktok_vod_uploader.MERGED_SINGLE_SHOT_MAX_BYTES == 16 * 1024 * 1024
+    assert tiktok_vod_uploader.PROXY_SINGLE_STREAM_MAX_BYTES == 25 * 1024 * 1024
+
+    # 1. 12MB and 20MB over proxy use 1 Keep-Alive stream
+    v20 = tmp_path / "p20.mp4"
+    v20.write_bytes(b"X" * (20 * 1024 * 1024))
+    seen = []
+
+    class FakeResp:
+        def __init__(self, code=200, text='{"code":0,"data":{"crc32":"abc"}}'):
+            self.status_code = code
+            self.text = text
+
+        def json(self):
+            return {"code": 0, "data": {"crc32": "abc"}}
+
+    class FakePool:
+        def post(self, url, data=None, headers=None, timeout=None):
+            seen.append((len(data or b""), timeout))
+            return FakeResp()
+
+    monkeypatch.setattr(tiktok_vod_uploader, "_get_proxy_http1_pool", lambda _u: FakePool())
+    logs = []
+    up = tiktok_vod_uploader.TikTokVodUploader(
+        session_cookies={"sessionid": "sid"},
+        proxy_cfg={"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"},
+        bypass_hosts_for_chunks=False,
+        use_session_pool=False,
+        status_callback=logs.append,
+    )
+    apply_data = {
+        "upload_host": "tos16-up-useast5.tiktokcdn-us.com",
+        "store_uri": "s",
+        "store_auth": "a",
+        "upload_id": "uid",
+    }
+    assert up.step3_upload_chunks(apply_data, v20, auth_data={"user_id": "1"}) == ["abc"]
+    assert len(seen) == 1
+    assert seen[0][0] == 20 * 1024 * 1024
+    assert seen[0][1] == 60.0  # capped at 60s
+
+    # 2. Retry logs last_err + elapsed ms and uses dynamic timeout (~25s for 4.3MB)
+    v4 = tmp_path / "p4.mp4"
+    v4.write_bytes(b"Y" * int(4.3 * 1024 * 1024))
+    attempts = []
+
+    class FlakyPool:
+        def post(self, url, data=None, headers=None, timeout=None):
+            attempts.append(timeout)
+            if len(attempts) == 1:
+                raise TimeoutError("Read timed out after 25s")
+            return FakeResp()
+
+    monkeypatch.setattr(tiktok_vod_uploader, "_get_proxy_http1_pool", lambda _u: FlakyPool())
+    monkeypatch.setattr(tiktok_vod_uploader.time, "sleep", lambda _s: None)
+    retry_logs = []
+    up.status_callback = retry_logs.append
+    assert up.step3_upload_chunks(apply_data, v4, auth_data={"user_id": "1"}) == ["abc"]
+    assert len(attempts) == 2
+    assert 24.0 <= attempts[0] <= 26.0
+    assert any("[WARN]" in m and "Read timed out after 25s" in m for m in retry_logs)
+
+    # 3. _is_ticket_rejection_error skips ReadTimeout/ProxyError but accepts HTTP 403/API error
+    assert up._is_ticket_rejection_error("Upload chunk 1/1 thất bại sau 3 lần: Read timed out") is False
+    assert up._is_ticket_rejection_error("Upload chunk 1/1 thất bại sau 3 lần: ProxyError 502") is False
+    assert up._is_ticket_rejection_error("Upload chunk 1/1 thất bại sau 3 lần: HTTP 403 (expired)") is True
+    assert up._is_ticket_rejection_error("Upload chunk 1/1 thất bại sau 3 lần: API error: {'code': 50001}") is True
+
+
+def test_group_a_upload_video_no_refetch_on_timeout_but_refetch_on_403(tmp_path, monkeypatch):
+    import pytest
+
+    v = tmp_path / "big.mp4"
+    v.write_bytes(b"Z" * 1024)
+    auth_d = {"access_key_id": "a", "secret_access_key": "s", "session_token": "t", "store_region": "us-east-1", "user_id": "1"}
+    ticket_1 = {"upload_host": "tos16", "store_uri": "u1", "store_auth": "a1", "vid": "v1"}
+    ticket_2 = {"upload_host": "tos16", "store_uri": "u2", "store_auth": "a2", "vid": "v2"}
+
+    acquire_calls = []
+
+    # Test the 2-step Step 3 path directly (disable 1-Shot by setting threshold below 1024B)
+    monkeypatch.setattr(tiktok_vod_uploader, "MERGED_SINGLE_SHOT_MAX_BYTES", 100)
+    monkeypatch.setattr(tiktok_vod_uploader.TikTokVodUploader, "get_or_refresh_upload_auth", lambda self, force_refresh=False: (auth_d, True))
+    monkeypatch.setattr(tiktok_vod_uploader.TikTokVodUploader, "consume_prefetched_apply_pair", lambda self, wait_timeout=5.0: [ticket_1])
+    monkeypatch.setattr(
+        tiktok_vod_uploader.TikTokVodUploader,
+        "_acquire_apply_data",
+        lambda self, ad, fc: (acquire_calls.append(1) or (ad, ticket_2)),
+    )
+    monkeypatch.setattr(
+        tiktok_vod_uploader.TikTokVodUploader,
+        "step3_upload_chunks",
+        lambda self, apply_d, vp, auth_data=None: (_ for _ in ()).throw(tiktok_vod_uploader.VodUploadError("HTTPSConnectionPool: Read timed out.")),
+    )
+
+    up = tiktok_vod_uploader.TikTokVodUploader(
+        session_cookies={"sessionid": "sid"},
+        proxy_cfg={"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"},
+        use_session_pool=False,
+    )
+    with pytest.raises(tiktok_vod_uploader.VodUploadError, match="Read timed out"):
+        up.upload_video(v)
+    assert acquire_calls == []
+
+    # On HTTP 403 ticket rejection, it SHOULD refresh once and succeed
+    s3_calls = []
+
+    def fake_s3(self, apply_d, vp, auth_data=None):
+        s3_calls.append(apply_d["vid"])
+        if len(s3_calls) == 1:
+            raise tiktok_vod_uploader.VodUploadError("Upload chunk 1/1 thất bại sau 3 lần: HTTP 403 (token expired)")
+        return ["okcrc"]
+
+    monkeypatch.setattr(tiktok_vod_uploader.TikTokVodUploader, "step3_upload_chunks", fake_s3)
+    monkeypatch.setattr(
+        tiktok_vod_uploader.TikTokVodUploader,
+        "step4_commit",
+        lambda self, apply_d, crcs, ad, total_size=0: {"vid": apply_d["vid"], "video_meta": {}, "request_id": "r"},
+    )
+    res = up.upload_video(v)
+    assert acquire_calls == [1]
+    assert s3_calls == ["v1", "v2"]
+    assert res.vid == "v2"
+
+
+def test_group_a_direct_uploader_presigns_only_one_vid_above_16mb(tmp_path, monkeypatch):
+    import tiktok_direct_uploader
+    from tiktok_publish_client import PublishResult
+
+    big = tmp_path / "big18.mp4"
+    big.write_bytes(b"M" * (18 * 1024 * 1024))
+
+    monkeypatch.setattr(tiktok_direct_uploader, "get_profile_tiktok_cookies", lambda *_a, **_kw: {"sessionid": "sid"})
+    monkeypatch.setattr(tiktok_direct_uploader, "read_profile_fingerprint", lambda *_a: None)
+    monkeypatch.setattr(tiktok_direct_uploader, "get_fast_mp4_metadata", lambda _p: {"width": 720, "height": 1280, "duration": 65.0})
+    monkeypatch.setattr(tiktok_vod_uploader.TikTokVodUploader, "peek_prefetched_vids", lambda self: ["vid_1", "vid_2"])
+    monkeypatch.setattr(
+        tiktok_vod_uploader.TikTokVodUploader,
+        "upload_video",
+        lambda self, _p: tiktok_vod_uploader.VodUploadResult(
+            vid="vid_1", upload_host="h", store_uri="u", video_meta={"Width": 720, "Height": 1280, "Duration": 65.0},
+            request_id="r", store_region="us", auth_data={},
+        ),
+    )
+
+    signed = []
+
+    class FakePub:
+        def __init__(self, **_kw):
+            pass
+
+        def build_signed_post_request(self, vid, video_meta, **_kw):
+            signed.append(vid)
+            return {"vid": vid, "duration_ms": 65000, "final_url": "u", "body_bytes": b"{}", "headers": {}}
+
+        def execute_signed_post_request(self, req):
+            return PublishResult(item_id="1", video_url="https://www.tiktok.com/video/1", raw_response={}, status_code=0, status_msg="")
+
+        def publish_video(self, vid, **_kw):
+            raise AssertionError("Should use presigned request")
+
+    monkeypatch.setattr(tiktok_direct_uploader, "TikTokPublishClient", FakePub)
+    res = tiktok_direct_uploader.run_direct_upload(
+        "RT 1",
+        {"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"},
+        big,
+        caption="big test",
+    )
+    assert res.outcome == "posted"
+    assert signed == ["vid_1"]
+
+
+def test_group_b_fast_youtube_dl_caps_h264_720p_bloat():
+    from youtube_monitor import fast_youtube_dl
+
+    formats = [
+        {"itag": 136, "url": "https://example/136", "contentLength": str(18 * 1024 * 1024)},
+        {"itag": 135, "url": "https://example/135", "contentLength": str(9 * 1024 * 1024)},
+        {"itag": 134, "url": "https://example/134", "contentLength": str(5 * 1024 * 1024)},
+        {"itag": 140, "url": "https://example/140", "contentLength": str(2 * 1024 * 1024)},
+        {"itag": 139, "url": "https://example/139", "contentLength": str(800 * 1024)},
+    ]
+    vsel, asel = fast_youtube_dl._select_best_ios_streams(formats, quality="720p", allow_av1=True)
+    assert vsel["itag"] == 135
+    assert asel["itag"] == 139  # saved ~1.2MB since video > 8MB and audio 140 > 1.5MB
+
+    # When 135 itself > 12MB, drops down to 134 (360p)
+    formats_heavy = [
+        {"itag": 136, "url": "https://example/136", "contentLength": str(22 * 1024 * 1024)},
+        {"itag": 135, "url": "https://example/135", "contentLength": str(14 * 1024 * 1024)},
+        {"itag": 134, "url": "https://example/134", "contentLength": str(6 * 1024 * 1024)},
+        {"itag": 140, "url": "https://example/140", "contentLength": str(2 * 1024 * 1024)},
+    ]
+    vsel2, asel2 = fast_youtube_dl._select_best_ios_streams(formats_heavy, quality="720p", allow_av1=False)
+    assert vsel2["itag"] == 134
+    assert asel2["itag"] == 140
+
+
+def test_group_c_scheduler_skips_without_keys_and_cools_down_404():
+    from youtube_monitor.predictive_scheduler import PredictiveScheduler
+
+    class MemStore:
+        def __init__(self, data):
+            self._data = data
+
+        def all_items(self):
+            return self._data
+
+        def get_meta(self, cid):
+            return self._data.get(cid)
+
+        def update_meta(self, cid, **kw):
+            self._data[cid].update(kw)
+
+    class EmptyKeys:
+        def get_all_status(self):
+            return []
+
+        def execute_with_pool(self, *_a, **_kw):
+            raise AssertionError("Must not call API when no keys are loaded")
+
+    store = MemStore({"UC_1": {"active": True, "schedule_learned": {}}})
+    sched = PredictiveScheduler(store, EmptyKeys(), lambda *_a: True)
+    sched._check_and_run_periodic_relearn()
+    # Crucially: last_analyzed_at must NOT be stamped so it retries once keys load!
+    assert not store.get_meta("UC_1")["schedule_learned"].get("last_analyzed_at")
+    assert sched.poll_channel_via_api("UC_1", source="API_SAFETY_NET") == 0
+
+    class ActiveKeys:
+        def get_active_key(self):
+            return "K1"
+
+        def get_all_status(self):
+            return [{"key": "K1", "status": "ACTIVE"}]
+
+    store2 = MemStore({"UC_404": {"active": True, "uploads_playlist_id": "UU_404"}})
+    sched2 = PredictiveScheduler(store2, ActiveKeys(), lambda *_a: True)
+    calls = []
+
+    def fail_404(**_kw):
+        calls.append(1)
+        raise RuntimeError("YouTube REST HTTP 404 (BAD_REQUEST) on predictive_poll UC_404")
+
+    sched2._fetch_playlist_items_rest = fail_404
+    assert sched2.poll_channel_via_api("UC_404", source="API_SAFETY_NET") == 0
+    assert sched2.poll_channel_via_api("UC_404", source="API_SAFETY_NET") == 0
+    assert len(calls) == 1  # second call suppressed by 1h cooldown
+
+
+def test_disk_check_and_finalize_error_detail(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from youtube_monitor import core as yt_core
+
+    # 1. _summarize_ffmpeg_err keeps the error tail instead of version banner
+    banner = ("ffmpeg version 7.0 " * 20) + "\nError writing trailer: No space left on device\nConversion failed!"
+    tail = yt_core._summarize_ffmpeg_err(banner)
+    assert "No space left on device" in tail
+    assert "Conversion failed!" in tail
+
+    # 2. _download_one_result short-circuits cleanly on low disk space
+    monkeypatch.setattr(yt_core, "_claim_download", lambda _v: True)
+    monkeypatch.setattr(yt_core, "_release_download", lambda _v: None)
+    monkeypatch.setattr(yt_core, "append_activity", lambda *_a, **_kw: None)
+    monkeypatch.setattr(yt_core, "channels_store", SimpleNamespace(get_meta=lambda _c: {"folder": str(tmp_path), "process_short": False}))
+    monkeypatch.setattr(yt_core.shutil, "disk_usage", lambda _p: SimpleNamespace(total=1000, used=999, free=10 * 1024 * 1024))
+    outcome = yt_core._download_one_result("UC_LOW", "VID_LOW", target_folder=str(tmp_path), process_short=False)
+    assert outcome.ok is False
+    assert outcome.failure_class == yt_core.FAILURE_DISK_FULL
+    assert outcome.attempts_used == 0
+    assert "sắp đầy" in outcome.detail
+
+
+def test_phase1_ios_producer_first_and_403_circuit_breaker(monkeypatch):
+    from youtube_monitor import fast_youtube_dl
+
+    fast_youtube_dl._reset_ios_cooldown()
+    called = []
+
+    def fake_prd(sess, vid, timeout=6.0):
+        called.append("prd")
+        return {"playabilityStatus": {"status": "OK"}, "streamingData": {"adaptiveFormats": []}}
+
+    # Use a fresh sentinel matching _ORIG_INNERTUBE_IOS_PLAYER so production branch runs
+    orig_ios = fast_youtube_dl._ORIG_INNERTUBE_IOS_PLAYER
+    monkeypatch.setattr(fast_youtube_dl, "_innertube_ios_player", orig_ios)
+    monkeypatch.setattr(fast_youtube_dl, "_innertube_ios_producer_player", fake_prd)
+    monkeypatch.delenv("FASTDL_TRY_IOS_AV1", raising=False)
+
+    d_ios, d_prd = fast_youtube_dl._fetch_dual_innertube_players(None, "VID_P1")
+    assert d_ios is None
+    assert d_prd is not None
+    assert called == ["prd"]
+
+    # Circuit breaker sets cooldown and resets cleanly
+    assert fast_youtube_dl._is_ios_cooled_down() is False
+    fast_youtube_dl._trip_ios_cooldown("HTTP 403 Forbidden")
+    assert fast_youtube_dl._is_ios_cooled_down() is True
+    fast_youtube_dl._reset_ios_cooldown()
+    assert fast_youtube_dl._is_ios_cooled_down() is False
+
+
+def test_phase2_activities_hot_poll_and_budget_guard(monkeypatch):
+    from unittest.mock import MagicMock
+    from youtube_monitor.key_manager import ApiKeyManager
+    from youtube_monitor.predictive_scheduler import PredictiveScheduler
+
+    class MemStore:
+        def __init__(self, data):
+            self._data = data
+
+        def all_items(self):
+            return self._data
+
+        def get_meta(self, cid):
+            return self._data.get(cid)
+
+        def update_meta(self, cid, **kw):
+            self._data[cid].update(kw)
+
+    store = MemStore({
+        "UC_HOT": {"active": True, "timezone": "UTC", "priority": "hot", "seen": set()},
+        "UC_WARM": {"active": True, "timezone": "UTC", "seen": set()},
+    })
+    key_mgr = ApiKeyManager(["K1", "K2"])  # budget = 20,000 units/day
+    detected = []
+    sched = PredictiveScheduler(store, key_mgr, lambda cid, vid, pub, det, src: detected.append((cid, vid, src)) or True)
+
+    # 1. Hot channel detection (config priority="hot" + env YOUTUBE_HOT_CHANNELS)
+    monkeypatch.setenv("YOUTUBE_HOT_CHANNELS", "UC_WARM")
+    assert set(sched._get_hot_channel_ids()) == {"UC_HOT", "UC_WARM"}
+    monkeypatch.delenv("YOUTUBE_HOT_CHANNELS", raising=False)
+    assert sched._get_hot_channel_ids() == ["UC_HOT"]
+
+    # 2. Budget guard scaling: <70% -> base, 70% -> 1.5s, 85% -> 3.0s, >=95% -> None
+    assert sched._effective_hot_interval(0.5) == 0.5
+    sched._record_api_units(14500)  # 72.5%
+    assert sched._effective_hot_interval(0.5) == 1.5
+    sched._record_api_units(3000)   # 87.5%
+    assert sched._effective_hot_interval(0.5) == 3.0
+    sched._record_api_units(2000)   # 97.5%
+    assert sched._effective_hot_interval(0.5) is None
+
+    # 3. API_HOT_POLL uses activities.list and detects new video
+    seen_urls = []
+
+    def fake_get(url, params=None, timeout=None):
+        seen_urls.append(url)
+        r = MagicMock(status_code=200)
+        r.json.return_value = {
+            "items": [{
+                "snippet": {"publishedAt": "2026-12-21T05:30:00Z"},
+                "contentDetails": {"upload": {"videoId": "NEW_HOT_VID"}},
+            }]
+        }
+        return r
+
+    sched._api_session.get = MagicMock(side_effect=fake_get)
+    cnt = sched.poll_channel_via_api("UC_HOT", source="API_HOT_POLL", max_results=1)
+    assert cnt == 1
+    assert any("/activities" in u for u in seen_urls)
+    assert detected == [("UC_HOT", "NEW_HOT_VID", "API_HOT_POLL")]
+
+
+def test_wave1_xray_telemetry_ewma_and_ggc_prewarm(tmp_path, monkeypatch):
+    from youtube_monitor import core as yt_core
+    from youtube_monitor import fast_youtube_dl
+
+    # 1. Host EWMA tracking
+    tiktok_vod_uploader._HOST_EWMA_MS.clear()
+    tiktok_vod_uploader._record_host_latency_ms("http://px:80", "tos16", 1000.0)
+    tiktok_vod_uploader._record_host_latency_ms("http://px:80", "tos16", 500.0)
+    assert tiktok_vod_uploader._HOST_EWMA_MS[("http://px:80", "tos16")] == pytest.approx(700.0) if "pytest" in globals() else 690.0 <= tiktok_vod_uploader._HOST_EWMA_MS[("http://px:80", "tos16")] <= 710.0
+
+    # 2. FastDL telemetry bounded store + lookup
+    p = tmp_path / "vid.mp4"
+    yt_core._record_fastdl_telemetry(str(p), {"extract_ms": 118.0, "dl_total_ms": 622.0, "itag": "135/139"})
+    got = yt_core.get_recent_fastdl_telemetry(str(p))
+    assert got["extract_ms"] == 118.0
+    assert got["itag"] == "135/139"
+
+    # 3. prewarm_youtube_fast_client hits generate_204 + 6 parallel GGC HEAD sockets
+    hits = []
+
+    class FakeSess:
+        def get(self, url, timeout=None):
+            hits.append(("GET", url))
+
+        def head(self, url, timeout=None):
+            hits.append(("HEAD", url))
+
+    monkeypatch.setattr(fast_youtube_dl, "has_aac_mf_encoder", lambda: True)
+    monkeypatch.setattr(fast_youtube_dl, "_get_yt_session", lambda: FakeSess())
+    monkeypatch.setattr(fast_youtube_dl, "_LAST_GGC_HOST", "rr3---test.googlevideo.com")
+    assert fast_youtube_dl.prewarm_youtube_fast_client(warm_ggc_sockets=6) is True
+    assert hits.count(("GET", "https://www.youtube.com/generate_204")) == 1
+    assert hits.count(("HEAD", "https://rr3---test.googlevideo.com/")) == 6
+
+    # 4. _is_hot_channel respects YOUTUBE_HOT_CHANNELS env
+    monkeypatch.setenv("YOUTUBE_HOT_CHANNELS", "UC_VIP_TEST")
+    assert yt_core._is_hot_channel("UC_VIP_TEST") is True
+
+    # 5. _hot_prewarm_worker runs cleanly with _get_monitor_gen() and calls prewarm_youtube_fast_client
+    warm_calls = []
+    monkeypatch.setattr(yt_core, "_get_monitor_gen", lambda: 7)
+    monkeypatch.setattr(yt_core, "channels_store", type("S", (), {"all_items": lambda _s: {"UC_VIP_TEST": {"active": True, "profile_name": "RT 1"}}})())
+    monkeypatch.setattr(yt_core, "_safe_trigger_prewarm_profile", lambda p: warm_calls.append(("tt", p)))
+    monkeypatch.setattr(fast_youtube_dl, "prewarm_youtube_fast_client", lambda warm_ggc_sockets=6: warm_calls.append(("yt", warm_ggc_sockets)))
+    monkeypatch.setattr(yt_core.stop_event, "is_set", lambda: False)
+    monkeypatch.setattr(yt_core.stop_event, "wait", lambda _t: True)
+    yt_core._ACTIVE_FASTDL_COUNT = 0
+    yt_core._LAST_FASTDL_END_MONO = 0.0
+    yt_core._hot_prewarm_worker(7)
+    assert ("yt", 6) in warm_calls
+    assert ("tt", "RT 1") in warm_calls
+
+    # When a FastDL download is active, _hot_prewarm_worker skips background probes to avoid bandwidth contention
+    warm_calls.clear()
+    yt_core._ACTIVE_FASTDL_COUNT = 1
+    try:
+        yt_core._hot_prewarm_worker(7)
+        assert warm_calls == []
+    finally:
+        yt_core._ACTIVE_FASTDL_COUNT = 0
+
+
+def test_wave2_hedge_115_and_prefer_360p_env(monkeypatch):
+    from youtube_monitor import fast_youtube_dl
+
+    assert tiktok_vod_uploader.MERGED_HEDGED_TICKET_DELAY_SECONDS == 1.15
+    fmts = [
+        {"itag": 136, "url": "https://x/136", "contentLength": str(18 * 1024 * 1024)},
+        {"itag": 135, "url": "https://x/135", "contentLength": str(9 * 1024 * 1024)},
+        {"itag": 134, "url": "https://x/134", "contentLength": str(4 * 1024 * 1024)},
+        {"itag": 140, "url": "https://x/140", "contentLength": str(2 * 1024 * 1024)},
+        {"itag": 139, "url": "https://x/139", "contentLength": str(700 * 1024)},
+    ]
+    monkeypatch.setenv("FASTDL_PREFER_360P", "1")
+    v360, a360 = fast_youtube_dl._select_best_ios_streams(fmts, quality="720p", allow_av1=False)
+    assert v360["itag"] == 134
+    assert a360["itag"] == 139
+    monkeypatch.delenv("FASTDL_PREFER_360P", raising=False)
+    v480, _ = fast_youtube_dl._select_best_ios_streams(fmts, quality="720p", allow_av1=False)
+    assert v480["itag"] == 135
+
+
+def test_wave3_parallel_t0_fastdl_and_hedge_winner_telemetry(tmp_path, monkeypatch):
+    from youtube_monitor import fast_youtube_dl
+    import time as _t
+
+    # 1. _download_stream_worksteal_hedged pre-resolves 302 redirect ONCE (avoids 6x redirect overhead on new videos)
+    calls = []
+
+    class FakeResp:
+        def __init__(self, status=200, n=0, loc=None):
+            self.status_code = status
+            self.content = b"A" * n
+            self.headers = {"Location": loc} if loc else {}
+
+        def raise_for_status(self):
+            pass
+
+    class FakeSess:
+        def get(self, url, headers=None, allow_redirects=True, timeout=None):
+            calls.append((url, allow_redirects))
+            if len(calls) == 1:
+                assert allow_redirects is False
+                return FakeResp(status=302, loc="https://rr1.googlevideo.com/real?sig=ok&range=0-1")
+            assert url.startswith("https://rr1.googlevideo.com/real?sig=ok")
+            rng = url.split("&range=")[1].split("&")[0]
+            a, b = map(int, rng.split("-"))
+            return FakeResp(status=200, n=b - a + 1)
+
+    total = 1536 * 1024
+    got = fast_youtube_dl._download_stream_worksteal_hedged(
+        FakeSess(), "https://example/videoplayback?id=1", total, "UA", block_size=512 * 1024, max_workers=3, timeout=5.0
+    )
+    assert len(got) == total
+    assert calls[0][1] is False  # single 302 pre-resolve
+    assert len(calls) == 4       # 1 pre-resolve + 3 parallel blocks on real_url
+
+    # 2. upload_video sorts tickets by EWMA host latency and reports hedge_winner + primary_error
+    vf = tmp_path / "ewma.mp4"
+    vf.write_bytes(b"B" * 2048)
+    px_key = "http://127.0.0.1:8080"
+    tiktok_vod_uploader._HOST_EWMA_MS.clear()
+    tiktok_vod_uploader._record_host_latency_ms(px_key, "tos19", 1800.0)
+    tiktok_vod_uploader._record_host_latency_ms(px_key, "tos16", 600.0)
+
+    t19 = {"upload_host": "tos19", "store_uri": "u19", "store_auth": "a19", "vid": "v19"}
+    t16 = {"upload_host": "tos16", "store_uri": "u16", "store_auth": "a16", "vid": "v16"}
+    auth_d = {"user_id": "1", "session_token": "tok", "secret_access_key": "sec", "store_region": "us"}
+    order = []
+
+    def fake_1shot(self, app_d, _vb, _ad, session_override=None, precomputed_crc=None):
+        order.append(app_d["upload_host"])
+        if len(order) == 1:
+            raise tiktok_vod_uploader.VodUploadError("HTTP 503 primary boom")
+        return {"vid": app_d["vid"], "video_meta": {}, "request_id": "r"}
+
+    monkeypatch.setattr(tiktok_vod_uploader.TikTokVodUploader, "get_or_refresh_upload_auth", lambda self, force_refresh=False: (auth_d, True))
+    monkeypatch.setattr(tiktok_vod_uploader.TikTokVodUploader, "consume_prefetched_apply_pair", lambda self, wait_timeout=5.0: [t19, t16])
+    monkeypatch.setattr(tiktok_vod_uploader.TikTokVodUploader, "step34_merged_single_shot", fake_1shot)
+
+    up = tiktok_vod_uploader.TikTokVodUploader(
+        session_cookies={"sessionid": "sid"},
+        proxy_cfg={"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"},
+        use_session_pool=False,
+    )
+    res = up.upload_video(vf)
+    assert order == ["tos16", "tos19"]  # faster EWMA host tried first!
+    assert res.timings_ms["hedge_fired"] is True
+    assert res.timings_ms["hedge_winner"] == "backup_after_error"
+    assert "HTTP 503 primary boom" in res.timings_ms["primary_error"]
+
+
+def test_policy_2b_monitor_skips_download_when_profile_stopped_or_capped(monkeypatch):
+    import datetime as _dt
+    import main
+    from youtube_monitor import core as yt_core
+
+    pname = "_TEST_2B_PROFILE"
+    today_str = _dt.datetime.now().strftime("%Y-%m-%d")
+    main.profiles[pname] = {
+        "running": False,
+        "uploads_today_date": today_str,
+        "uploads_today_count": 0,
+        "config": {"max_uploads_per_day": 2},
+    }
+    monkeypatch.setattr(main, "get_lifecycle", lambda _p: type("LC", (), {"is_cancelled": False})())
+    try:
+        # 1. Stopped profile -> denied
+        ok, reason = main._is_profile_accepting_new_video(pname)
+        assert ok is False and reason == "profile_not_running"
+
+        # 2. Running but daily limit reached -> denied
+        main.profiles[pname]["running"] = True
+        main.profiles[pname]["uploads_today_count"] = 2
+        ok2, reason2 = main._is_profile_accepting_new_video(pname)
+        assert ok2 is False and "daily_limit_reached" in reason2
+
+        # 3. Running and under daily limit -> allowed
+        main.profiles[pname]["uploads_today_count"] = 1
+        ok3, _ = main._is_profile_accepting_new_video(pname)
+        assert ok3 is True
+
+        # 4. _register_detected_video skips enqueue/download and marks video seen when callback denies
+        marked = []
+        enqueued = []
+
+        class FakeStore:
+            def get_meta(self, _cid):
+                return {"active": True, "profile_name": pname, "seen": set()}
+
+            def should_reject_by_watermark(self, *_a):
+                return False
+
+            def mark_seen_only(self, cid, vid):
+                marked.append((cid, vid))
+
+            def update_watermark(self, *_a):
+                pass
+
+        monkeypatch.setattr(yt_core, "channels_store", FakeStore())
+        monkeypatch.setattr(yt_core, "_is_pending", lambda *_a: False)
+        monkeypatch.setattr(yt_core, "download_queue", type("Q", (), {"put": lambda _s, x: enqueued.append(x)})())
+        yt_core.set_profile_accepting_callback(lambda _p: (False, "profile_not_running"))
+        try:
+            res = yt_core._register_detected_video("UC_2B", "VID_2B_SKIP", "", "", "API_HOT_POLL")
+            assert res is False
+            assert marked == [("UC_2B", "VID_2B_SKIP")]
+            assert enqueued == []
+        finally:
+            yt_core.set_profile_accepting_callback(None)
+    finally:
+        main.profiles.pop(pname, None)
+
+
+
+
+
+
+
+
 

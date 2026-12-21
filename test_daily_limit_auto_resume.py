@@ -111,10 +111,10 @@ class DailyLimitMainFlowTests(unittest.TestCase):
         self.assertIn("root.after(200, reconcile_daily_resumes)", self.main_source)
 
     def test_skip_waiting_startup_honors_user_requirement(self):
-        """Kiem tra tinh nang bo qua video cu/bo lo khi auto-resume duoc noi day du."""
-        self.assertIn("def _reconcile_startup_folder(profile_name, folder, generation, skip_waiting=False):", self.main_source)
+        """Kiem tra tinh nang bo qua video cu/bo lo mac dinh skip_waiting=True."""
+        self.assertIn("def _reconcile_startup_folder(profile_name, folder, generation, skip_waiting=True):", self.main_source)
         self.assertIn("is_waiting = (not skip_waiting) and rec is not None and rec.state == DeliveryState.WAITING_PROFILE", self.main_source)
-        self.assertIn("def start_profile(name=None, skip_waiting_startup=False):", self.main_source)
+        self.assertIn("def start_profile(name=None, skip_waiting_startup=True):", self.main_source)
         self.assertIn("skip_waiting=skip_waiting_startup", self.main_source)
 
     def test_watchdog_filters_older_than_watch_started_at(self):

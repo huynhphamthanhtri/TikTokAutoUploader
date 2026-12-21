@@ -11,6 +11,7 @@ Thực hiện:
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +44,10 @@ GOOGLE_HUB_PUBLISH_URL = "https://pubsubhubbub.appspot.com/publish"
 YOUTUBE_ATOM_FEED_URL = "https://www.youtube.com/xml/feeds/videos.xml?channel_id={}"
 YOUTUBE_RSS_CONTENT_URL = "https://www.youtube.com/feeds/videos.xml?channel_id={}"
 YOUTUBE_PLAYLIST_ITEMS_REST_URL = "https://www.googleapis.com/youtube/v3/playlistItems"
+YOUTUBE_ACTIVITIES_REST_URL = "https://www.googleapis.com/youtube/v3/activities"
+HOT_POLL_DEFAULT_INTERVAL_SECONDS = 1.0
+HOT_POLL_MIN_INTERVAL_SECONDS = 0.5
+API_UNITS_PER_KEY_DAY = 10000
 
 
 def ping_google_hub(channel_id: str, timeout: Tuple[float, float] = (3.0, 5.0)) -> bool:
@@ -77,6 +82,8 @@ def _channel_to_uploads_playlist(channel_id: str) -> str:
 class PredictiveScheduler:
     """Bộ điều phối 2 tầng cho YouTube Monitor."""
 
+    BAD_PLAYLIST_COOLDOWN_SECONDS = 3600.0
+
     def __init__(
         self,
         channels_store: Any,
@@ -106,6 +113,11 @@ class PredictiveScheduler:
         self._fast_track_channels: Set[str] = set()
         self._lock = threading.RLock()
         self._last_safety_net_at: float = 0.0
+        self._bad_playlist_cooldown: Dict[str, float] = {}
+        self._no_key_log_ts: float = 0.0
+        self._daily_units_used: int = 0
+        self._daily_units_date: str = ""
+        self._budget_log_ts: float = 0.0
         self._learner = ScheduleLearner(DEFAULT_TIMEZONE)
         self._rss_session = requests.Session()
         retries = Retry(total=2, backoff_factor=0.3, status_forcelist=[500, 502, 503, 504], raise_on_status=False)
@@ -328,6 +340,155 @@ class PredictiveScheduler:
             or hasattr(exec_pool, "assert_called")
         )
 
+    def _record_api_units(self, units: int = 1) -> None:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self._lock:
+            if self._daily_units_date != today:
+                self._daily_units_date = today
+                self._daily_units_used = 0
+            self._daily_units_used += max(0, int(units))
+
+    def _get_daily_units_used(self) -> int:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self._lock:
+            if self._daily_units_date != today:
+                return 0
+            return self._daily_units_used
+
+    def _daily_quota_budget(self) -> int:
+        status_fn = getattr(self.key_manager, "get_all_status", None)
+        if callable(status_fn):
+            try:
+                statuses = status_fn() or []
+                total_keys = len(statuses)
+                if total_keys > 0:
+                    return total_keys * API_UNITS_PER_KEY_DAY
+            except Exception:
+                pass
+        get_keys = getattr(self.key_manager, "get_keys", None)
+        if callable(get_keys):
+            try:
+                return max(1, len(get_keys())) * API_UNITS_PER_KEY_DAY
+            except Exception:
+                pass
+        return API_UNITS_PER_KEY_DAY
+
+    def _effective_hot_interval(self, base_interval: float) -> Optional[float]:
+        """Điều tiết chu kỳ Tier 1 HOT theo % quota đã dùng trong ngày."""
+        base = max(HOT_POLL_MIN_INTERVAL_SECONDS, float(base_interval or HOT_POLL_DEFAULT_INTERVAL_SECONDS))
+        budget = max(1, self._daily_quota_budget())
+        ratio = self._get_daily_units_used() / budget
+        if ratio >= 0.95:
+            now_ts = time.time()
+            with self._lock:
+                if now_ts - self._budget_log_ts >= 60.0:
+                    self._budget_log_ts = now_ts
+                    logger.warning(f"[BudgetGuard] Quota ngày đạt {ratio * 100:.1f}% -> tạm dừng Tier 1 HOT poll, chỉ giữ WebSub.")
+            return None
+        if ratio >= 0.85:
+            return max(base, 3.0)
+        if ratio >= 0.70:
+            return max(base, 1.5)
+        return base
+
+    def _get_hot_channel_ids(self) -> List[str]:
+        """Lấy danh sách kênh Tier 1 HOT từ config kênh (hot_poll/priority=hot) hoặc env YOUTUBE_HOT_CHANNELS."""
+        env_raw = os.environ.get("YOUTUBE_HOT_CHANNELS", "")
+        env_cids = {x.strip() for x in env_raw.split(",") if x.strip()}
+        hot: List[str] = []
+        for cid, meta in self.channels_store.all_items().items():
+            if not meta.get("active", True):
+                continue
+            is_hot = (
+                cid in env_cids
+                or bool(meta.get("hot_poll"))
+                or str(meta.get("priority") or "").strip().lower() == "hot"
+            )
+            if is_hot:
+                hot.append(cid)
+        return hot
+
+    def _get_hot_poll_base_interval(self) -> float:
+        env_val = os.environ.get("YOUTUBE_HOT_POLL_INTERVAL", "").strip()
+        if env_val:
+            try:
+                return max(HOT_POLL_MIN_INTERVAL_SECONDS, float(env_val))
+            except ValueError:
+                pass
+        cfg_raw = self.settings_provider() if self.settings_provider else {}
+        if isinstance(cfg_raw, dict) and cfg_raw.get("hot_poll_interval_seconds") is not None:
+            try:
+                return max(HOT_POLL_MIN_INTERVAL_SECONDS, float(cfg_raw["hot_poll_interval_seconds"]))
+            except (TypeError, ValueError):
+                pass
+        return HOT_POLL_DEFAULT_INTERVAL_SECONDS
+
+    def _fetch_activities_rest(
+        self,
+        channel_id: str,
+        max_results: int,
+        action_desc: str = "activities",
+        max_key_rotations: int = 3,
+    ) -> Dict[str, Any]:
+        """Gọi trực tiếp YouTube Data API v3 activities.list (~92ms RTT, 1 unit/call) với Keep-Alive pool."""
+        attempted_keys: Set[str] = set()
+        last_error: Optional[Exception] = None
+        for _ in range(max(1, max_key_rotations)):
+            chosen_key: Optional[str] = None
+            for _step in range(max(1, len(self.key_manager.get_keys()) if callable(getattr(self.key_manager, "get_keys", None)) else 1)):
+                cand = self.key_manager.get_active_key()
+                if cand and cand not in attempted_keys:
+                    chosen_key = cand
+                    break
+            if not chosen_key:
+                break
+            attempted_keys.add(chosen_key)
+
+            params = {
+                "part": "snippet,contentDetails",
+                "channelId": channel_id,
+                "maxResults": max_results,
+                "fields": "items(snippet/publishedAt,contentDetails/upload/videoId)",
+                "key": chosen_key,
+            }
+            self._record_api_units(1)
+            try:
+                r = self._api_session.get(YOUTUBE_ACTIVITIES_REST_URL, params=params, timeout=(2.5, 4.5))
+            except Exception as net_err:
+                last_error = net_err
+                if callable(getattr(self.key_manager, "handle_rest_error", None)):
+                    self.key_manager.handle_rest_error(chosen_key, 0, str(net_err))
+                continue
+
+            if r.status_code == 200:
+                if callable(getattr(self.key_manager, "mark_key_success", None)):
+                    self.key_manager.mark_key_success(chosen_key)
+                raw_items = (r.json() or {}).get("items") or []
+                norm_items = []
+                for it in raw_items:
+                    vid = (((it.get("contentDetails") or {}).get("upload") or {}).get("videoId"))
+                    if not vid:
+                        continue
+                    pub = (it.get("snippet") or {}).get("publishedAt") or ""
+                    norm_items.append({
+                        "snippet": {"publishedAt": pub},
+                        "contentDetails": {"videoId": vid, "videoPublishedAt": pub},
+                    })
+                return {"items": norm_items}
+
+            err_type = (
+                self.key_manager.handle_rest_error(chosen_key, r.status_code, r.text)
+                if callable(getattr(self.key_manager, "handle_rest_error", None))
+                else "SERVER_ERROR"
+            )
+            last_error = RuntimeError(f"YouTube REST HTTP {r.status_code} ({err_type}) on {action_desc}")
+            if err_type == "BAD_REQUEST":
+                raise last_error
+
+        if last_error is not None:
+            raise last_error
+        raise ValueError(f"Không có YouTube API key khả dụng cho {action_desc}")
+
     def _fetch_playlist_items_rest(
         self,
         uploads_id: str,
@@ -356,6 +517,7 @@ class PredictiveScheduler:
                 "fields": "items(snippet(publishedAt,resourceId/videoId),contentDetails(videoId,videoPublishedAt))",
                 "key": chosen_key,
             }
+            self._record_api_units(1)
             try:
                 r = self._api_session.get(YOUTUBE_PLAYLIST_ITEMS_REST_URL, params=params, timeout=(3.0, 6.0))
             except Exception as net_err:
@@ -382,10 +544,45 @@ class PredictiveScheduler:
             raise last_error
         raise ValueError(f"Không có YouTube API key khả dụng cho {action_desc}")
 
-    def poll_channel_via_api(self, channel_id: str, source: str = "API_PREDICTIVE", max_results: int = 2) -> int:
-        """Kiểm tra video mới nhất của 1 kênh qua playlist uploads (1 unit quota)."""
+    def _has_usable_api_key(self) -> bool:
+        """Kiểm tra pool có API key khả dụng mà không làm xoay vòng round-robin index."""
+        status_fn = getattr(self.key_manager, "get_all_status", None)
+        if callable(status_fn):
+            try:
+                statuses = status_fn()
+                return any(str(s.get("status") or "").upper() == "ACTIVE" for s in (statuses or []))
+            except Exception:
+                return True
+        return self._use_mocked_google_client()
+
+    def _log_no_key_throttled(self, source: str) -> None:
+        now_ts = time.time()
+        with self._lock:
+            if now_ts - self._no_key_log_ts < 60.0:
+                return
+            self._no_key_log_ts = now_ts
+        logger.debug(f"[{source}] Bỏ qua tạm thời: chưa có YouTube API key khả dụng trong pool.")
+
+    def poll_channel_via_api(
+        self,
+        channel_id: str,
+        source: str = "API_PREDICTIVE",
+        max_results: int = 2,
+        *,
+        prefer_activities: bool = False,
+    ) -> int:
+        """Kiểm tra video mới nhất của 1 kênh (1 unit quota).
+
+        - Khi ``source == "API_HOT_POLL"`` hoặc ``prefer_activities=True``: dùng ``activities.list``
+          (~92ms RTT, nhanh gấp 3× ``playlistItems.list``), fallback sang ``playlistItems.list`` nếu rỗng.
+        """
         meta = self.channels_store.get_meta(channel_id) or {}
         if not meta.get("active", True):
+            return 0
+        if time.time() < self._bad_playlist_cooldown.get(channel_id, 0.0):
+            return 0
+        if not self._has_usable_api_key():
+            self._log_no_key_throttled(source)
             return 0
         current = self.current_windows(channel_id)
         if self._window_completed(channel_id):
@@ -394,6 +591,7 @@ class PredictiveScheduler:
         uploads_id = meta.get("uploads_playlist_id") or _channel_to_uploads_playlist(channel_id)
         detected_count = 0
         now_iso = self.clock().isoformat()
+        use_activities = bool(prefer_activities or source == "API_HOT_POLL")
 
         try:
             if self._use_mocked_google_client():
@@ -407,6 +605,12 @@ class PredictiveScheduler:
                 resp = self.key_manager.execute_with_pool(
                     _call_pred,
                     action_desc=f"predictive_poll {channel_id}",
+                )
+            elif use_activities:
+                resp = self._fetch_activities_rest(
+                    channel_id=channel_id,
+                    max_results=max_results,
+                    action_desc=f"hot_activities {channel_id}",
                 )
             else:
                 resp = self._fetch_playlist_items_rest(
@@ -432,7 +636,17 @@ class PredictiveScheduler:
                         logger.info(f"[{source}] Phát hiện video mới {vid} kênh {channel_id}")
 
         except Exception as e:
-            logger.warning(f"[{source}] Lỗi poll API kênh {channel_id}: {e}")
+            err_msg = str(e)
+            low_msg = err_msg.lower()
+            if "404" in low_msg or "playlistnotfound" in low_msg:
+                self._bad_playlist_cooldown[channel_id] = time.time() + self.BAD_PLAYLIST_COOLDOWN_SECONDS
+                logger.warning(
+                    f"[{source}] Tạm dừng API poll kênh {channel_id} trong 60 phút do HTTP 404 playlistNotFound: {err_msg}"
+                )
+            elif "không có youtube api key" in low_msg:
+                self._log_no_key_throttled(source)
+            else:
+                logger.warning(f"[{source}] Lỗi poll API kênh {channel_id}: {e}")
 
         return detected_count
 
@@ -495,7 +709,9 @@ class PredictiveScheduler:
                     self._update_channel_learned_schedule(cid, published)
 
         if failed_cids and not self.stop_event.is_set():
-            if len(failed_cids) == 1:
+            if not self._has_usable_api_key():
+                self._log_no_key_throttled("API_SAFETY_NET")
+            elif len(failed_cids) == 1:
                 total_detected += self.poll_channel_via_api(failed_cids[0], source="API_SAFETY_NET", max_results=2)
             else:
                 with ThreadPoolExecutor(max_workers=min(8, len(failed_cids))) as executor:
@@ -587,6 +803,9 @@ class PredictiveScheduler:
 
     def _check_and_run_periodic_relearn(self) -> None:
         """Kiểm tra và thực hiện tính lại lịch định kỳ 3 ngày cho kênh active."""
+        if not self._has_usable_api_key():
+            self._log_no_key_throttled("RELEARN")
+            return
         now_dt = self.clock()
         for cid, meta in self.channels_store.all_items().items():
             if self.stop_event.is_set():
@@ -652,19 +871,45 @@ class PredictiveScheduler:
             return True
 
     def run_loop(self) -> None:
-        """Vòng lặp chính của scheduler."""
-        logger.info("[Scheduler] Predictive Scheduler started with configurable polling")
+        """Vòng lặp chính 3-Tier của scheduler:
+        - Tier 1 HOT (`hot_poll`/`priority=hot`/`YOUTUBE_HOT_CHANNELS`): micro-poll `activities.list` (~92ms RTT) có Budget Guard.
+        - Tier 1 WINDOW (cửa sổ dự đoán): micro-poll song song qua `playlistItems.list` / `activities.list`.
+        - Tier 2 WARM (ngoài cửa sổ): WebSub + Safety Net định kỳ.
+        """
+        logger.info("[Scheduler] Predictive Scheduler started (3-Tier + activities.list Budget Guard)")
         last_hub_pulse_at = 0.0
         while not self.stop_event.is_set():
             now = time.time()
             active_cids = self.get_active_channels_now()
+            hot_cids = self._get_hot_channel_ids()
+            hot_interval = self._effective_hot_interval(self._get_hot_poll_base_interval()) if hot_cids else None
 
             # Pulse ping định kỳ 60s/lần cho Google Hub để giữ cho WebSub luôn tươi mới
             if now - last_hub_pulse_at >= 60.0:
                 last_hub_pulse_at = now
                 self.ping_all_active_hubs_async()
 
-            if active_cids:
+            if hot_cids and hot_interval is not None:
+                t_hot0 = time.monotonic()
+                if len(hot_cids) == 1:
+                    self.poll_channel_via_api(hot_cids[0], source="API_HOT_POLL", max_results=1, prefer_activities=True)
+                else:
+                    with ThreadPoolExecutor(max_workers=min(12, len(hot_cids))) as executor:
+                        list(executor.map(
+                            lambda c: self.poll_channel_via_api(c, source="API_HOT_POLL", max_results=1, prefer_activities=True) if not self.stop_event.is_set() else 0,
+                            hot_cids,
+                        ))
+                extra_cids = [c for c in active_cids if c not in hot_cids]
+                for c in extra_cids:
+                    if self.stop_event.is_set():
+                        break
+                    self.poll_channel_via_api(c, source="API_PREDICTIVE", max_results=1)
+                if now - self._last_safety_net_at >= self.safety_net_interval:
+                    self.run_safety_net_check()
+                wait_s = max(0.05, hot_interval - (time.monotonic() - t_hot0))
+                self._wake_event.wait(timeout=wait_s)
+                self._wake_event.clear()
+            elif active_cids:
                 # GIAI ĐOẠN 1: Micro-Polling song song trong cửa sổ dự đoán
                 if len(active_cids) == 1:
                     self.poll_channel_via_api(active_cids[0], source="API_PREDICTIVE", max_results=1)

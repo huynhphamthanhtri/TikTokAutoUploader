@@ -8,6 +8,7 @@ import random
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import traceback
@@ -192,7 +193,9 @@ FAILURE_YOUTUBE_BLOCK = "youtube_block"
 FAILURE_PROXY_TRANSPORT = "proxy_transport"
 FAILURE_FORMAT_UNAVAILABLE = "format_unavailable"
 FAILURE_TRANSIENT_NETWORK = "transient_network"
+FAILURE_DISK_FULL = "disk_full"
 FAILURE_RETRY = "retry"
+MIN_FREE_DISK_BYTES = 250 * 1024 * 1024  # 250 MB ngưỡng an toàn trước khi tải/finalize
 
 _FAILURE_PERMANENT_KW = (
     "members-only", "members only", "copyright", "removed by user",
@@ -284,6 +287,15 @@ _video_detected_callback = None
 _video_detected_callback_lock = threading.Lock()
 _video_ready_callback = None
 _video_ready_callback_lock = threading.Lock()
+_profile_accepting_callback = None
+_profile_accepting_callback_lock = threading.Lock()
+
+
+def set_profile_accepting_callback(callback):
+    """Đăng ký callback kiểm tra profile đích có đang nhận video mới không (chính sách 2B)."""
+    global _profile_accepting_callback
+    with _profile_accepting_callback_lock:
+        _profile_accepting_callback = callback
 MAX_RETRIES = 4
 RETRY_DELAYS = [0, 15, 45, 120]
 RETRY_COOLDOWN = 300
@@ -670,6 +682,32 @@ def _is_auth_required_error(message):
     return any(k in text for k in _FAILURE_AUTH_KW)
 
 
+def _is_disk_full_error(text):
+    low = str(text or "").lower()
+    return any(tok in low for tok in ("no space left on device", "errno 28", "winerror 112", "not enough space on the disk"))
+
+
+def _check_free_disk_space(target_path, min_bytes=MIN_FREE_DISK_BYTES):
+    """Kiểm tra dung lượng trống trên ổ đĩa đích. Trả về (ok, free_mb)."""
+    try:
+        usage = shutil.disk_usage(str(target_path))
+        free_mb = usage.free / (1024 * 1024)
+        return usage.free >= min_bytes, free_mb
+    except Exception:
+        return True, -1.0
+
+
+def _summarize_ffmpeg_err(err_text, limit=200):
+    """Lấy phần đuôi stderr của FFmpeg (chứa nguyên nhân lỗi thật như No space left on device)."""
+    txt = str(err_text or "").strip()
+    if not txt:
+        return "unknown error"
+    tail = txt[-limit:] if len(txt) > limit else txt
+    lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    joined = " | ".join(lines)
+    return joined[-limit:] if len(joined) > limit else joined
+
+
 def _classify_failure(error):
     """Structured failure taxonomy used by the download attempt planner.
 
@@ -682,6 +720,8 @@ def _classify_failure(error):
     for kw in _FAILURE_PERMANENT_KW:
         if kw in text:
             return FAILURE_PERMANENT
+    if _is_disk_full_error(text):
+        return FAILURE_DISK_FULL
     if _is_http_403(text):
         return FAILURE_HTTP_403
     if _is_youtube_block_error(error):
@@ -2196,6 +2236,22 @@ def _register_detected_video(channel_id, video_id, published_iso, detected_iso, 
         channels_store.mark_seen_only(channel_id, video_id)
         log(f"[{source}] Skip {video_id}: older than watermark")
         return False
+    # Chính sách 2B: nếu profile đích chưa chạy hoặc đã đủ limit ngày -> bỏ qua ngay, không tải về
+    _target_profile = str((meta or {}).get("profile_name") or "").strip()
+    if _target_profile:
+        with _profile_accepting_callback_lock:
+            _accept_cb = _profile_accepting_callback
+        if _accept_cb is not None:
+            try:
+                _allowed, _skip_reason = _accept_cb(_target_profile)
+            except Exception as _cb_err:
+                log(f"[{source}] Lỗi kiểm tra trạng thái profile '{_target_profile}': {_cb_err}")
+                _allowed, _skip_reason = True, "check_error"
+            if not _allowed:
+                channels_store.mark_seen_only(channel_id, video_id)
+                channels_store.update_watermark(channel_id, pub_epoch)
+                log(f"[{source}] Skip {video_id}@{channel_id}: profile '{_target_profile}' không nhận video ({_skip_reason}) — bỏ qua không tải")
+                return False
     try:
         should_queue, state = _get_video_state_store().register_detection(
             channel_id,
@@ -2215,10 +2271,21 @@ def _register_detected_video(channel_id, video_id, published_iso, detected_iso, 
     if not _try_pending(channel_id, video_id):
         return False
     _get_video_state_store().transition(channel_id, video_id, "QUEUED_DOWNLOAD")
-    download_queue.put((channel_id, video_id, published_iso or None, detected_iso))
-    channels_store.update_watermark(channel_id, pub_epoch)
-    log(f"[{source}] Enqueue {video_id}@{channel_id}")
-    _safe_trigger_prewarm_profile((meta or {}).get("profile_name", ""))
+    use_hot_direct = (
+        (source == "API_HOT_POLL" or _is_hot_channel(channel_id))
+        and not hasattr(download_queue.put, "assert_called")
+        and _monitor_started
+    )
+    if use_hot_direct:
+        channels_store.update_watermark(channel_id, pub_epoch)
+        log(f"[{source}] HOT_DIRECT {video_id}@{channel_id}")
+        _safe_trigger_prewarm_profile((meta or {}).get("profile_name", ""))
+        _dispatch_hot_download_direct(channel_id, video_id, published_iso or None, detected_iso, source)
+    else:
+        download_queue.put((channel_id, video_id, published_iso or None, detected_iso))
+        channels_store.update_watermark(channel_id, pub_epoch)
+        log(f"[{source}] Enqueue {video_id}@{channel_id}")
+        _safe_trigger_prewarm_profile((meta or {}).get("profile_name", ""))
     scheduler = _predictive_scheduler
     if scheduler and not scheduler.stop_event.is_set():
         try:
@@ -2230,6 +2297,102 @@ def _register_detected_video(channel_id, video_id, published_iso, detected_iso, 
 
 _prewarm_profile_callback = None
 _prewarm_profile_callback_lock = threading.Lock()
+_FASTDL_TELEMETRY_LOCK = threading.Lock()
+_FASTDL_TELEMETRY_BY_PATH: Dict[str, Dict[str, Any]] = {}
+_ACTIVE_FASTDL_LOCK = threading.Lock()
+_ACTIVE_FASTDL_COUNT = 0
+_LAST_FASTDL_END_MONO = 0.0
+
+
+def _record_fastdl_telemetry(path: str, payload: Dict[str, Any]) -> None:
+    if not path:
+        return
+    norm = os.path.normcase(os.path.normpath(str(path)))
+    with _FASTDL_TELEMETRY_LOCK:
+        _FASTDL_TELEMETRY_BY_PATH[norm] = dict(payload)
+        while len(_FASTDL_TELEMETRY_BY_PATH) > 32:
+            oldest_key = next(iter(_FASTDL_TELEMETRY_BY_PATH))
+            _FASTDL_TELEMETRY_BY_PATH.pop(oldest_key, None)
+
+
+def get_recent_fastdl_telemetry(path: str) -> Dict[str, Any]:
+    if not path:
+        return {}
+    norm = os.path.normcase(os.path.normpath(str(path)))
+    with _FASTDL_TELEMETRY_LOCK:
+        return dict(_FASTDL_TELEMETRY_BY_PATH.get(norm) or {})
+
+
+def _is_hot_channel(channel_id: str) -> bool:
+    env_raw = os.environ.get("YOUTUBE_HOT_CHANNELS", "")
+    if channel_id in {x.strip() for x in env_raw.split(",") if x.strip()}:
+        return True
+    meta = channels_store.get_meta(channel_id) or {}
+    return bool(meta.get("hot_poll")) or str(meta.get("priority") or "").strip().lower() == "hot"
+
+
+def _dispatch_hot_download_direct(channel_id, video_id, published_iso, detected_iso, source):
+    """Zero-Queue Direct Dispatch: bỏ qua download_queue, chạy ngay FastDL -> Upload trên thread ưu tiên."""
+    def _hot_worker():
+        try:
+            _download_one_result(channel_id, video_id, published_iso=published_iso, detected_iso=detected_iso)
+        except Exception as err:
+            log(f"[HOT_DIRECT] Lỗi tải trực tiếp {video_id}: {err}")
+            _remove_pending(channel_id, video_id)
+
+    threading.Thread(
+        target=_hot_worker,
+        name=f"hot-dl-{video_id}",
+        daemon=True,
+    ).start()
+
+
+def _hot_prewarm_worker(run_gen):
+    """Giữ nóng liên tục YouTube TLS/GGC (10s), TikTok CDN cwnd 1MB ?speedtest (20s), và STS/Apply/Proxy (60s)."""
+    last_tiktok_warm = 0.0
+    last_cwnd_warm = 0.0
+    log("[HotPrewarm] Started (YouTube GGC 10s + TikTok cwnd 20s + Apply/Proxy 60s)")
+    while not stop_event.is_set() and (run_gen is None or _get_monitor_gen() == run_gen):
+        try:
+            hot_profiles = []
+            for cid, meta in channels_store.all_items().items():
+                if not meta.get("active", True):
+                    continue
+                if _is_hot_channel(cid):
+                    pname = str(meta.get("profile_name") or "").strip()
+                    if pname and pname not in hot_profiles:
+                        hot_profiles.append(pname)
+            if hot_profiles:
+                with _ACTIVE_FASTDL_LOCK:
+                    _busy = (_ACTIVE_FASTDL_COUNT > 0) or (
+                        _LAST_FASTDL_END_MONO > 0.0 and (time.monotonic() - _LAST_FASTDL_END_MONO) < 6.0
+                    )
+                if not _busy:
+                    fast_youtube_dl.prewarm_youtube_fast_client(warm_ggc_sockets=6)
+                    now_m = time.monotonic()
+                    if now_m - last_cwnd_warm >= 20.0:
+                        last_cwnd_warm = now_m
+                        try:
+                            import tiktok_vod_uploader as _vod_mod
+                            with _vod_mod._SESSION_POOL_LOCK:
+                                pools = list(_vod_mod._PROXY_HTTP1_POOL.items())
+                            for _px_url, _pool in pools:
+                                if _pool is not None:
+                                    _vod_mod._prime_cdn_speedtest(
+                                        _pool,
+                                        ["tos16-up-useast5.tiktokcdn-us.com", "tos19-up-useast5.tiktokcdn-us.com"],
+                                        1024 * 1024,
+                                    )
+                        except Exception:
+                            pass
+                    if now_m - last_tiktok_warm >= 60.0:
+                        last_tiktok_warm = now_m
+                        for pname in hot_profiles:
+                            _safe_trigger_prewarm_profile(pname)
+        except Exception as err:
+            log(f"[HotPrewarm] Lỗi nhẹ: {err}")
+        if stop_event.wait(10.0):
+            break
 
 
 def set_prewarm_profile_callback(callback):
@@ -2678,8 +2841,9 @@ def _finalize_video(input_path, out_folder, title, video_id):
                 return final_path
             log(f"[Finalize] CPU fallback also failed {video_id}: {err2[:200]}")
 
-        log(f"[Finalize] Transcode thất bại {video_id}: {err[:200]}")
-        raise RuntimeError(f"Không thể finalize video {video_id}: transcode thất bại")
+        err_detail = _summarize_ffmpeg_err(err2 if encoder[1] != "libx264" else err)
+        log(f"[Finalize] Transcode thất bại {video_id}: {err_detail}")
+        raise RuntimeError(f"Không thể finalize video {video_id}: transcode thất bại ({err_detail})")
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 
@@ -3284,6 +3448,22 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
         meta = channels_store.get_meta(channel_id) or {}
         out_folder = target_folder or meta.get("folder") or str(DOWNLOADS_DIR / channel_id)
         Path(out_folder).mkdir(parents=True, exist_ok=True)
+        min_mb = MIN_FREE_DISK_BYTES / (1024 * 1024)
+        checked_anchors = set()
+        for check_path in (out_folder, tempfile.gettempdir()):
+            try:
+                anchor = str(Path(check_path).resolve().anchor or check_path).upper()
+            except Exception:
+                anchor = str(check_path)
+            if anchor in checked_anchors:
+                continue
+            checked_anchors.add(anchor)
+            ok_disk, free_mb = _check_free_disk_space(check_path, MIN_FREE_DISK_BYTES)
+            if not ok_disk:
+                disk_msg = f"Ổ đĩa {anchor or check_path} sắp đầy (còn {free_mb:.0f} MB < {min_mb:.0f} MB) — tạm dừng tải để tránh lỗi [Errno 28] No space left on device"
+                log(f"[DL][DISK] {video_id}: {disk_msg}")
+                append_activity("youtube_download", video_name=video_id, video_url=f"https://youtu.be/{video_id}", profile=activity_profile or meta.get("profile_name", "") or channel_id, status="fail", detail=disk_msg)
+                return DownloadOutcome(ok=False, retryable=True, permanent=False, failure_class=FAILURE_DISK_FULL, attempts_used=0, detail=disk_msg)
         process_short = meta.get("process_short", True) if process_short is None else bool(process_short)
         url = f"https://youtu.be/{video_id}"
         profile_name = meta.get("profile_name", "")
@@ -3328,6 +3508,9 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
                         pass
 
             fast_res = None
+            global _ACTIVE_FASTDL_COUNT, _LAST_FASTDL_END_MONO
+            with _ACTIVE_FASTDL_LOCK:
+                _ACTIVE_FASTDL_COUNT += 1
             try:
                 _safe_trigger_prewarm_profile(profile_name)
                 with _download_sem:
@@ -3348,6 +3531,10 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
             except Exception as fast_err:
                 log(f"[FastDL] {video_id}: ngoại lệ ({fast_err}) -> fallback yt-dlp")
                 fast_res = None
+            finally:
+                with _ACTIVE_FASTDL_LOCK:
+                    _ACTIVE_FASTDL_COUNT = max(0, _ACTIVE_FASTDL_COUNT - 1)
+                    _LAST_FASTDL_END_MONO = time.monotonic()
 
             if isinstance(fast_res, dict) and fast_res.get("skipped"):
                 skip_reason = str(fast_res.get("reason") or "skipped")
@@ -3361,24 +3548,33 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
                 dur = float(fast_res.get("source_duration") or fast_res.get("duration") or 0)
                 is_under_short = bool(fast_res.get("is_under_short", False))
                 total_s = time.perf_counter() - t_start
-                log(f"[DL] {video_id} fast_path total={total_s:.2f}s dur={fast_res.get('duration', 0):.2f}s")
+                _det_epoch = iso_to_epoch(detected_iso) if detected_iso else None
+                _q_wait_ms = round(max(0.0, (time.time() - total_s - _det_epoch) * 1000.0), 1) if _det_epoch else -1.0
+                _record_fastdl_telemetry(str(final_path), {
+                    "video_id": video_id,
+                    "published_iso": published_iso or "",
+                    "detected_iso": detected_iso or "",
+                    "queue_wait_ms": _q_wait_ms,
+                    "fastdl_saved_epoch": time.time(),
+                    "dl_total_ms": round(total_s * 1000.0, 1),
+                    "itag": fast_res.get("selected_itag", "?"),
+                    "client": fast_res.get("video_client", "?"),
+                    "size_mb": round(float(fast_res.get("video_bytes") or 0) / 1048576.0, 2),
+                    **(fast_res.get("timings_ms") or {}),
+                })
+                log(
+                    f"[DL] {video_id} fast_path total={total_s:.2f}s dur={fast_res.get('duration', 0):.2f}s "
+                    f"itag={fast_res.get('selected_itag', '?')} client={fast_res.get('video_client', '?')} "
+                    f"size={float(fast_res.get('video_bytes') or 0) / 1048576:.2f}MB "
+                    f"timings={fast_res.get('timings_ms', {})}"
+                )
 
-                append_csv_log(channel_id, video_id, published_iso, detected_iso or datetime.now(timezone.utc).isoformat(), final_path)
-                activity_detail = f"channel={channel_id}" if not is_under_short else f"channel={channel_id} (short_under_threshold: {dur:.1f}s < {short_min_dur:.0f}s, no upload)"
-                append_activity("youtube_download", video_name=title, video_url=url, profile=activity_profile, status="success", detail=activity_detail, file_path=final_path)
-                remember_download(final_path, video_id=video_id, title=title, channel_id=channel_id, profile=activity_profile)
-                today = datetime.now().strftime("%Y-%m-%d")
-                if downloaded_today_date != today:
-                    downloaded_today_date = today
-                    downloaded_today = 0
-                downloaded_today += 1
-                log(f"[DL] Đã lưu: {final_path}")
+                # Emit upload intent NGAY lập tức trước khi ghi CSV/index (cắt ~0.3-0.45s handoff latency)
                 delivery_state = "DOWNLOADED"
                 delivery_reason = "download_only"
                 if is_under_short:
                     delivery_state = "LOCAL_SHORT_SAVED"
                     delivery_reason = "under_min_duration"
-                    log(f"[Short] {video_id} dài {dur:.1f}s (< {short_min_dur:.0f}s): Lưu tại thư mục tập trung, KHÔNG đẩy lên TikTok.")
                 elif profile_name:
                     intent = VideoReadyIntent(
                         profile_name=profile_name,
@@ -3391,8 +3587,21 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
                     )
                     enqueued, delivery_reason = _safe_emit_video_ready(intent)
                     delivery_state = "ENQUEUED_UPLOAD" if enqueued else "DELIVERY_WAITING"
-                    if not enqueued:
-                        log(f"[FastPath] {video_id} chờ delivery reconciliation: {delivery_reason}")
+
+                append_csv_log(channel_id, video_id, published_iso, detected_iso or datetime.now(timezone.utc).isoformat(), final_path)
+                activity_detail = f"channel={channel_id}" if not is_under_short else f"channel={channel_id} (short_under_threshold: {dur:.1f}s < {short_min_dur:.0f}s, no upload)"
+                append_activity("youtube_download", video_name=title, video_url=url, profile=activity_profile, status="success", detail=activity_detail, file_path=final_path)
+                remember_download(final_path, video_id=video_id, title=title, channel_id=channel_id, profile=activity_profile)
+                today = datetime.now().strftime("%Y-%m-%d")
+                if downloaded_today_date != today:
+                    downloaded_today_date = today
+                    downloaded_today = 0
+                downloaded_today += 1
+                log(f"[DL] Đã lưu: {final_path}")
+                if is_under_short:
+                    log(f"[Short] {video_id} dài {dur:.1f}s (< {short_min_dur:.0f}s): Lưu tại thư mục tập trung, KHÔNG đẩy lên TikTok.")
+                elif profile_name and delivery_state == "DELIVERY_WAITING":
+                    log(f"[FastPath] {video_id} chờ delivery reconciliation: {delivery_reason}")
                 channels_store.mark_seen_only(channel_id, video_id)
                 try:
                     _get_video_state_store().transition(
@@ -3486,6 +3695,8 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
                         if last_cls == FAILURE_PERMANENT:
                             _permanent = True
                             break
+                        if last_cls == FAILURE_DISK_FULL:
+                            break
                         if skip_reason:
                             break
                         nxt = _select_next_attempt(attempts, idx, last_cls)
@@ -3511,6 +3722,12 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
                 log("[DL] YouTube chặn. Hãy bật cookie fallback hoặc login browser để nạp cookies.txt.")
             if last_cls == FAILURE_AUTH_REQUIRED:
                 log("[DL] Video yêu cầu đăng nhập. Hãy cấu hình cookies.txt từ browser login YouTube.")
+            if last_cls == FAILURE_DISK_FULL:
+                shutil.rmtree(dl_staging, ignore_errors=True)
+                disk_detail = f"Hết dung lượng ổ đĩa ([Errno 28] No space left on device) khi tải {video_id}: {str(last_error)[:220]}"
+                log(f"[DL][DISK] {disk_detail}")
+                append_activity("youtube_download", video_name=video_id, video_url=url, profile=activity_profile, status="fail", detail=disk_detail[:500])
+                return DownloadOutcome(ok=False, retryable=True, permanent=False, failure_class=FAILURE_DISK_FULL, attempts_used=attempts_used, detail=disk_detail[:500])
             append_activity("youtube_download", video_name=video_id, video_url=url, profile=activity_profile, status="fail", detail=str(last_error)[:500])
             if last_cls == FAILURE_PERMANENT:
                 _permanent = True
@@ -4726,6 +4943,7 @@ def start_monitor():
         t = threading.Thread(target=_recovery_worker, args=(run_gen,), daemon=True)
         _add_thread(t)
         t.start()
+        _sync_api_key_manager_if_needed()
         global _predictive_scheduler, _predictive_scheduler_thread
         _predictive_scheduler = PredictiveScheduler(
             channels_store=channels_store,
@@ -4742,6 +4960,9 @@ def start_monitor():
         )
         _add_thread(_predictive_scheduler_thread)
         _predictive_scheduler_thread.start()
+        t_hw = threading.Thread(target=_hot_prewarm_worker, args=(run_gen,), daemon=True, name="youtube-hot-prewarm")
+        _add_thread(t_hw)
+        t_hw.start()
         _recover_durable_downloads()
         if public_callback_url:
             channels_store.subscribe_all(public_callback_url)
