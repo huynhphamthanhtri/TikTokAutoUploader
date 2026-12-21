@@ -3695,6 +3695,7 @@ def _wait_upload_pacing_delay(profile_name: str, cancel_event=None) -> float:
 
 
 def upload_video(profile_name, video_path):
+    t_uv_enter = time.perf_counter()
     last_error = None
     token = None
     file_name = Path(video_path).name
@@ -3706,6 +3707,7 @@ def upload_video(profile_name, video_path):
     result = None
     account_blocked = False
     driver_reused_before = _browser_session_valid(profiles.get(profile_name, {}).get('driver'))
+    t_after_drv_chk = time.perf_counter()
 
     def record_phase(name, started_at):
         elapsed = time.perf_counter() - started_at
@@ -3735,6 +3737,18 @@ def upload_video(profile_name, video_path):
                 result = None
                 # Engine 1: Thử Direct API Upload nếu mode là 'api' hoặc 'auto'
                 if upload_mode in ('api', 'auto'):
+                    pre_api_ms = (time.perf_counter() - t_uv_enter) * 1000.0
+                    if attempt == 1 and pre_api_ms > 200.0:
+                        try:
+                            from log_engine import write_debug_log
+                            drv_ms = (t_after_drv_chk - t_uv_enter) * 1000.0
+                            pacing_ms = float(benchmark_phases.get('pacing_delay_seconds', 0.0)) * 1000.0
+                            write_debug_log(
+                                f"[{profile_name}] [PreAPI-Gap] total={pre_api_ms:.0f}ms drv_chk={drv_ms:.0f}ms pacing={pacing_ms:.0f}ms file={short_name}",
+                                source="APP",
+                            )
+                        except Exception:
+                            pass
                     api_phase = time.perf_counter()
                     update_status(f"[{profile_name}] Đang tải lên qua API: {short_name}")
                     _set_profile_ui(profile_name, upload='Đang tải video (API)', last_error='')
@@ -4105,7 +4119,15 @@ def process_video_queue_thread(profile_name):
             if open_only and not _browser_session_valid(profiles[profile_name].get('driver')):
                 _set_profile_ui(profile_name, browser='Đang mở', upload='Có video mới')
                 update_status(f"[{profile_name}] Có video mới, đang mở profile để đăng.")
+            _t_pre_ui = time.perf_counter()
             _set_profile_ui(profile_name, upload='Đang đăng')
+            _ui_ms = (time.perf_counter() - _t_pre_ui) * 1000.0
+            if _ui_ms > 100.0:
+                try:
+                    from log_engine import write_debug_log
+                    write_debug_log(f"[{profile_name}] [PreAPI-UI] set_profile_ui={_ui_ms:.0f}ms", source="APP")
+                except Exception:
+                    pass
             profiles[profile_name]['uploading'] = True
             ok = upload_video(profile_name, video_path)
             if ok == 'prepared':
@@ -4397,10 +4419,11 @@ def request_profile_refresh(delay_ms=150):
         root.after(delay_ms, _flush_profile_refresh)
     except Exception:
         _profile_refresh_pending = False
-        try:
-            update_profile_list()
-        except Exception:
-            pass
+        if threading.current_thread() is threading.main_thread():
+            try:
+                update_profile_list()
+            except Exception:
+                pass
 
 
 def _flush_profile_refresh():
@@ -4499,20 +4522,21 @@ def _set_profile_ui(name, refresh=True, **fields):
                 ui[key] = new_value
                 changed = True
     if refresh and changed:
-        try:
-            sp = selected_project_var.get() if 'selected_project_var' in globals() else ALL_OPTION
-            kw = filter_var.get().strip() if 'filter_var' in globals() else ""
-            chip = active_filter_chip_var.get() if 'active_filter_chip_var' in globals() else "ALL"
-            if sp == ALL_OPTION and not kw and chip == "ALL" and 'tree' in globals() and tree.winfo_exists():
-                cfg = profiles[name].get('config', {})
-                uuid = ensure_account_uuid(cfg)
-                if uuid in tree.get_children(''):
-                    from profile_table_engine import build_row_model
-                    model = build_row_model(name, profiles[name], monetization_cache, ensure_account_uuid, channel_counts=get_profile_channel_counts())
-                    tree.item(uuid, values=model["values"], tags=model["tags"])
-                    return
-        except Exception:
-            pass
+        if threading.current_thread() is threading.main_thread():
+            try:
+                sp = selected_project_var.get() if 'selected_project_var' in globals() else ALL_OPTION
+                kw = filter_var.get().strip() if 'filter_var' in globals() else ""
+                chip = active_filter_chip_var.get() if 'active_filter_chip_var' in globals() else "ALL"
+                if sp == ALL_OPTION and not kw and chip == "ALL" and 'tree' in globals() and tree.winfo_exists():
+                    cfg = profiles[name].get('config', {})
+                    uuid = ensure_account_uuid(cfg)
+                    if uuid in tree.get_children(''):
+                        from profile_table_engine import build_row_model
+                        model = build_row_model(name, profiles[name], monetization_cache, ensure_account_uuid, channel_counts=get_profile_channel_counts())
+                        tree.item(uuid, values=model["values"], tags=model["tags"])
+                        return
+            except Exception:
+                pass
         request_profile_refresh()
 
 def _short_ui_text(value, max_len=80):

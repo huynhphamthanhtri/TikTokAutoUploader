@@ -1454,6 +1454,23 @@ class TikTokVodUploader:
                             # Proxy quá chậm gây write timeout -> không bắn thêm vé dự phòng cùng ống proxy nghẽn
                             raise f1_err
                         if commit_data is None:
+                            same_host = bool(
+                                timings["primary_host"]
+                                and timings["backup_host"]
+                                and timings["primary_host"] == timings["backup_host"]
+                            )
+                            if same_host and f1_err is None:
+                                # Không bắn thêm vé dự phòng vào đúng cùng 1 host đang chậm & cùng ống proxy
+                                timings["hedge_skipped_same_host"] = True
+                                try:
+                                    commit_data = f1.result()
+                                    timings["hedge_winner"] = "primary_same_host_no_hedge"
+                                except Exception as exc:
+                                    f1_err = exc
+                                    timings["primary_error"] = str(exc)[:160]
+                                    if _is_write_timeout_error(f1_err):
+                                        raise f1_err
+                        if commit_data is None:
                             timings["hedge_fired"] = True
                             self._log(
                                 f"Bước 3+4 (1-Shot): Vé chính "

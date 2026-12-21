@@ -64,6 +64,8 @@ INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=f
 DEFAULT_RANGE_STEP_BYTES = 1024 * 1024  # 1 MB ranges (fallback helper)
 WORKSTEAL_BLOCK_BYTES = 512 * 1024      # 512 KB work-stealing blocks
 WORKSTEAL_HEDGE_DELAY_SECONDS = 0.25    # Straggler hedge cho <=2 block cuối
+WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.65 # Straggler hedge cho block treo bất thường giữa luồng
+WORKSTEAL_MAX_HEDGED_BLOCKS = 3         # Tối đa 3 block được hedge/stream để tránh spam CDN
 ENABLE_AV1_FAST_STREAM = True           # Ưu tiên AV1 khi được bật qua FASTDL_TRY_IOS_AV1=1 hoặc mock unit test
 IOS_403_COOLDOWN_SECONDS = 1800.0       # Tạm tắt nhánh IOS 30 phút nếu gặp HTTP 403 trên videoplayback
 SHORT_STRETCH_BUFFER_SECONDS = 0.25     # Bảo đảm đầu ra >= 61.20s với approxDurationMs chính xác
@@ -400,6 +402,7 @@ def _download_stream_worksteal_hedged(
     block_size: int = WORKSTEAL_BLOCK_BYTES,
     max_workers: int = 3,
     timeout: float = 8.0,
+    stats_out: Optional[Dict[str, Any]] = None,
 ) -> bytes:
     """Tải stream với 302 pre-resolve an toàn (giữ sig/lsig) + work-stealing 512KB + straggler hedge."""
     global _LAST_GGC_HOST
@@ -445,42 +448,79 @@ def _download_stream_worksteal_hedged(
         idx += 1
     total_blocks = len(blocks) + (1 if 0 in results else 0)
 
-    def _fetch_blk(blk: Tuple[int, int, int]) -> Tuple[int, bytes]:
+    def _fetch_blk(blk: Tuple[int, int, int]) -> Tuple[int, bytes, float]:
         b_idx, b0, b1 = blk
+        t_b0 = time.perf_counter()
         rr = sess.get(f"{real_url}&range={b0}-{b1}", headers={"User-Agent": ua}, timeout=timeout)
         rr.raise_for_status()
         expected = b1 - b0 + 1
         if len(rr.content) != expected:
             raise RuntimeError(f"Short range read: {len(rr.content)} != {expected}")
-        return b_idx, rr.content
+        return b_idx, rr.content, (time.perf_counter() - t_b0) * 1000.0
+
+    def _record_stats(total_blks: int, hedged_cnt: int, max_blk_ms: float) -> None:
+        if stats_out is None:
+            return
+        try:
+            from urllib.parse import urlparse as _urlparse
+            stats_out["ggc_host"] = _urlparse(real_url).hostname or ""
+        except Exception:
+            stats_out["ggc_host"] = ""
+        stats_out["blocks"] = int(total_blks)
+        stats_out["hedged_blocks"] = int(hedged_cnt)
+        stats_out["slowest_chunk_ms"] = round(float(max_blk_ms), 1)
 
     if len(blocks) == 1 and 0 not in results:
-        _, b_data = _fetch_blk(blocks[0])
+        _, b_data, b_ms = _fetch_blk(blocks[0])
+        _record_stats(1, 0, b_ms)
         return b_data
 
-    ex = ThreadPoolExecutor(max_workers=max(1, max_workers) + 2)
+    ex = ThreadPoolExecutor(max_workers=max(1, max_workers) + WORKSTEAL_MAX_HEDGED_BLOCKS)
+    slowest_ms = 0.0
     try:
         q_iter = iter(blocks)
-        inflight: Dict[Future[Tuple[int, bytes]], Tuple[int, int, int]] = {}
+        inflight: Dict[Future[Tuple[int, bytes, float]], Tuple[int, int, int]] = {}
+        inflight_started: Dict[int, float] = {}
         for _ in range(min(max_workers, len(blocks))):
             blk = next(q_iter, None)
             if blk is not None:
                 inflight[ex.submit(_fetch_blk, blk)] = blk
+                inflight_started[blk[0]] = time.monotonic()
         hedged: set = set()
         while len(results) < total_blocks and inflight:
             rem_left = total_blocks - len(results)
-            wait_to = WORKSTEAL_HEDGE_DELAY_SECONDS if (rem_left <= 2 and len(hedged) < 2) else None
+            now_mono = time.monotonic()
+            hedge_thresh = WORKSTEAL_HEDGE_DELAY_SECONDS if rem_left <= 2 else WORKSTEAL_MID_HEDGE_DELAY_SECONDS
+            wait_to: Optional[float] = None
+            if len(hedged) < WORKSTEAL_MAX_HEDGED_BLOCKS:
+                oldest_due: Optional[float] = None
+                for blk in inflight.values():
+                    b_id = blk[0]
+                    if b_id in results or b_id in hedged:
+                        continue
+                    t_s = inflight_started.get(b_id, now_mono)
+                    due = max(0.0, hedge_thresh - (now_mono - t_s))
+                    if oldest_due is None or due < oldest_due:
+                        oldest_due = due
+                wait_to = oldest_due
             done, _ = wait(set(inflight.keys()), timeout=wait_to, return_when=FIRST_COMPLETED)
             if not done:
+                now_h = time.monotonic()
                 for blk in list(inflight.values()):
-                    if blk[0] not in results and blk[0] not in hedged:
-                        inflight[ex.submit(_fetch_blk, blk)] = blk
-                        hedged.add(blk[0])
+                    b_id = blk[0]
+                    if len(hedged) >= WORKSTEAL_MAX_HEDGED_BLOCKS:
+                        break
+                    if b_id not in results and b_id not in hedged:
+                        if (now_h - inflight_started.get(b_id, now_h)) >= (hedge_thresh - 0.02):
+                            inflight[ex.submit(_fetch_blk, blk)] = blk
+                            hedged.add(b_id)
                 continue
             for fut in done:
                 blk = inflight.pop(fut, None)
                 try:
-                    b_idx, b_data = fut.result()
+                    b_idx, b_data, b_ms = fut.result()
+                    if b_ms > slowest_ms:
+                        slowest_ms = b_ms
                     if b_idx not in results:
                         results[b_idx] = b_data
                 except Exception:
@@ -489,6 +529,8 @@ def _download_stream_worksteal_hedged(
                 nxt = next(q_iter, None)
                 if nxt is not None:
                     inflight[ex.submit(_fetch_blk, nxt)] = nxt
+                    inflight_started[nxt[0]] = time.monotonic()
+        _record_stats(total_blocks, len(hedged), slowest_ms)
         return b"".join(results[i] for i in range(total_blocks))
     finally:
         ex.shutdown(wait=False)
@@ -671,12 +713,15 @@ def fast_download_and_prepare(
                 raise RuntimeError(f"Audio slow-mo lỗi ({rc}): {err}")
             return a_adts, True, dt_a
 
+        v_dl_stats: Dict[str, Any] = {}
+
         def _fetch_pair(
             v_fmt: Dict[str, Any],
             a_fmt: Dict[str, Any],
             v_ua_use: str,
             a_ua_use: str,
         ) -> Tuple[bytes, bytes, bool, float]:
+            v_dl_stats.clear()
             v_sz = int(v_fmt["contentLength"])
             a_sz = int(a_fmt["contentLength"])
             v_workers = 2 if v_sz <= 1536 * 1024 else (6 if v_sz >= 3 * 1024 * 1024 else 3)
@@ -693,6 +738,7 @@ def fast_download_and_prepare(
                     block_size=WORKSTEAL_BLOCK_BYTES,
                     max_workers=v_workers,
                     timeout=8.0,
+                    stats_out=v_dl_stats,
                 )
                 vb_out = fut_video.result()
                 ab_out, slowed_flag, ff_ms = fut_audio.result()
@@ -823,6 +869,10 @@ def fast_download_and_prepare(
         "mux_ms": round((t_mux1 - t_mux0) * 1000.0, 1),
         "io_ms": round(((t_mux0 - t_io0) + (t_io2 - t_io1)) * 1000.0, 1),
         "total_ms": round((t_done - t0) * 1000.0, 1),
+        "ggc_host": str(v_dl_stats.get("ggc_host") or ""),
+        "slowest_chunk_ms": float(v_dl_stats.get("slowest_chunk_ms") or 0.0),
+        "hedged_blocks": int(v_dl_stats.get("hedged_blocks") or 0),
+        "video_blocks": int(v_dl_stats.get("blocks") or 0),
     }
     v_client_lbl = "IOS" if v_ua == IOS_UA else "IOS_PRODUCER"
     summary_msg = (
@@ -830,7 +880,9 @@ def fast_download_and_prepare(
         f"dl+aud={timings['dl_and_audio_slowmo_ms']:.0f}ms mux={timings['mux_ms']:.0f}ms "
         f"total={timings['total_ms']:.0f}ms dur={out_dur:.2f}s "
         f"size={os.path.getsize(final_path) / 1048576:.2f}MB "
-        f"itag={vsel.get('itag')}/{asel.get('itag')} client={v_client_lbl}"
+        f"itag={vsel.get('itag')}/{asel.get('itag')} client={v_client_lbl} "
+        f"ggc={timings['ggc_host']} max_blk={timings['slowest_chunk_ms']:.0f}ms "
+        f"hedged={timings['hedged_blocks']}/{timings['video_blocks']}"
     )
     _log(summary_msg)
     logger.info(summary_msg)

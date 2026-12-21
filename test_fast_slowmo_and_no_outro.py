@@ -1277,6 +1277,154 @@ def test_part_c_weak_proxy_write_timeout_fast_fail_and_abort(tmp_path, monkeypat
     assert shot_calls == ["tos16.example"]  # backup tos19 was NOT fired after write timeout!
 
 
+def test_set_profile_ui_thread_safe_and_fastdl_chunk_stats(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    import main
+    from youtube_monitor import fast_youtube_dl
+
+    # 1. Calling _set_profile_ui from background thread must NOT touch tree.item directly
+    direct_tree_calls = []
+    refresh_calls = []
+    fake_tree = SimpleNamespace(
+        winfo_exists=lambda: True,
+        get_children=lambda _p="": ["uuid-1"],
+        item=lambda *a, **kw: direct_tree_calls.append((a, kw)),
+    )
+    fake_prof = {"ui": {"upload": "Chờ"}, "config": {"account_uuid": "uuid-1"}}
+    monkeypatch.setitem(main.profiles, "__THREAD_TEST__", fake_prof)
+    monkeypatch.setattr(main, "tree", fake_tree, raising=False)
+    monkeypatch.setattr(main, "request_profile_refresh", lambda *a, **kw: refresh_calls.append(True))
+
+    t = threading.Thread(target=lambda: main._set_profile_ui("__THREAD_TEST__", upload="Đang đăng"))
+    t.start()
+    t.join(timeout=5.0)
+    main.profiles.pop("__THREAD_TEST__", None)
+    assert direct_tree_calls == []
+    assert refresh_calls == [True]
+
+    # 2. _download_stream_worksteal_hedged populates ggc_host, blocks, slowest_chunk_ms
+    payload = b"A" * (600 * 1024)
+
+    class FakeResp:
+        def __init__(self, status_code, content, headers=None):
+            self.status_code = status_code
+            self.content = content
+            self.headers = headers or {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class FakeSess:
+        def get(self, url, headers=None, timeout=None, allow_redirects=True):
+            rng = url.split("range=")[1]
+            s_i, e_i = map(int, rng.split("-"))
+            if not allow_redirects:
+                return FakeResp(302, b"", {"Location": "https://rr7---sn-test.googlevideo.com/videoplayback?id=1"})
+            return FakeResp(200, payload[s_i:e_i + 1])
+
+    stats = {}
+    out = fast_youtube_dl._download_stream_worksteal_hedged(
+        FakeSess(),
+        "https://rr1---init.googlevideo.com/videoplayback?id=1",
+        len(payload),
+        "UA",
+        block_size=512 * 1024,
+        max_workers=2,
+        stats_out=stats,
+    )
+    assert out == payload
+    assert stats["ggc_host"] == "rr7---sn-test.googlevideo.com"
+    assert stats["blocks"] == 2
+    assert stats["hedged_blocks"] == 0
+    assert stats["slowest_chunk_ms"] >= 0.0
+
+
+def test_same_host_1shot_hedge_guard_and_midstream_block_hedge(tmp_path, monkeypatch):
+    import threading
+    import time
+    from youtube_monitor import fast_youtube_dl
+
+    # 1. 1-Shot does NOT fire duplicate backup ticket when backup_host == primary_host
+    small_vid = tmp_path / "same_host.mp4"
+    small_vid.write_bytes(b"s" * (1024 * 1024))
+    shot_calls = []
+
+    up = tiktok_vod_uploader.TikTokVodUploader(
+        session_cookies={"sessionid": "s"},
+        proxy_cfg={"host": "1.2.3.4", "port": 8080},
+    )
+
+    def slow_primary(apply_d, *a, **kw):
+        shot_calls.append(apply_d.get("upload_host"))
+        time.sleep(0.2)
+        return {"vid": apply_d["vid"], "request_id": "r1", "video_meta": {"Width": 480, "Height": 854, "Duration": 61.0}}
+
+    monkeypatch.setattr(tiktok_vod_uploader, "_merged_hedge_delay_seconds", lambda _sz: 0.05)
+    monkeypatch.setattr(up, "consume_prefetched_apply_pair", lambda wait_timeout=5.0: [
+        {"upload_host": "tos16.example", "store_uri": "u1", "store_auth": "a1", "vid": "v1"},
+        {"upload_host": "tos16.example", "store_uri": "u2", "store_auth": "a2", "vid": "v2"},
+    ])
+    monkeypatch.setattr(up, "get_or_refresh_upload_auth", lambda force_refresh=False: ({"session_token": "tok", "secret_access_key": "sak", "user_id": "1"}, True))
+    monkeypatch.setattr(up, "step34_merged_single_shot", slow_primary)
+    res = up.upload_video(str(small_vid))
+    assert res.vid == "v1"
+    assert shot_calls == ["tos16.example"]
+    assert res.timings_ms.get("hedge_skipped_same_host") is True
+    assert res.timings_ms.get("hedge_fired") is False
+    assert res.timings_ms.get("hedge_winner") == "primary_same_host_no_hedge"
+
+    # 2. FastDL mid-stream age-based hedge fires even when rem_left > 2
+    payload = bytes(range(256)) * (4 * 4 * 1024)  # 4 x 16KB blocks = 64KB
+    blk1_hits = 0
+    blk1_lock = threading.Lock()
+
+    class FakeResp:
+        def __init__(self, status_code, content, headers=None):
+            self.status_code = status_code
+            self.content = content
+            self.headers = headers or {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class SlowMidSess:
+        def get(self, url, headers=None, timeout=None, allow_redirects=True):
+            nonlocal blk1_hits
+            rng = url.split("range=")[1]
+            s_i, e_i = map(int, rng.split("-"))
+            if not allow_redirects:
+                return FakeResp(302, b"", {"Location": "https://rr9---sn-mid.googlevideo.com/videoplayback?id=2"})
+            if s_i == 16 * 1024:
+                with blk1_lock:
+                    blk1_hits += 1
+                    hit = blk1_hits
+                if hit == 1:
+                    time.sleep(0.45)  # first attempt stalls mid-stream
+            return FakeResp(200, payload[s_i:e_i + 1])
+
+    monkeypatch.setattr(fast_youtube_dl, "WORKSTEAL_MID_HEDGE_DELAY_SECONDS", 0.08)
+    monkeypatch.setattr(fast_youtube_dl, "WORKSTEAL_HEDGE_DELAY_SECONDS", 0.08)
+    stats = {}
+    out = fast_youtube_dl._download_stream_worksteal_hedged(
+        SlowMidSess(),
+        "https://rr1---init.googlevideo.com/videoplayback?id=2",
+        len(payload),
+        "UA",
+        block_size=16 * 1024,
+        max_workers=2,
+        stats_out=stats,
+    )
+    assert out == payload
+    assert blk1_hits >= 2
+    assert stats["hedged_blocks"] >= 1
+    assert stats["ggc_host"] == "rr9---sn-mid.googlevideo.com"
+
+
+
+
 
 
 
