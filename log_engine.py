@@ -12,10 +12,15 @@ Features:
 """
 
 import collections
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
 import queue
+import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
@@ -305,3 +310,276 @@ def get_log_engine() -> LogEngine:
             if _GLOBAL_LOG_ENGINE is None:
                 _GLOBAL_LOG_ENGINE = LogEngine()
     return _GLOBAL_LOG_ENGINE
+
+
+# ---------------------------------------------------------------------------
+# Rotating Debug File Logger (<tool_dir>/logs/debug.log) & Concise UI Filter
+# ---------------------------------------------------------------------------
+
+_DEBUG_LOGGER_LOCK = threading.Lock()
+_DEBUG_LOGGER: Optional[logging.Logger] = None
+_DEBUG_LOG_PATH: Optional[Path] = None
+
+
+def _default_debug_log_path() -> Path:
+    try:
+        from app_paths import app_base_dir
+        return Path(app_base_dir()) / "logs" / "debug.log"
+    except Exception:
+        return Path(os.getcwd()) / "logs" / "debug.log"
+
+
+def get_debug_log_path() -> Path:
+    return _DEBUG_LOG_PATH or _default_debug_log_path()
+
+
+def configure_debug_file_logger(log_path: Optional[Path] = None, max_bytes: int = 10 * 1024 * 1024, backup_count: int = 5) -> Optional[logging.Logger]:
+    """Initialize (or reconfigure in tests) the rotating detailed debug log file."""
+    global _DEBUG_LOGGER, _DEBUG_LOG_PATH
+    target = Path(log_path) if log_path is not None else _default_debug_log_path()
+    with _DEBUG_LOGGER_LOCK:
+        if _DEBUG_LOGGER is not None and _DEBUG_LOG_PATH == target:
+            return _DEBUG_LOGGER
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            logger = logging.getLogger(f"donglao.debug_file.{os.getpid()}.{id(target)}")
+            logger.setLevel(logging.DEBUG)
+            logger.propagate = False
+            for h in list(logger.handlers):
+                logger.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:
+                    pass
+            handler = RotatingFileHandler(
+                str(target),
+                maxBytes=int(max_bytes),
+                backupCount=int(backup_count),
+                encoding="utf-8",
+            )
+            handler.setFormatter(logging.Formatter("%(asctime)s.%(msecs)03d | %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+            logger.addHandler(handler)
+            _DEBUG_LOGGER = logger
+            _DEBUG_LOG_PATH = target
+            return logger
+        except Exception:
+            return None
+
+
+def reset_debug_file_logger() -> None:
+    """Close and clear the cached debug file logger (primarily for test isolation)."""
+    global _DEBUG_LOGGER, _DEBUG_LOG_PATH
+    with _DEBUG_LOGGER_LOCK:
+        if _DEBUG_LOGGER is not None:
+            for h in list(_DEBUG_LOGGER.handlers):
+                _DEBUG_LOGGER.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:
+                    pass
+        _DEBUG_LOGGER = None
+        _DEBUG_LOG_PATH = None
+
+
+def write_debug_log(message: str, source: str = "APP") -> None:
+    """Write 100% verbatim detailed log line to <tool_dir>/logs/debug.log."""
+    try:
+        logger = _DEBUG_LOGGER or configure_debug_file_logger()
+        if logger is None:
+            return
+        src = str(source or "APP").strip().upper()
+        msg = str(message or "").rstrip("\r\n")
+        if msg:
+            logger.info(f"[{src}] {msg}")
+    except Exception:
+        # Never break app/upload flow if disk is full or log file is locked.
+        pass
+
+
+# Substrings marking verbose/technical internal telemetry lines that stay in
+# logs/debug.log and are suppressed from user-facing UI log panels.
+_UI_SUPPRESSED_PATTERNS = (
+    # TikTok VOD / Direct API step-by-step details
+    "bước 1/4",
+    "bước 2/4",
+    "bước 3/4",
+    "bước 4/4",
+    "bước 5/5",
+    "-> đang tải phần",
+    "-> ký số thành công",
+    "đang đọc cookie phiên đăng nhập",
+    "phiên vod prefetch bị từ chối",
+    "dùng phiên vod đã khởi tạo sẵn",
+    "mặc định đăng api:",
+    "đã đưa video vào hàng chờ xử lý:",
+    "đang tải lên qua api:",
+    "đang đăng (browser):",
+    "api upload chưa hoàn tất",
+    "api upload gặp lỗi",
+    "không retry ",
+    "upload lỗi trước post",
+    "đã đăng ",  # replaced by single concise "Đã đăng:" line (exceptions handled below)
+    # YouTube Monitor / FastDL / WebSub / Retry internals
+    "[websub] post verified",
+    "[websub] processing",
+    "[websub] skip",
+    "[websub] bỏ qua",
+    "[dl][",
+    "[dl] bắt đầu tải",
+    "[dl] tải lỗi",
+    "[dl] bỏ qua",
+    "[dl] finalize lỗi",
+    "[dl] video yêu cầu",
+    "[dl] youtube chặn",
+    "[fastdl]",
+    "[retry]",
+    "[scheduler]",
+    "[api_hot]",
+    "[hot_direct]",
+    "[hot_prewarm]",
+    "[prewarm]",
+    "[prefetch]",
+    "[timing]",
+    "[finalize]",
+    "[recovery]",
+    "retry 1/",
+    "retry 2/",
+    "retry 3/",
+    "retry 4/",
+    "retry 5/",
+    "hết lượt thử chu kỳ",
+    "enqueue ",
+    "skip ",
+    # Internal duplicate enqueue markers replaced by unified "Phát hiện video mới:"
+    "(fast_path) nhận video mới:",
+    "(watchdog_startup) nhận video mới:",
+    "(watchdog) nhận video mới:",
+    "(startup) nhận video mới:",
+    "(retry) nhận video mới:",
+    "phục hồi ",
+    "đã tiếp nhận ",
+    "bỏ qua ",
+    "hết video mới trong hàng chờ",
+    "có video mới, đang mở profile",
+)
+
+# High-value concise user-facing prefixes/phrases that must ALWAYS show in UI,
+# even if a suppressed substring appears incidentally inside the title/message.
+_UI_ALLOW_OVERRIDE_PATTERNS = (
+    "phát hiện video mới:",
+    "đã đăng:",
+    "đăng lỗi:",
+    "chưa xác nhận đăng:",
+    "tải lỗi:",
+    "đã đạt giới hạn",
+    "tiktok khóa đăng",
+    "ổ đĩa ",
+    "sắp đầy",
+    "hết dung lượng ổ đĩa",
+    "đã thử tối đa",
+    "thất bại tối đa",
+    "cần đăng nhập lại",
+    "bỏ qua video (không chờ đăng bù",
+    "bỏ qua:",
+    "lỗi nghiêm trọng:",
+    "license ok",
+    "youtube monitor đã start",
+    "youtube monitor đã stop",
+    "hoàn tất khởi động batch",
+    "lỗi mở browser",
+    "lỗi khởi tạo",
+    "driver lỗi",
+)
+
+
+def should_show_in_ui(message: str) -> bool:
+    """Return True if a log line should appear in the concise user-facing UI."""
+    low = str(message or "").strip().lower()
+    if not low:
+        return False
+    if any(tok in low for tok in _UI_ALLOW_OVERRIDE_PATTERNS):
+        return True
+    if any(tok in low for tok in _UI_SUPPRESSED_PATTERNS):
+        return False
+    return True
+
+
+def summarize_user_error(raw_error: Any, max_len: int = 100) -> str:
+    """Convert raw technical error text into a short user-friendly Vietnamese reason."""
+    text = str(raw_error or "").strip()
+    if not text:
+        return "lỗi không xác định"
+    low = text.lower()
+    if any(k in low for k in ("no space left on device", "errno 28", "winerror 112", "not enough space on the disk")):
+        return "ổ đĩa đầy"
+    if any(k in low for k in ("post_uncertain", "cancelled_uncertain")):
+        return "chưa xác nhận được kết quả từ TikTok"
+    if "account_posting_blocked" in low or "khóa đăng" in low:
+        return "tài khoản bị TikTok tạm khóa đăng"
+    if any(k in low for k in ("login_required", "not logged in", "cần đăng nhập", "sessionid", "invalid cookie", "cookie")):
+        return "cookie/phiên đăng nhập hết hạn"
+    if any(k in low for k in ("profile_busy", "đang bận")):
+        return "hồ sơ đang bận"
+    if "cancelled" in low:
+        return "đã hủy giữa chừng"
+    if any(k in low for k in ("proxy", "socks", "tunnel")):
+        return "lỗi kết nối proxy"
+    if any(k in low for k in ("readtimeout", "timed out", "timeout")):
+        return "hết thời gian chờ (timeout)"
+    if "403" in low:
+        return "bị chặn (HTTP 403)"
+    if "format_unavailable" in low or "requested format is not available" in low:
+        return "chưa có định dạng video khả dụng"
+    if any(k in low for k in ("conversion failed", "transcode")):
+        return "lỗi xử lý/chuyển mã video"
+    if any(k in low for k in ("connection", "network", "dns", "ssl", "reset")):
+        return "lỗi mạng/kết nối"
+    first_line = text.splitlines()[0].strip()
+    first_line = re.sub(r"\s+", " ", first_line)
+    if len(first_line) > max_len:
+        return first_line[: max_len - 3] + "..."
+    return first_line
+
+
+def _parse_iso_to_epoch(value: Any) -> Optional[float]:
+    txt = str(value or "").strip()
+    if not txt:
+        return None
+    try:
+        if txt.endswith("Z"):
+            txt = txt[:-1] + "+00:00"
+        dt = datetime.fromisoformat(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def format_publish_to_live_summary(
+    published_iso: Any = "",
+    detected_iso: Any = "",
+    finished_epoch: Optional[float] = None,
+    enqueued_epoch: Optional[float] = None,
+) -> str:
+    """Format option-B timing summary for the concise UI 'Đã đăng:' line.
+
+    Example: 'Tổng từ publish YT: 8.2s (phát hiện→đăng: 4.9s)'
+    Falls back gracefully when published_iso or detected_iso is unavailable.
+    """
+    end_ts = float(finished_epoch) if finished_epoch is not None else time.time()
+    pub_ts = _parse_iso_to_epoch(published_iso)
+    det_ts = _parse_iso_to_epoch(detected_iso)
+
+    pub_s = (end_ts - pub_ts) if (pub_ts is not None and 0.0 <= (end_ts - pub_ts) <= 7 * 86400) else None
+    det_s = (end_ts - det_ts) if (det_ts is not None and 0.0 <= (end_ts - det_ts) <= 7 * 86400) else None
+
+    if pub_s is not None and det_s is not None:
+        return f"Tổng từ publish YT: {pub_s:.1f}s (phát hiện→đăng: {det_s:.1f}s)"
+    if pub_s is not None:
+        return f"Tổng từ publish YT: {pub_s:.1f}s"
+    if det_s is not None:
+        return f"phát hiện→đăng: {det_s:.1f}s"
+    if enqueued_epoch is not None and 0.0 <= (end_ts - float(enqueued_epoch)) <= 86400:
+        return f"Tổng xử lý: {end_ts - float(enqueued_epoch):.1f}s"
+    return ""

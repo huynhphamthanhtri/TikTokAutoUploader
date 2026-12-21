@@ -461,6 +461,65 @@ def _mark_upload_timing(video_path, label, value=None):
         return dict(timing)
 
 
+_UPLOAD_SOURCE_TIMINGS = {}
+
+
+def _set_upload_source_timing(video_path, published_iso=None, detected_iso=None, title=None, youtube_video_id=None, channel_id=None, source=None):
+    if not video_path:
+        return
+    key = _upload_timing_key(video_path)
+    with upload_benchmark_lock:
+        _UPLOAD_SOURCE_TIMINGS[key] = {
+            "published_iso": str(published_iso or "").strip(),
+            "detected_iso": str(detected_iso or "").strip(),
+            "title": str(title or "").strip(),
+            "youtube_video_id": str(youtube_video_id or "").strip(),
+            "channel_id": str(channel_id or "").strip(),
+            "source": str(source or "").strip(),
+            "enqueued_epoch": time.time(),
+        }
+
+
+def _get_upload_source_timing(video_path):
+    if not video_path:
+        return {}
+    key = _upload_timing_key(video_path)
+    with upload_benchmark_lock:
+        info = dict(_UPLOAD_SOURCE_TIMINGS.get(key) or {})
+    if not info.get("published_iso") or not info.get("detected_iso"):
+        try:
+            from youtube_monitor import core as _yt_core_ref
+            fdl = _yt_core_ref.get_recent_fastdl_telemetry(video_path) or {}
+            if not info.get("published_iso") and fdl.get("published_iso"):
+                info["published_iso"] = str(fdl.get("published_iso")).strip()
+            if not info.get("detected_iso") and fdl.get("detected_iso"):
+                info["detected_iso"] = str(fdl.get("detected_iso")).strip()
+            if not info.get("title") and fdl.get("title"):
+                info["title"] = str(fdl.get("title")).strip()
+        except Exception:
+            pass
+    if not info.get("published_iso") or not info.get("detected_iso"):
+        try:
+            dl_meta = lookup_download(video_path, allow_basename_fallback=False) or {}
+            if not info.get("published_iso") and dl_meta.get("published_iso"):
+                info["published_iso"] = str(dl_meta.get("published_iso")).strip()
+            if not info.get("detected_iso") and dl_meta.get("detected_iso"):
+                info["detected_iso"] = str(dl_meta.get("detected_iso")).strip()
+            if not info.get("title") and dl_meta.get("title"):
+                info["title"] = str(dl_meta.get("title")).strip()
+        except Exception:
+            pass
+    return info
+
+
+def _pop_upload_source_timing(video_path):
+    if not video_path:
+        return
+    key = _upload_timing_key(video_path)
+    with upload_benchmark_lock:
+        _UPLOAD_SOURCE_TIMINGS.pop(key, None)
+
+
 def _claim_video_path(video_path):
     """Legacy dedupe gate backed by the unified delivery registry."""
     ok, _rec, _reason = get_delivery_registry().claim_delivery(video_path, "", 0, "LEGACY")
@@ -485,7 +544,7 @@ def _skip_and_delete_unready_video(profile_name, video_path, reason_text):
     update_status(f"[{profile_name}] Bỏ qua video (không chờ đăng bù, {action}): {fname} ({reason_text})")
 
 
-def enqueue_video(profile_name, video_path, source="FAST_PATH", channel_id=None, youtube_video_id=None, title=None):
+def enqueue_video(profile_name, video_path, source="FAST_PATH", channel_id=None, youtube_video_id=None, title=None, published_iso=None, detected_iso=None):
     """Single coordinator for enqueueing a video into a profile's queue.
 
     Applies at-most-once semantics per session through the unified delivery registry:
@@ -512,7 +571,7 @@ def enqueue_video(profile_name, video_path, source="FAST_PATH", channel_id=None,
     )
     if not ok:
         if reason == "tombstone":
-            update_status(f"[{profile_name}] Bỏ qua {Path(video_path).name}: đã xử lý trước đó (không tự đăng lại).")
+            update_status(f"[{profile_name}] Bỏ qua: {Path(video_path).name} (đã xử lý trước đó)")
         return False, reason
 
     # Generation re-check immediately before enqueue.
@@ -537,7 +596,22 @@ def enqueue_video(profile_name, video_path, source="FAST_PATH", channel_id=None,
         return False, "enqueue_failed"
 
     reg.transition_delivery(video_path, DeliveryState.ENQUEUED)
-    update_status(f"[{profile_name}] ({source}) Nhận video mới: {Path(video_path).name}")
+    _set_upload_source_timing(
+        video_path,
+        published_iso=published_iso,
+        detected_iso=detected_iso,
+        title=title,
+        youtube_video_id=youtube_video_id,
+        channel_id=channel_id,
+        source=source,
+    )
+    try:
+        from log_engine import write_debug_log
+        write_debug_log(f"[{profile_name}] ({source}) Nhận video mới: {Path(video_path).name}")
+    except Exception:
+        pass
+    display_name = shorten_filename(title or Path(video_path).name)
+    update_status(f"[{profile_name}] Phát hiện video mới: {display_name}")
     return True, "enqueued"
 
 
@@ -3574,11 +3648,52 @@ def _on_youtube_video_ready(intent):
         channel_id=getattr(intent, 'channel_id', None),
         youtube_video_id=getattr(intent, 'youtube_video_id', None),
         title=getattr(intent, 'title', None),
+        published_iso=getattr(intent, 'published_iso', None),
+        detected_iso=getattr(intent, 'detected_iso', None),
     )
 
 # =========================
 # Upload Logic
 # =========================
+PRIORITY_UPLOAD_LICENSE_KEYS = frozenset({"HUYNHPHAMTHANHTRI"})
+NON_PRIORITY_UPLOAD_DELAY_RANGE = (1.5, 2.0)
+
+
+def _get_upload_pacing_delay_seconds() -> float:
+    """Trả về 0.0s cho key ưu tiên HUYNHPHAMTHANHTRI; +1.5s..2.0s cho các key khác."""
+    key = str(LICENSE_KEY or "").strip().upper()
+    if not key:
+        try:
+            cache = _load_license_cache()
+            if isinstance(cache, dict):
+                key = str(cache.get("key", "")).strip().upper()
+        except Exception:
+            key = ""
+    if key in PRIORITY_UPLOAD_LICENSE_KEYS:
+        return 0.0
+    if not key and not globals().get("LICENSE_REQUIRED", True):
+        return 0.0
+    import random
+    lo, hi = NON_PRIORITY_UPLOAD_DELAY_RANGE
+    return round(random.uniform(lo, hi), 3)
+
+
+def _wait_upload_pacing_delay(profile_name: str, cancel_event=None) -> float:
+    delay_s = _get_upload_pacing_delay_seconds()
+    if delay_s <= 0.0:
+        return 0.0
+    try:
+        from log_engine import write_debug_log
+        write_debug_log(f"[{profile_name}] [Pacing] Áp dụng delay {delay_s:.2f}s trước khi đăng.", source="APP")
+    except Exception:
+        pass
+    if cancel_event is not None and hasattr(cancel_event, "wait"):
+        cancel_event.wait(timeout=delay_s)
+    else:
+        time.sleep(delay_s)
+    return delay_s
+
+
 def upload_video(profile_name, video_path):
     last_error = None
     token = None
@@ -3606,6 +3721,16 @@ def upload_video(profile_name, video_path):
                     break
                 prof_cfg = profiles.get(profile_name, {}).get('config', {})
                 upload_mode = str(prof_cfg.get('upload_mode', 'auto') or 'auto').strip().lower()
+
+                if attempt == 1:
+                    _lc_obj = get_lifecycle(profile_name)
+                    _cancel_ev = getattr(_lc_obj, 'cancellation_event', None) or getattr(_lc_obj, '_cancel_event', None)
+                    _pacing_s = _wait_upload_pacing_delay(profile_name, cancel_event=_cancel_ev)
+                    if _pacing_s > 0.0:
+                        benchmark_phases['pacing_delay_seconds'] = _pacing_s
+                        if not profiles.get(profile_name, {}).get('running', False) or getattr(_lc_obj, 'is_cancelled', False):
+                            last_error = 'cancelled_safe'
+                            break
 
                 result = None
                 # Engine 1: Thử Direct API Upload nếu mode là 'api' hoặc 'auto'
@@ -3678,6 +3803,25 @@ def upload_video(profile_name, video_path):
                     is_api_post = str(result.details.get('engine') or '') == 'api_direct' or result.confirmation == 'api'
                     engine_label = 'Đã đăng (API)' if is_api_post else 'Đã đăng'
                     _set_profile_ui(profile_name, upload=engine_label, last_error='')
+                    try:
+                        from log_engine import format_publish_to_live_summary
+                        _src_timing = _get_upload_source_timing(video_path)
+                        _time_summary = format_publish_to_live_summary(
+                            published_iso=_src_timing.get("published_iso"),
+                            detected_iso=_src_timing.get("detected_iso"),
+                            finished_epoch=time.time(),
+                            enqueued_epoch=_src_timing.get("enqueued_epoch"),
+                        )
+                        _video_url = str((result.details or {}).get('video_url') or '').strip()
+                        _display_title = shorten_filename(_src_timing.get("title") or file_name)
+                        _parts = [f"[{profile_name}] Đã đăng: {_display_title}"]
+                        if _time_summary:
+                            _parts.append(_time_summary)
+                        if _video_url:
+                            _parts.append(_video_url)
+                        update_status(" | ".join(_parts))
+                    except Exception:
+                        update_status(f"[{profile_name}] Đã đăng: {short_name}")
                     _advance_patchright_migration(
                         profiles[profile_name]['config'],
                         MigrationState.LOGIN_VERIFIED.value,
@@ -3760,6 +3904,15 @@ def upload_video(profile_name, video_path):
             upload='Chưa xác nhận' if is_uncertain else 'Đăng lỗi',
             last_error=str(last_error or 'Không đăng được video'),
         )
+        try:
+            from log_engine import summarize_user_error
+            _err_reason = summarize_user_error(last_error or 'Không đăng được video')
+            if is_uncertain:
+                update_status(f"[{profile_name}] Chưa xác nhận đăng: {short_name} — {_err_reason}")
+            else:
+                update_status(f"[{profile_name}] Đăng lỗi: {short_name} — {_err_reason}")
+        except Exception:
+            pass
         _append_failed_upload_log(profile_name, file_name, last_error or 'failed_after_retries', outcome=last_error or 'failed_after_retries')
         return False
     except Exception as e:
@@ -3812,6 +3965,8 @@ def upload_video(profile_name, video_path):
             except Exception as delivery_error:
                 update_status(f"[{profile_name}] [WARN] Không ghi được kết quả giao nhận: {delivery_error}")
                 _release_video_path(video_path)
+            finally:
+                _pop_upload_source_timing(video_path)
 
 def _return_to_upload_page(profile_name):
     """Return a keep-open profile's browser to the upload page to await the next
@@ -4064,10 +4219,16 @@ def add_log_entry(message, tag="INFO", important=False):
 def update_status(message):
     import re
     message = re.sub(r"(\[[^\]]+\])\s*\1", r"\1", str(message or ""))
+    try:
+        from log_engine import get_log_engine, should_show_in_ui, write_debug_log
+        write_debug_log(message, source="APP")
+        if not should_show_in_ui(message):
+            return
+    except Exception:
+        pass
     tag, important_tag = classify_log_message(message)
     add_log_entry(message, tag=tag or "INFO", important=bool(important_tag))
     try:
-        from log_engine import get_log_engine
         get_log_engine().post_log(message, tag=tag or "INFO", important_tag=important_tag)
     except Exception:
         pass
@@ -9503,6 +9664,7 @@ youtube_monitor_handlers = {
     'set_profile': _youtube_set_profile,
     'download_test': _youtube_download_test,
     'toggle_active': youtube_monitor.toggle_channel_active,
+    'toggle_hot_poll': youtube_monitor.toggle_channel_hot_poll,
     'toggle_short': youtube_monitor.toggle_channel_short,
     'set_short_min_duration': youtube_monitor.set_channel_short_min_duration,
     'get_default_short_min_duration': youtube_monitor.get_default_short_min_duration,

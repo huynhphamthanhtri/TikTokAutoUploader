@@ -324,6 +324,13 @@ def _get_video_state_store():
 def log(message):
     text = f"[{datetime.now().strftime('%H:%M:%S')}] {message}"
     try:
+        from log_engine import should_show_in_ui, write_debug_log
+        write_debug_log(message, source="YTMON")
+        if not should_show_in_ui(message):
+            return
+    except Exception:
+        pass
+    try:
         log_queue.put_nowait(text)
     except Exception:
         pass
@@ -1914,6 +1921,21 @@ class ChannelsStore:
             self._revision += 1
             return self._channels[cid]["process_short"]
 
+    def toggle_hot_poll(self, cid):
+        with _store_lock:
+            if cid not in self._channels:
+                return None
+            curr = (
+                bool(self._channels[cid].get("hot_poll"))
+                or str(self._channels[cid].get("priority") or "").strip().lower() == "hot"
+            )
+            new_val = not curr
+            self._channels[cid]["hot_poll"] = new_val
+            self._channels[cid]["priority"] = "hot" if new_val else ""
+            self._dirty = True
+            self._revision += 1
+            return new_val
+
     def set_short_min_duration(self, cid, min_duration):
         with _store_lock:
             if cid not in self._channels:
@@ -2250,7 +2272,7 @@ def _register_detected_video(channel_id, video_id, published_iso, detected_iso, 
             if not _allowed:
                 channels_store.mark_seen_only(channel_id, video_id)
                 channels_store.update_watermark(channel_id, pub_epoch)
-                log(f"[{source}] Skip {video_id}@{channel_id}: profile '{_target_profile}' không nhận video ({_skip_reason}) — bỏ qua không tải")
+                log(f"[{source}] Bỏ qua: {video_id} (profile '{_target_profile}' không nhận video: {_skip_reason})")
                 return False
     try:
         should_queue, state = _get_video_state_store().register_detection(
@@ -5415,6 +5437,7 @@ def get_channels():
             "folder": meta.get("folder", ""),
             "profile_name": meta.get("profile_name", ""),
             "active": bool(meta.get("active", True)),
+            "hot_poll": bool(meta.get("hot_poll")) or str(meta.get("priority") or "").strip().lower() == "hot",
             "process_short": bool(meta.get("process_short", True)),
             "short_min_duration": float(meta.get("short_min_duration", SHORT_SLOW_MIN_DURATION)),
             "seen_count": len(meta.get("seen", set())),
@@ -5460,6 +5483,21 @@ def toggle_channel_short(channel_id):
     value = channels_store.toggle_process_short(channel_id)
     channels_store.save_now()
     return True, f"Short={value}"
+
+
+def toggle_channel_hot_poll(channel_id):
+    value = channels_store.toggle_hot_poll(channel_id)
+    if value is None:
+        return False, "Không tìm thấy kênh."
+    channels_store.save_now()
+    scheduler = _predictive_scheduler
+    if scheduler is not None and hasattr(scheduler, "_wake_event"):
+        try:
+            scheduler._wake_event.set()
+        except Exception:
+            pass
+    log(f"[Scheduler] Kênh {channel_id}: Quét nhanh (API HOT) = {'BẬT' if value else 'TẮT'}")
+    return True, f"HOT={'ON' if value else 'OFF'}"
 
 
 def set_channel_short_min_duration(channel_id, min_duration):

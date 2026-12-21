@@ -44,9 +44,30 @@ SINGLE_CHUNK_RACE_MAX_BYTES = 8 * 1024 * 1024   # <= 8 MB (720p30/480p30): 1 chu
 DIRECT_PROXY_RESCUE_DELAY_SECONDS = 0.85        # Ngưỡng chờ trước khi bắn dự phòng qua proxy HTTP/1.1 Keep-Alive
 MERGED_SINGLE_SHOT_MAX_BYTES = 16 * 1024 * 1024  # <= 16 MB: gộp Bước 3+4 thành 1 POST multipart (X-Upload-With-PostUpload: 1)
 PROXY_SINGLE_STREAM_MAX_BYTES = 25 * 1024 * 1024  # <= 25 MB qua proxy: giữ 1 stream Keep-Alive tránh nghẽn băng thông
-MERGED_HEDGED_TICKET_DELAY_SECONDS = 1.15       # Bắn vé dự phòng khi vé chính treo >1.15s (cắt đuôi nghẽn tos19 mà không chạm vé khỏe ~0.97s)
+MERGED_HEDGED_TICKET_DELAY_SECONDS = 1.15       # Ngưỡng cơ sở cho file <= 6 MB (động tăng +0.08s/MB tối đa 2.0s)
+MERGED_SINGLE_SHOT_TIMEOUT_SECONDS = 25.0       # Giảm chờ treo 1-Shot trên proxy yếu (45s -> 25s)
 SHORT_MULTI_CHUNK_WORKERS = 3                   # 8 - 16 MB (720p60): 3 stream + Early Straggler Hedged Retry
-MULTI_CHUNK_WORKERS = 4                         # > 16 MB: tối đa 4 stream song song
+MULTI_CHUNK_WORKERS = 4                         # > 16 MB direct: tối đa 4 stream song song
+PROXY_MULTI_CHUNK_WORKERS = 2                   # > 25 MB qua proxy: giới hạn 2 stream tránh tranh băng thông pipe yếu
+
+
+def _merged_hedge_delay_seconds(total_size: int) -> float:
+    """Tính ngưỡng chờ bắn vé dự phòng 1-Shot theo dung lượng file.
+
+    - <= 6 MB: 1.15s
+    - > 6 MB: cộng +0.08s/MB (trần 2.0s) để tránh bắn vé dự phòng thừa trên file 9–16 MB.
+    """
+    if total_size <= 0:
+        return MERGED_HEDGED_TICKET_DELAY_SECONDS
+    size_mb = total_size / (1024 * 1024)
+    if size_mb <= 6.0:
+        return MERGED_HEDGED_TICKET_DELAY_SECONDS
+    return round(min(2.0, MERGED_HEDGED_TICKET_DELAY_SECONDS + (size_mb - 6.0) * 0.08), 2)
+
+
+def _is_write_timeout_error(err: Any) -> bool:
+    low = str(err or "").lower()
+    return "write operation timed out" in low or "write timeout" in low
 DEFAULT_BYPASS_HOSTS_PATTERN = "*-up*.tiktokcdn*"
 STS_AUTH_CACHE_TTL_SECONDS = 600.0    # 10 phút
 APPLY_PREFETCH_TTL_SECONDS = 120.0    # 2 phút cho StoreUri đã khởi tạo sẵn
@@ -766,11 +787,13 @@ class TikTokVodUploader:
             calculated_chunk = math.ceil(total_size / slice_count)
             chunk_size = max(MIN_CHUNK_SIZE, min(MAX_CHUNK_SIZE, calculated_chunk))
             total_parts = math.ceil(total_size / chunk_size)
-            max_workers = min(total_parts, MULTI_CHUNK_WORKERS)
+            worker_cap = MULTI_CHUNK_WORKERS if (use_direct or is_mocked_transport) else PROXY_MULTI_CHUNK_WORKERS
+            max_workers = min(total_parts, worker_cap)
         else:
             chunk_size = 15 * 1024 * 1024
             total_parts = math.ceil(total_size / chunk_size)
-            max_workers = min(total_parts, MULTI_CHUNK_WORKERS)
+            worker_cap = MULTI_CHUNK_WORKERS if (use_direct or is_mocked_transport) else PROXY_MULTI_CHUNK_WORKERS
+            max_workers = min(total_parts, worker_cap)
 
         if use_direct and (max_workers > 1 or use_single_chunk_race) and not is_mocked_transport:
             uploader_session = _get_direct_http_pool()
@@ -824,6 +847,9 @@ class TikTokVodUploader:
             except Exception:
                 memory_buf = None
 
+        # Cờ hủy chung để các worker anh em dừng ngay khi 1 chunk thất bại hẳn
+        abort_event = threading.Event()
+
         # Hàm worker tải lên 1 chunk riêng biệt (thread-safe)
         def _upload_single_part(
             part_num: int,
@@ -831,6 +857,8 @@ class TikTokVodUploader:
             length: int,
             session_override: Any = None,
         ) -> Tuple[int, str]:
+            if abort_event.is_set():
+                raise VodUploadError(f"Đã hủy chunk {part_num}/{total_parts} do chunk khác thất bại")
             self._check_cancellation()
             sess = session_override if session_override is not None else uploader_session
             if memory_buf is not None:
@@ -866,6 +894,8 @@ class TikTokVodUploader:
             max_retries = 3
             last_err = ""
             for attempt in range(1, max_retries + 1):
+                if abort_event.is_set():
+                    raise VodUploadError(f"Đã hủy chunk {part_num}/{total_parts} do chunk khác thất bại")
                 self._check_cancellation()
                 t_try = time.perf_counter()
                 try:
@@ -894,9 +924,18 @@ class TikTokVodUploader:
 
                 dt_ms = (time.perf_counter() - t_try) * 1000.0
                 self._log(f"  -> [WARN] Phần {part_num}/{total_parts} lần {attempt}/{max_retries} lỗi ({dt_ms:.0f}ms): {last_err}")
+                if (
+                    not use_direct
+                    and total_parts == 1
+                    and _is_write_timeout_error(last_err)
+                ):
+                    self._log(f"  -> [WARN] Proxy write timeout ở chế độ 1 stream — bỏ qua retry lặp ({attempt}/{max_retries}) để fallback sớm.")
+                    abort_event.set()
+                    raise VodUploadError(f"Upload chunk {part_num}/{total_parts} thất bại (proxy write timeout): {last_err}")
                 if attempt < max_retries:
-                    time.sleep(1.0 * attempt)
+                    abort_event.wait(1.0 * attempt)
 
+            abort_event.set()
             raise VodUploadError(f"Upload chunk {part_num}/{total_parts} thất bại sau {max_retries} lần: {last_err}")
 
         # Chuẩn bị thông số các phần
@@ -1000,8 +1039,10 @@ class TikTokVodUploader:
                         except Exception:
                             still_flying = any(info[0] == pn for info in pending.values())
                             if not still_flying:
+                                abort_event.set()
                                 raise
             finally:
+                abort_event.set()
                 executor.shutdown(wait=False)
 
         parts_crc = [parts_crc_map[i] for i in range(1, total_parts + 1)]
@@ -1196,7 +1237,7 @@ class TikTokVodUploader:
                 sess = _get_direct_http_pool()
 
         try:
-            resp = sess.post(url, data=mp_body, headers=headers, timeout=45.0)
+            resp = sess.post(url, data=mp_body, headers=headers, timeout=(10.0, MERGED_SINGLE_SHOT_TIMEOUT_SECONDS))
         except Exception as exc:
             raise VodUploadError(f"1-Shot Step 3+4 thất bại: {exc}") from exc
         parsed = self._parse_commit_response(resp, fallback_vid=apply_data.get("vid") or "")
@@ -1395,10 +1436,12 @@ class TikTokVodUploader:
                         except TypeError:
                             return self.step34_merged_single_shot(tkt, video_bytes, auth_data)
 
+                    hedge_delay = _merged_hedge_delay_seconds(total_size)
+                    timings["hedge_delay_s"] = hedge_delay
                     ex = ThreadPoolExecutor(max_workers=2)
                     try:
                         f1 = ex.submit(_call_1shot, apply_data)
-                        done, _ = wait({f1}, timeout=MERGED_HEDGED_TICKET_DELAY_SECONDS, return_when=FIRST_COMPLETED)
+                        done, _ = wait({f1}, timeout=hedge_delay, return_when=FIRST_COMPLETED)
                         commit_data = None
                         f1_err: Optional[Exception] = None
                         if done:
@@ -1407,11 +1450,14 @@ class TikTokVodUploader:
                             except Exception as exc:
                                 f1_err = exc
                                 timings["primary_error"] = str(exc)[:160]
+                        if f1_err is not None and _is_write_timeout_error(f1_err):
+                            # Proxy quá chậm gây write timeout -> không bắn thêm vé dự phòng cùng ống proxy nghẽn
+                            raise f1_err
                         if commit_data is None:
                             timings["hedge_fired"] = True
                             self._log(
                                 f"Bước 3+4 (1-Shot): Vé chính "
-                                f"{'lỗi (' + timings['primary_error'] + ')' if f1_err is not None else f'quá {MERGED_HEDGED_TICKET_DELAY_SECONDS:.2f}s'} -> "
+                                f"{'lỗi (' + timings['primary_error'] + ')' if f1_err is not None else f'quá {hedge_delay:.2f}s'} -> "
                                 f"bắn vé dự phòng ({backup_ticket.get('upload_host', '')[:5]})..."
                             )
                             f2 = ex.submit(_call_1shot, backup_ticket)

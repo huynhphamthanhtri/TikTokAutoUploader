@@ -510,6 +510,8 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
         self.ctx_menu.add_command(label="⚡ Bật/Tắt theo dõi kênh", command=lambda: self._toggle_active())
 
+        self.ctx_menu.add_command(label="🚀 Bật/Tắt Quét nhanh (API HOT)", command=lambda: self._toggle_hot_poll())
+
         self.ctx_menu.add_command(label="✂️ Bật/Tắt xử lý Shorts", command=lambda: self._toggle_short())
 
         self.ctx_menu.add_command(label="⏱️ Đổi mốc giây Shorts...", command=lambda: self._set_channel_short_duration())
@@ -2267,6 +2269,8 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
                 bool(item.get("active")),
 
+                bool(item.get("hot_poll")),
+
                 bool(item.get("process_short")),
 
                 float(item.get("short_min_duration", 30.0)),
@@ -2398,6 +2402,8 @@ class YouTubeMonitorView(ctk.CTkFrame):
                 display_name = title if title else cid
 
                 status_text = "● Hoạt động" if item.get("active") else "Ⅱ Tạm dừng"
+                if item.get("hot_poll"):
+                    status_text += " • HOT"
 
                 min_sec = int(round(float(item.get("short_min_duration", 30.0))))
 
@@ -2472,6 +2478,8 @@ class YouTubeMonitorView(ctk.CTkFrame):
             display_name = title if title else cid
 
             status_text = "● Hoạt động" if item.get("active") else "Ⅱ Tạm dừng"
+            if item.get("hot_poll"):
+                status_text += " • HOT"
 
             min_sec = int(round(float(item.get("short_min_duration", 30.0))))
 
@@ -3623,6 +3631,36 @@ class YouTubeMonitorView(ctk.CTkFrame):
         else:
 
             self.append_log(f"Lỗi đổi trạng thái theo dõi {target_cid}: {msg}", error=True)
+
+
+
+    def _toggle_hot_poll(self, cid: Optional[str] = None):
+
+        target_cid = self._resolve_target_channel(cid, require_tree=True)
+
+        if not target_cid:
+
+            return
+
+        valid, err = self._validate_channel_live_fail_closed(target_cid)
+
+        if not valid:
+
+            self.append_log(f"Không thể đổi Quét nhanh (API HOT): {err}", error=True)
+
+            return
+
+        ok, msg = self._run_handler("toggle_hot_poll", target_cid)
+
+        if ok:
+
+            self.append_log(f"Đã đổi Quét nhanh (API HOT) kênh {target_cid}: {msg}", error=False)
+
+            self._refresh_channels_after_action(preferred_cid=target_cid)
+
+        else:
+
+            self.append_log(f"Lỗi đổi Quét nhanh (API HOT) {target_cid}: {msg}", error=True)
 
 
 

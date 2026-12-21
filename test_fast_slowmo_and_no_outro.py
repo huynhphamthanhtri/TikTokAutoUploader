@@ -1161,6 +1161,123 @@ def test_policy_2b_monitor_skips_download_when_profile_stopped_or_capped(monkeyp
         main.profiles.pop(pname, None)
 
 
+def test_part_a_toggle_hot_poll_wakes_scheduler_and_persists(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from youtube_monitor import core as yt_core
+    import youtube_monitor
+
+    saved = []
+    wake_ev = threading.Event()
+    store_data = {"UC_H1": {"active": True, "profile_name": "RT 1", "seen": set()}}
+
+    class FakeStore:
+        def toggle_hot_poll(self, cid):
+            if cid not in store_data:
+                return None
+            curr = bool(store_data[cid].get("hot_poll")) or store_data[cid].get("priority") == "hot"
+            store_data[cid]["hot_poll"] = not curr
+            store_data[cid]["priority"] = "hot" if not curr else ""
+            return not curr
+
+        def save_now(self):
+            saved.append(dict(store_data["UC_H1"]))
+
+        def all_items(self):
+            return store_data
+
+    monkeypatch.setattr(yt_core, "channels_store", FakeStore())
+    monkeypatch.setattr(yt_core, "_predictive_scheduler", SimpleNamespace(_wake_event=wake_ev))
+
+    ok, msg = youtube_monitor.toggle_channel_hot_poll("UC_H1")
+    assert ok is True and msg == "HOT=ON"
+    assert store_data["UC_H1"]["hot_poll"] is True
+    assert store_data["UC_H1"]["priority"] == "hot"
+    assert wake_ev.is_set() is True
+    assert len(saved) == 1
+    ch_rows = yt_core.get_channels()
+    assert ch_rows[0]["hot_poll"] is True
+
+    wake_ev.clear()
+    ok2, msg2 = youtube_monitor.toggle_channel_hot_poll("UC_H1")
+    assert ok2 is True and msg2 == "HOT=OFF"
+    assert store_data["UC_H1"]["hot_poll"] is False
+    assert wake_ev.is_set() is True
+
+    ok_miss, _ = youtube_monitor.toggle_channel_hot_poll("UC_MISSING")
+    assert ok_miss is False
+
+
+def test_part_b_dynamic_merged_hedge_delay_by_file_size():
+    mb = 1024 * 1024
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(3 * mb) == 1.15
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(6 * mb) == 1.15
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(int(7.5 * mb)) == 1.27
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(int(9.6 * mb)) == 1.44
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(int(10.7 * mb)) == 1.53
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(16 * mb) == 1.95
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(25 * mb) == 2.0
+
+
+def test_part_c_weak_proxy_write_timeout_fast_fail_and_abort(tmp_path, monkeypatch):
+    import pytest
+    # 1. _is_write_timeout_error detector
+    assert tiktok_vod_uploader._is_write_timeout_error("('Connection aborted.', TimeoutError('The write operation timed out'))") is True
+    assert tiktok_vod_uploader._is_write_timeout_error("HTTP 502 Bad Gateway") is False
+
+    # 2. Single-stream proxy write timeout fails fast on attempt 1 (no 3x60s loop)
+    vid = tmp_path / "proxy_big.mp4"
+    vid.write_bytes(b"x" * (12 * 1024 * 1024))
+    calls = []
+
+    class SlowProxyPool:
+        def post(self, *a, **kw):
+            calls.append(kw.get("timeout"))
+            raise TimeoutError("The write operation timed out")
+
+    up = tiktok_vod_uploader.TikTokVodUploader(
+        session_cookies={"sessionid": "s"},
+        proxy_cfg={"host": "23.27.243.25", "port": 8080},
+    )
+    monkeypatch.setattr(tiktok_vod_uploader, "_get_proxy_http1_pool", lambda _u: SlowProxyPool())
+    monkeypatch.setattr(tiktok_vod_uploader, "format_proxy_url", lambda _c: "http://23.27.243.25:8080")
+
+    with pytest.raises(tiktok_vod_uploader.VodUploadError, match="proxy write timeout"):
+        up.step3_upload_chunks(
+            {"upload_host": "tos16.example", "store_uri": "u", "store_auth": "a", "upload_id": "id1"},
+            str(vid),
+            {"user_id": "1"},
+        )
+    assert len(calls) == 1  # failed fast after 1 attempt instead of 3x60s!
+
+    # 3. 1-Shot hedge skips backup ticket on write timeout (falls back to 2-step immediately)
+    assert tiktok_vod_uploader.MERGED_SINGLE_SHOT_TIMEOUT_SECONDS == 25.0
+    assert tiktok_vod_uploader.PROXY_MULTI_CHUNK_WORKERS == 2
+
+    # 4. Verify 1-Shot write timeout does NOT fire backup ticket
+    small_vid = tmp_path / "small_1shot.mp4"
+    small_vid.write_bytes(b"z" * (2 * 1024 * 1024))
+    shot_calls = []
+
+    def fake_1shot(apply_d, *a, **kw):
+        shot_calls.append(apply_d.get("upload_host"))
+        raise tiktok_vod_uploader.VodUploadError("1-Shot Step 3+4 thất bại: TimeoutError('The write operation timed out')")
+
+    monkeypatch.setattr(up, "consume_prefetched_apply_pair", lambda wait_timeout=5.0: [
+        {"upload_host": "tos16.example", "store_uri": "u1", "store_auth": "a1", "vid": "v1"},
+        {"upload_host": "tos19.example", "store_uri": "u2", "store_auth": "a2", "vid": "v2"},
+    ])
+    monkeypatch.setattr(up, "_acquire_apply_data", lambda auth, cached: ({"session_token": "tok", "secret_access_key": "sak"}, {"upload_host": "tos16.example", "store_uri": "u3", "store_auth": "a3", "vid": "v3"}))
+    monkeypatch.setattr(up, "step34_merged_single_shot", fake_1shot)
+    monkeypatch.setattr(up, "get_or_refresh_upload_auth", lambda force_refresh=False: ({"session_token": "tok", "secret_access_key": "sak", "user_id": "1"}, True))
+    monkeypatch.setattr(up, "step3_upload_chunks", lambda *a, **kw: ["crc1"])
+    monkeypatch.setattr(up, "step4_commit", lambda *a, **kw: {"vid": "v3", "request_id": "req3", "video_meta": {"Width": 480, "Height": 854, "Duration": 61.0}})
+    res_commit = up.upload_video(str(small_vid))
+    assert res_commit.vid == "v3"
+    assert shot_calls == ["tos16.example"]  # backup tos19 was NOT fired after write timeout!
+
+
+
 
 
 

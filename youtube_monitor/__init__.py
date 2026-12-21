@@ -39,6 +39,7 @@ from .core import (
     start_monitor,
     stop_monitor,
     toggle_channel_active,
+    toggle_channel_hot_poll,
     set_channel_active,
     fetch_channel_latest_video_api,
     evaluate_channel_activity,

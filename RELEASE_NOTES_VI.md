@@ -1,3 +1,8 @@
+# Phiên bản 1.5.9
+
+## Cải thiện
+- Nâng cấp đăng API.
+
 # Phiên bản 1.5.8
 
 ## Điểm mới
