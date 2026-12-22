@@ -507,16 +507,19 @@ class TestPredictiveScheduler(unittest.TestCase):
                 "manual_windows": [{"id": "w1", "start_time": "21:55", "end_time": "22:05", "days": [0, 1, 2, 3, 4, 5, 6], "enabled": True}],
             }
         })
+        emitted = []
         sched = PredictiveScheduler(
             store,
             ApiKeyManager([]),
             lambda *a: False,
             settings_provider=lambda: {"poll_interval_seconds": 0.1, "stop_after_detection": False},
             clock=lambda: now_dt,
+            log_fn=emitted.append,
         )
         with self.assertLogs("youtube_monitor.predictive_scheduler", level="WARNING") as cm:
             sched._log_no_key_throttled("API_PREDICTIVE")
         self.assertTrue(any("WARNING" in msg and "chưa có YouTube API key" in msg for msg in cm.output))
+        self.assertTrue(any("chưa có YouTube API key" in msg for msg in emitted))
 
         # Trigger WindowHealth log by backdating _wh_window_start > 30s
         sched._wh_last_tick_mono = time.monotonic() - 0.5
@@ -532,6 +535,7 @@ class TestPredictiveScheduler(unittest.TestCase):
             sched._wake_event.set()
             t.join(timeout=2.0)
         self.assertTrue(any("WindowHealth:" in msg and "req=12/" in msg and "max_gap=" in msg and "err=0/60s" in msg for msg in cm_info.output), cm_info.output)
+        self.assertTrue(any("WindowHealth:" in msg and "req=12/" in msg for msg in emitted), emitted)
 
 
 if __name__ == "__main__":

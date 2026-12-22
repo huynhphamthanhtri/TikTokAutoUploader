@@ -1598,7 +1598,7 @@ def test_abc_optimizations_dynamic_hedge_eu_cwnd_and_quality_options(tmp_path, m
 
     # 3. EU >= 5 MB routes to 2-stream multi-chunk instead of single-stream 1-Shot
     eu_file = tmp_path / "eu_8mb.mp4"
-    eu_file.write_bytes(b"e" * (6 * 1024 * 1024))
+    eu_file.write_bytes(b"e" * (int(8.5 * 1024 * 1024)))
     up = tiktok_vod_uploader.TikTokVodUploader(
         session_cookies={"sessionid": "s"},
         proxy_cfg={"use_proxy": True, "proxy_string": "1.2.3.4:8080", "proxy_type": "http"},
@@ -1622,6 +1622,17 @@ def test_abc_optimizations_dynamic_hedge_eu_cwnd_and_quality_options(tmp_path, m
     assert res_eu.timings_ms["eu_2stream_selected"] is True
     assert res_eu.timings_ms["oneshot_used"] is False
     assert seen_calls == [("chunks", "tos-no1a16-up.tiktokcdn-eu.com"), ("commit", "tos-no1a16-up.tiktokcdn-eu.com")]
+
+    # 3b. EU 5.1 MB stays on 1-Shot (avoids Step 4 +1.1s penalty; threshold raised 5MB -> 8MB in v1.5.21)
+    assert tiktok_vod_uploader.PROXY_EU_MULTICHUNK_MIN_BYTES == 8 * 1024 * 1024
+    eu_5mb = tmp_path / "eu_5mb.mp4"
+    eu_5mb.write_bytes(b"e" * int(5.1 * 1024 * 1024))
+    oneshot_called = []
+    monkeypatch.setattr(up, "step34_merged_single_shot", lambda *a, **kw: (oneshot_called.append(1) or {"vid": "v_eu5", "request_id": "r5", "video_meta": {"Width": 360, "Height": 640, "Duration": 139.0}}))
+    res_eu5 = up.upload_video(str(eu_5mb))
+    assert res_eu5.timings_ms["eu_2stream_selected"] is False
+    assert res_eu5.timings_ms["oneshot_used"] is True
+    assert len(oneshot_called) == 1
 
     # 4. get_video_quality / set_video_quality support 360p, 480p, 720p, 1080p (isolated config)
     mem_cfg = {}
@@ -1827,6 +1838,54 @@ def test_v1520_ipv6_first_adapter_fallback_and_env_override(monkeypatch):
     assert fast_youtube_dl._create_ipv6_first_socket(FakeConn()) is None
     assert fast_youtube_dl._LAST_YT_IP_FAMILY == "v4"
     fast_youtube_dl._YT_SESSION = None
+
+
+def test_v1521_cloudflare_dns_keepalive_429_and_doh_aaaa(monkeypatch):
+    from youtube_monitor import core as yt_core
+
+    # 1. _is_tunnel_rate_limit_error detects Cloudflare 429 provisioning error
+    assert yt_core._is_tunnel_rate_limit_error("cloudflared thoát đột ngột: quick tunnel provisioning failed with status 429") is True
+    assert yt_core._is_tunnel_rate_limit_error("connection reset by peer") is False
+
+    # 2. _resolve_host_ips_via_doh gathers both A (1) and AAAA (28), deduplicated
+    class FakeResp:
+        def __init__(self, answers):
+            self.status_code = 200
+            self._answers = answers
+
+        def json(self):
+            return {"Answer": self._answers}
+
+    def fake_get(url, **_kw):
+        if "type=AAAA" in url:
+            return FakeResp([{"type": 28, "data": "2606:4700:a8::1"}])
+        return FakeResp([{"type": 1, "data": "104.16.1.1"}])
+
+    monkeypatch.setattr(yt_core.requests, "get", fake_get)
+    ips = yt_core._resolve_host_ips_via_doh("demo.trycloudflare.com", timeout=2.0)
+    assert "104.16.1.1" in ips
+    assert "2606:4700:a8::1" in ips
+
+    # 3. _start_ngrok keeps live cloudflared tunnel on DNS-only verify failure (no kill -> no 429 storm!)
+    stopped = []
+    monkeypatch.setattr(yt_core.cloudflare_owner, "start_owned_agent", lambda *a, **kw: (True, {"public_url": "https://alive.trycloudflare.com"}))
+    monkeypatch.setattr(yt_core.cloudflare_owner, "is_agent_alive", lambda: True)
+    monkeypatch.setattr(yt_core.cloudflare_owner, "stop_owned_agent", lambda: stopped.append(1))
+    monkeypatch.setattr(yt_core, "_verify_cloudflare_tunnel", lambda _u: False)
+    monkeypatch.setattr(yt_core, "_last_verify_was_dns_error", True)
+    monkeypatch.setattr(yt_core, "log", lambda _m: None)
+    ok = yt_core._start_ngrok(5000)
+    assert ok is True
+    assert stopped == []
+    assert yt_core.public_callback_url and "alive.trycloudflare.com" in yt_core.public_callback_url
+    assert yt_core._last_tunnel_was_rate_limited is False
+
+    # 4. 429 start failure sets _last_tunnel_was_rate_limited and increments streak
+    yt_core._tunnel_429_streak = 0
+    monkeypatch.setattr(yt_core.cloudflare_owner, "start_owned_agent", lambda *a, **kw: (False, "quick tunnel provisioning failed with status 429"))
+    assert yt_core._start_ngrok(5000) is False
+    assert yt_core._last_tunnel_was_rate_limited is True
+    assert yt_core._tunnel_429_streak == 1
 
 
 

@@ -96,6 +96,7 @@ class PredictiveScheduler:
         micro_poll_interval: float = MICRO_POLL_INTERVAL_SECONDS,
         settings_provider=None,
         clock=None,
+        log_fn: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self.channels_store = channels_store
         self.key_manager = key_manager
@@ -105,6 +106,7 @@ class PredictiveScheduler:
         self.micro_poll_interval = micro_poll_interval
         self.settings_provider = settings_provider
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.log_fn = log_fn
         self._completed_windows = {}
         self._active_learned_occurrences: Dict[Tuple[str, str, str], datetime] = {}
         self._runtime_status = {}
@@ -604,13 +606,27 @@ class PredictiveScheduler:
                 return True
         return self._use_mocked_google_client()
 
+    def _emit_log(self, msg: str, level: str = "info") -> None:
+        lvl = str(level or "info").lower()
+        if lvl == "warning":
+            logger.warning(msg)
+        elif lvl == "error":
+            logger.error(msg)
+        else:
+            logger.info(msg)
+        if callable(self.log_fn):
+            try:
+                self.log_fn(msg)
+            except Exception:
+                pass
+
     def _log_no_key_throttled(self, source: str) -> None:
         now_ts = time.time()
         with self._lock:
             if now_ts - self._no_key_log_ts < 60.0:
                 return
             self._no_key_log_ts = now_ts
-        logger.warning(f"[{source}] Bỏ qua tạm thời: chưa có YouTube API key khả dụng trong pool.")
+        self._emit_log(f"[{source}] Bỏ qua tạm thời: chưa có YouTube API key khả dụng trong pool.", level="warning")
 
     def _record_poll_health(self, *, is_error: bool = False) -> None:
         now_m = time.monotonic()
@@ -1052,7 +1068,7 @@ class PredictiveScheduler:
                         f"channels={tracked_cids[:6]}"
                     )
             if msg:
-                logger.info(msg)
+                self._emit_log(msg, level="info")
 
         try:
             while not self.stop_event.is_set():
@@ -1106,6 +1122,11 @@ class PredictiveScheduler:
                     self._wake_event.clear()
         except Exception as loop_err:
             logger.exception(f"[Scheduler] CRASH trong run_loop: {loop_err}")
+            if callable(self.log_fn):
+                try:
+                    self.log_fn(f"[Scheduler] CRASH trong run_loop: {loop_err}")
+                except Exception:
+                    pass
             raise
         finally:
             poll_executor.shutdown(wait=False)

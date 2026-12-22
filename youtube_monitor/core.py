@@ -4288,33 +4288,47 @@ def _stop_callback_server():
 
 
 _last_verify_was_dns_error = False
+_last_doh_error = ""
+_last_tunnel_was_rate_limited = False
+_tunnel_429_streak = 0
 
 
-def _resolve_host_via_doh(hostname: str, timeout: float = 5.0) -> Optional[str]:
-    """Phân giải IPv4 của hostname qua Cloudflare DoH (1.1.1.1) hoặc Google DoH (8.8.8.8)."""
+def _resolve_host_ips_via_doh(hostname: str, timeout: float = 5.0) -> List[str]:
+    """Phân giải IPv4 (A) + IPv6 (AAAA) của hostname qua Cloudflare DoH (1.1.1.1) / Google DoH (8.8.8.8)."""
     host = str(hostname or "").strip()
     if not host:
-        return None
+        return []
+    ips: List[str] = []
     doh_endpoints = (
-        f"https://1.1.1.1/dns-query?name={host}&type=A",
-        f"https://8.8.8.8/resolve?name={host}&type=A",
+        (f"https://1.1.1.1/dns-query?name={host}&type=A", 1),
+        (f"https://1.1.1.1/dns-query?name={host}&type=AAAA", 28),
+        (f"https://8.8.8.8/resolve?name={host}&type=A", 1),
+        (f"https://8.8.8.8/resolve?name={host}&type=AAAA", 28),
     )
-    for doh_url in doh_endpoints:
+    for doh_url, rr_type in doh_endpoints:
         try:
             r = requests.get(doh_url, headers={"Accept": "application/dns-json"}, timeout=timeout)
             if r.status_code != 200:
                 continue
             data = r.json() or {}
             for ans in data.get("Answer") or []:
-                if isinstance(ans, dict) and ans.get("type") == 1 and ans.get("data"):
-                    return str(ans["data"]).strip()
+                if isinstance(ans, dict) and ans.get("type") == rr_type and ans.get("data"):
+                    ip_val = str(ans["data"]).strip()
+                    if ip_val and ip_val not in ips:
+                        ips.append(ip_val)
         except Exception:
             continue
-    return None
+    return ips
+
+
+def _resolve_host_via_doh(hostname: str, timeout: float = 5.0) -> Optional[str]:
+    ips = _resolve_host_ips_via_doh(hostname, timeout=timeout)
+    return ips[0] if ips else None
 
 
 def _verify_tunnel_via_doh(normalized_url: str, path_and_query: str, challenge: str, timeout: float = 10.0) -> bool:
-    """Xác minh HTTPS tunnel trực tiếp qua IP phân giải từ DoH (giữ nguyên SNI & Host)."""
+    """Xác minh HTTPS tunnel trực tiếp qua IP phân giải từ DoH (A + AAAA, giữ nguyên SNI & Host)."""
+    global _last_doh_error
     try:
         from urllib.parse import urlparse
         import socket
@@ -4323,33 +4337,46 @@ def _verify_tunnel_via_doh(normalized_url: str, path_and_query: str, challenge: 
         parsed = urlparse(normalized_url)
         hostname = parsed.hostname
         if not hostname or parsed.scheme != "https":
+            _last_doh_error = "invalid_url"
             return False
         port = parsed.port or 443
-        ip = _resolve_host_via_doh(hostname, timeout=min(5.0, timeout))
-        if not ip:
+        ips = _resolve_host_ips_via_doh(hostname, timeout=min(5.0, timeout))
+        if not ips:
+            _last_doh_error = "doh_empty_answer"
             return False
 
         ctx = ssl.create_default_context()
-        with socket.create_connection((ip, port), timeout=timeout) as raw_sock:
-            with ctx.wrap_socket(raw_sock, server_hostname=hostname) as tls_sock:
-                req = (
-                    f"GET {path_and_query} HTTP/1.1\r\n"
-                    f"Host: {hostname}\r\n"
-                    f"User-Agent: TikTokAutoUploader-TunnelCheck/1.0\r\n"
-                    f"Connection: close\r\n\r\n"
-                )
-                tls_sock.sendall(req.encode("ascii"))
-                chunks = []
-                while True:
-                    buf = tls_sock.recv(4096)
-                    if not buf:
-                        break
-                    chunks.append(buf)
-        raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
-        head, _, body = raw_resp.partition("\r\n\r\n")
-        status_line = head.splitlines()[0] if head else ""
-        return (" 200 " in status_line) and (challenge in body)
-    except Exception:
+        last_err = ""
+        for ip in ips[:4]:
+            try:
+                with socket.create_connection((ip, port), timeout=timeout) as raw_sock:
+                    with ctx.wrap_socket(raw_sock, server_hostname=hostname) as tls_sock:
+                        req = (
+                            f"GET {path_and_query} HTTP/1.1\r\n"
+                            f"Host: {hostname}\r\n"
+                            f"User-Agent: TikTokAutoUploader-TunnelCheck/1.0\r\n"
+                            f"Connection: close\r\n\r\n"
+                        )
+                        tls_sock.sendall(req.encode("ascii"))
+                        chunks = []
+                        while True:
+                            buf = tls_sock.recv(4096)
+                            if not buf:
+                                break
+                            chunks.append(buf)
+                raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+                head, _, body = raw_resp.partition("\r\n\r\n")
+                status_line = head.splitlines()[0] if head else ""
+                if (" 200 " in status_line) and (challenge in body):
+                    _last_doh_error = ""
+                    return True
+                last_err = f"http={status_line[:40]}"
+            except Exception as ip_err:
+                last_err = f"{ip}: {str(ip_err)[:80]}"
+        _last_doh_error = last_err or "doh_verify_failed"
+        return False
+    except Exception as exc:
+        _last_doh_error = str(exc)[:100]
         return False
 
 
@@ -4395,7 +4422,8 @@ def _verify_public_tunnel(tunnel_url, provider="Cloudflare", max_attempts=5):
             if attempt == max_attempts - 1:
                 with _ngrok_verify_log_lock:
                     _ngrok_tunnel_was_healthy = False
-                log(f"[{provider}] Tunnel verification error: {e}")
+                doh_note = f" | DoH={_last_doh_error}" if (is_dns_err and _last_doh_error) else ""
+                log(f"[{provider}] Tunnel verification error: {e}{doh_note}")
                 return False
         time.sleep(2.0)
     return False
@@ -4464,9 +4492,17 @@ def _active_tunnel_alive():
     return False
 
 
+def _is_tunnel_rate_limit_error(payload: Any) -> bool:
+    low = str(payload or "").lower()
+    return ("429" in low) and (
+        "provisioning" in low or "status 429" in low or "rate" in low or "too many" in low
+    )
+
+
 def _start_ngrok(port):
     """Bắt đầu tunnel (mặc định chuyển tiếp sang Cloudflare Quick Tunnel 100% Zero-Auth, hoặc ngrok mock khi test)."""
     global public_callback_url, public_callback_verified, last_error, active_tunnel_provider
+    global _last_tunnel_was_rate_limited, _tunnel_429_streak
     from unittest.mock import Mock
     if isinstance(ngrok_owner.start_owned_agent, Mock):
         ok, payload = ngrok_owner.start_owned_agent(
@@ -4484,15 +4520,29 @@ def _start_ngrok(port):
         )
         is_mock = False
     if not ok:
+        if _is_tunnel_rate_limit_error(payload):
+            _last_tunnel_was_rate_limited = True
+            _tunnel_429_streak += 1
+        else:
+            _last_tunnel_was_rate_limited = False
         log(f"[Cloudflare] Start lỗi: {payload}")
         last_error = str(payload)
         return False
+    _last_tunnel_was_rate_limited = False
     tunnel_url = str(payload["public_url"]).rstrip("/")
     public_callback_url = f"{tunnel_url}/youtube_callback/{_callback_owner_token}"
     log(f"[Cloudflare] Callback: {public_callback_url}")
     if _verify_cloudflare_tunnel(tunnel_url):
+        _tunnel_429_streak = 0
         public_callback_verified = True
         active_tunnel_provider = "ngrok" if is_mock else "cloudflare"
+        return True
+    elif (not is_mock) and _last_verify_was_dns_error and cloudflare_owner.is_agent_alive():
+        # Không giết tunnel đang sống chỉ vì DNS máy trạm chưa phân giải URL mới (ngăn vòng lặp spam 429)
+        _tunnel_429_streak = 0
+        public_callback_verified = False
+        active_tunnel_provider = "cloudflare"
+        log("[Cloudflare] DNS máy trạm chưa phân giải URL mới nhưng cloudflared vẫn sống — giữ tunnel (tránh spam 429).")
         return True
     else:
         try:
@@ -4588,15 +4638,11 @@ def _recovery_worker(run_gen=None):
             if url:
                 verified = _verify_cloudflare_tunnel(url)
                 if not verified and _active_tunnel_alive() and _last_verify_was_dns_error:
-                    # Bounded DNS grace period (tối đa 2 lần = 240s) và WebSub phải có hoạt động gần đây (<300s)
-                    recent_websub = (_last_websub_ok_at and (now - _last_websub_ok_at < 300)) or (last_callback_post_time and (now - float(last_callback_post_time if isinstance(last_callback_post_time, (int, float)) else 0) < 300))
-                    if recent_websub and consecutive_dns_grace < 2:
-                        consecutive_dns_grace += 1
-                        log(f"[Cloudflare] DNS máy trạm chưa phân giải public URL nhưng WebSub vừa hoạt động (<300s). Giữ tunnel (grace {consecutive_dns_grace}/2).")
-                        tunnel_ok = True
-                    else:
-                        consecutive_dns_grace = 0
-                        tunnel_ok = False
+                    # Giữ tunnel khi process cloudflared vẫn sống và chỉ gặp lỗi DNS local (tránh giết tunnel gây bão 429)
+                    consecutive_dns_grace += 1
+                    if consecutive_dns_grace == 1 or consecutive_dns_grace % 5 == 0:
+                        log(f"[Cloudflare] DNS máy trạm chưa phân giải public URL nhưng cloudflared vẫn sống — giữ tunnel (lần {consecutive_dns_grace}).")
+                    tunnel_ok = True
                 else:
                     consecutive_dns_grace = 0
                     tunnel_ok = verified
@@ -4631,6 +4677,20 @@ def _recovery_worker(run_gen=None):
             set_websub_health(False, "Tunnel gián đoạn; sẽ tự thử tạo lại sau 10 phút...")
             log("[Tunnel] Hết lượt recovery, chuyển DEGRADED. Sẽ tự thử tạo tunnel mới sau 10 phút (hoặc nhấn Retry).")
             _wait_recovery(600)
+            if stop_event.is_set():
+                break
+            with _recovery_lock:
+                _recovery_attempt = 0
+            if _recover_ngrok(run_gen):
+                set_websub_health(True)
+                _set_monitor_state("RUNNING")
+            continue
+        if _last_tunnel_was_rate_limited:
+            wait_429 = 1800 if _tunnel_429_streak <= 1 else 3600
+            _set_monitor_state("DEGRADED")
+            set_websub_health(False, f"Cloudflare Quick Tunnel giới hạn 429; tạm nghỉ {wait_429 // 60} phút...")
+            log(f"[Tunnel] Phát hiện Cloudflare 429 (streak={_tunnel_429_streak}) — tạm nghỉ {wait_429 // 60} phút để tránh gia hạn khóa IP.")
+            _wait_recovery(wait_429)
             if stop_event.is_set():
                 break
             with _recovery_lock:
@@ -5032,6 +5092,7 @@ def start_monitor():
             on_video_detected=_register_detected_video,
             stop_event=stop_event,
             settings_provider=lambda: get_config().get("predictive_polling", {}),
+            log_fn=log,
         )
         t = threading.Thread(target=_polling_worker, args=(run_gen,), daemon=True, name="youtube-polling-reconciliation")
         _add_thread(t)

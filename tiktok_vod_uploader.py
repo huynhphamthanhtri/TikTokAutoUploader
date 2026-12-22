@@ -44,7 +44,7 @@ SINGLE_CHUNK_RACE_MAX_BYTES = 8 * 1024 * 1024   # <= 8 MB (720p30/480p30): 1 chu
 DIRECT_PROXY_RESCUE_DELAY_SECONDS = 0.85        # Ngưỡng chờ trước khi bắn dự phòng qua proxy HTTP/1.1 Keep-Alive
 MERGED_SINGLE_SHOT_MAX_BYTES = 16 * 1024 * 1024  # <= 16 MB: gộp Bước 3+4 thành 1 POST multipart (X-Upload-With-PostUpload: 1)
 PROXY_SINGLE_STREAM_MAX_BYTES = 25 * 1024 * 1024  # <= 25 MB qua proxy: giữ 1 stream Keep-Alive tránh nghẽn băng thông
-PROXY_EU_MULTICHUNK_MIN_BYTES = 5 * 1024 * 1024   # EU RTT cao >= 5 MB: 2 stream song song (benchmark: 1259ms -> 659ms)
+PROXY_EU_MULTICHUNK_MIN_BYTES = 8 * 1024 * 1024   # EU >= 8 MB: 2 stream song song (5-8 MB giữ 1-Shot để tránh Step 4 +1.1s)
 PROXY_EU_MULTICHUNK_WORKERS = 2
 MERGED_HEDGED_TICKET_DELAY_SECONDS = 1.15       # Ngưỡng cơ sở cho file <= 6 MB (động tăng +0.08s/MB tối đa 2.0s)
 MERGED_SINGLE_SHOT_TIMEOUT_SECONDS = 25.0       # Giảm chờ treo 1-Shot trên proxy yếu (45s -> 25s)
