@@ -1582,7 +1582,8 @@ def test_abc_optimizations_dynamic_hedge_eu_cwnd_and_quality_options(tmp_path, m
     post_urls = [c.args[0] for c in fake_pool.post.call_args_list]
     head_urls = [c.args[0] for c in fake_pool.head.call_args_list]
     assert any("tos-useast5-v-0068-tx" in u and "?speedtest" in u for u in post_urls)
-    assert any("tos-no1a-v-0068-tx" in u and "?speedtest" in u for u in post_urls)
+    eu_posts = [u for u in post_urls if "tos-no1a-v-0068-tx" in u and "?speedtest" in u]
+    assert len(eu_posts) == 2  # warms 2 parallel TCP sockets for EU 2-stream
     assert any("tos-sg-up.tiktokcdn.com" in u for u in head_urls)
 
     # 3. EU >= 5 MB routes to 2-stream multi-chunk instead of single-stream 1-Shot

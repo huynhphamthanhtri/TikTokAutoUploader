@@ -133,9 +133,16 @@ def _prime_cdn_speedtest(pool: requests.Session, hosts: List[str], payload_bytes
             pass
 
     if hosts:
+        # EU 2-stream cần 2 socket TCP nóng sẵn trong pool để tránh socket thứ 2 bị slow-start
+        expanded: List[str] = []
+        for h in hosts:
+            hs = str(h)
+            expanded.append(hs)
+            if "no1a" in hs or "tiktokcdn-eu" in hs:
+                expanded.append(hs)
         try:
-            with ThreadPoolExecutor(max_workers=min(4, len(hosts))) as ex:
-                list(ex.map(_hit, hosts))
+            with ThreadPoolExecutor(max_workers=min(6, len(expanded))) as ex:
+                list(ex.map(_hit, expanded))
         except Exception:
             pass
 
