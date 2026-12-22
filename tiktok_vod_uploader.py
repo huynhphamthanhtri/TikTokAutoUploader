@@ -44,6 +44,8 @@ SINGLE_CHUNK_RACE_MAX_BYTES = 8 * 1024 * 1024   # <= 8 MB (720p30/480p30): 1 chu
 DIRECT_PROXY_RESCUE_DELAY_SECONDS = 0.85        # Ngưỡng chờ trước khi bắn dự phòng qua proxy HTTP/1.1 Keep-Alive
 MERGED_SINGLE_SHOT_MAX_BYTES = 16 * 1024 * 1024  # <= 16 MB: gộp Bước 3+4 thành 1 POST multipart (X-Upload-With-PostUpload: 1)
 PROXY_SINGLE_STREAM_MAX_BYTES = 25 * 1024 * 1024  # <= 25 MB qua proxy: giữ 1 stream Keep-Alive tránh nghẽn băng thông
+PROXY_EU_MULTICHUNK_MIN_BYTES = 5 * 1024 * 1024   # EU RTT cao >= 5 MB: 2 stream song song (benchmark: 1259ms -> 659ms)
+PROXY_EU_MULTICHUNK_WORKERS = 2
 MERGED_HEDGED_TICKET_DELAY_SECONDS = 1.15       # Ngưỡng cơ sở cho file <= 6 MB (động tăng +0.08s/MB tối đa 2.0s)
 MERGED_SINGLE_SHOT_TIMEOUT_SECONDS = 25.0       # Giảm chờ treo 1-Shot trên proxy yếu (45s -> 25s)
 SHORT_MULTI_CHUNK_WORKERS = 3                   # 8 - 16 MB (720p60): 3 stream + Early Straggler Hedged Retry
@@ -63,6 +65,11 @@ def _merged_hedge_delay_seconds(total_size: int) -> float:
     if size_mb <= 6.0:
         return MERGED_HEDGED_TICKET_DELAY_SECONDS
     return round(min(2.0, MERGED_HEDGED_TICKET_DELAY_SECONDS + (size_mb - 6.0) * 0.08), 2)
+
+
+def _is_eu_upload_host(host: str) -> bool:
+    h = str(host or "").lower()
+    return ("tiktokcdn-eu" in h) or ("no1a" in h)
 
 
 def _is_write_timeout_error(err: Any) -> bool:
@@ -111,12 +118,17 @@ def _prime_cdn_speedtest(pool: requests.Session, hosts: List[str], payload_bytes
 
     def _hit(h: str) -> None:
         try:
-            if "useast5" in str(h):
-                url = f"https://{h}/upload/v1/tos-useast5-v-0068-tx/{uuid.uuid4().hex}?speedtest"
+            host_s = str(h)
+            if "useast5" in host_s:
+                url = f"https://{host_s}/upload/v1/tos-useast5-v-0068-tx/{uuid.uuid4().hex}?speedtest"
+                pool.post(url, data=dummy, headers=headers, timeout=(3.5, 5.0))
+            elif "no1a" in host_s or "tiktokcdn-eu" in host_s:
+                # Đã kiểm chứng live: EU trả HTTP 204 cho ?speedtest -> mở TCP cwnd thật thay vì chỉ HEAD /
+                url = f"https://{host_s}/upload/v1/tos-no1a-v-0068-tx/{uuid.uuid4().hex}?speedtest"
                 pool.post(url, data=dummy, headers=headers, timeout=(3.5, 5.0))
             else:
-                # Region khác (EU/SG...): giữ nóng TLS Keep-Alive bằng HEAD an toàn (không gửi sai bucket US)
-                pool.head(f"https://{h}/", timeout=(3.5, 5.0))
+                # Region khác (SG...): giữ nóng TLS Keep-Alive bằng HEAD an toàn
+                pool.head(f"https://{host_s}/", timeout=(3.5, 5.0))
         except Exception:
             pass
 
@@ -761,12 +773,20 @@ class TikTokVodUploader:
             or hasattr(TLSSessionWrapper, "assert_called")
             or hasattr(_get_direct_http_pool, "assert_called")
         )
+        use_proxy_eu_2stream = bool(
+            not use_direct
+            and px_url_for_h1
+            and not is_mocked_transport
+            and _is_eu_upload_host(upload_host)
+            and total_size >= PROXY_EU_MULTICHUNK_MIN_BYTES
+        )
         # <= 8MB đi direct: đua 2 socket 1 chunk (Race 2x)
-        # <= 25MB đi qua proxy HTTP/1.1 pool: 1 chunk Keep-Alive duy nhất (tránh nhiều luồng tranh băng thông proxy)
+        # <= 25MB đi qua proxy HTTP/1.1 pool: 1 chunk Keep-Alive duy nhất (riêng EU >= 5MB tách 2 stream song song)
         use_proxy_h1_single = bool(
             not use_direct
             and px_url_for_h1
             and not is_mocked_transport
+            and not use_proxy_eu_2stream
             and total_size <= PROXY_SINGLE_STREAM_MAX_BYTES
         )
         use_single_chunk_race = bool(
@@ -780,6 +800,10 @@ class TikTokVodUploader:
             chunk_size = total_size
             total_parts = 1
             max_workers = 1
+        elif use_proxy_eu_2stream:
+            chunk_size = math.ceil(total_size / PROXY_EU_MULTICHUNK_WORKERS)
+            total_parts = math.ceil(total_size / chunk_size)
+            max_workers = min(total_parts, PROXY_EU_MULTICHUNK_WORKERS)
         elif total_size <= 16 * 1024 * 1024:
             # Video Short (8 - 16MB): 3 chunks + Early Straggler Hedged Retry
             slice_count = min(SHORT_MULTI_CHUNK_WORKERS, max(2, math.ceil(total_size / (2 * 1024 * 1024))))
@@ -1411,12 +1435,20 @@ class TikTokVodUploader:
             or hasattr(TLSSessionWrapper, "assert_called")
             or hasattr(_get_direct_http_pool, "assert_called")
         )
+        prefer_eu_2stream = bool(
+            not self._should_bypass_host(str(apply_data.get("upload_host") or ""))
+            and format_proxy_url(self.proxy_cfg)
+            and _is_eu_upload_host(str(apply_data.get("upload_host") or ""))
+            and total_size >= PROXY_EU_MULTICHUNK_MIN_BYTES
+        )
         can_1shot = (
             0 < total_size <= MERGED_SINGLE_SHOT_MAX_BYTES
             and not is_mocked
+            and not prefer_eu_2stream
             and bool(auth_data.get("session_token"))
             and bool(auth_data.get("secret_access_key"))
         )
+        timings["eu_2stream_selected"] = prefer_eu_2stream
         if can_1shot:
             try:
                 t_buf0 = time.perf_counter()

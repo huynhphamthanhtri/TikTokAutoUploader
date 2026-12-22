@@ -1087,7 +1087,12 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
             quality_row,
 
-            values=["Tối đa 720p (Nhanh)", "Tối đa 1080p (Sắc nét)"],
+            values=[
+                "Tối đa 360p (Siêu nhanh)",
+                "Tối đa 480p (Nhanh)",
+                "Tối đa 720p (Cân bằng)",
+                "Tối đa 1080p (Sắc nét)",
+            ],
 
             font=UIThemeTokens.FONT_BODY,
 
@@ -1097,7 +1102,7 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
         )
 
-        self.quality_menu.set("Tối đa 720p (Nhanh)")
+        self.quality_menu.set("Tối đa 720p (Cân bằng)")
 
         self.quality_menu.pack(side="left", fill="x", expand=True)
 
@@ -2096,19 +2101,26 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
 
 
+    _QUALITY_DISPLAY_MAP = {
+        "360p": "Tối đa 360p (Siêu nhanh)",
+        "480p": "Tối đa 480p (Nhanh)",
+        "720p": "Tối đa 720p (Cân bằng)",
+        "1080p": "Tối đa 1080p (Sắc nét)",
+    }
+
     def _load_video_quality(self):
 
         try:
 
-            val = self.handlers.get("get_video_quality", lambda: "720p")()
-
-            display_val = "Tối đa 1080p (Sắc nét)" if str(val).strip().lower() == "1080p" else "Tối đa 720p (Nhanh)"
+            val = str(self.handlers.get("get_video_quality", lambda: "720p")() or "720p").strip().lower()
+            norm_q = val if val in self._QUALITY_DISPLAY_MAP else "720p"
+            display_val = self._QUALITY_DISPLAY_MAP[norm_q]
 
             if hasattr(self, "quality_menu"):
 
                 self.quality_menu.set(display_val)
 
-            self.video_quality_var.set("1080p" if str(val).strip().lower() == "1080p" else "720p")
+            self.video_quality_var.set(norm_q)
 
         except Exception:
 
@@ -2116,7 +2128,7 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
                 if hasattr(self, "quality_menu"):
 
-                    self.quality_menu.set("Tối đa 720p (Nhanh)")
+                    self.quality_menu.set(self._QUALITY_DISPLAY_MAP["720p"])
 
                 self.video_quality_var.set("720p")
 
@@ -3666,8 +3678,15 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
 
     def _on_quality_change(self, choice):
-
-        target_q = "1080p" if "1080p" in str(choice).lower() else "720p"
+        low = str(choice or "").lower()
+        if "360p" in low:
+            target_q = "360p"
+        elif "480p" in low:
+            target_q = "480p"
+        elif "1080p" in low:
+            target_q = "1080p"
+        else:
+            target_q = "720p"
 
         old_q = self.video_quality_var.get()
 
@@ -3693,7 +3712,7 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
             else:
 
-                old_display = "Tối đa 1080p (Sắc nét)" if old_q == "1080p" else "Tối đa 720p (Nhanh)"
+                old_display = self._QUALITY_DISPLAY_MAP.get(old_q, self._QUALITY_DISPLAY_MAP["720p"])
 
                 try:
 

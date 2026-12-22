@@ -1355,7 +1355,7 @@ def test_same_host_1shot_hedge_guard_and_midstream_block_hedge(tmp_path, monkeyp
 
     up = tiktok_vod_uploader.TikTokVodUploader(
         session_cookies={"sessionid": "s"},
-        proxy_cfg={"host": "1.2.3.4", "port": 8080},
+        proxy_cfg={"use_proxy": True, "proxy_string": "1.2.3.4:8080", "proxy_type": "http"},
     )
 
     def slow_primary(apply_d, *a, **kw):
@@ -1558,6 +1558,70 @@ def test_daily_relearn_yields_to_hot_channel(monkeypatch):
 
     sched._check_and_run_periodic_relearn()
     reanalyze_mock.assert_not_called()
+
+
+def test_abc_optimizations_dynamic_hedge_eu_cwnd_and_quality_options(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    from youtube_monitor import core as yt_core
+    from youtube_monitor import fast_youtube_dl as fdl
+
+    # 1. Dynamic FastDL max_hedged_blocks scales 3..6 and mid-hedge is 0.45s
+    assert fdl.WORKSTEAL_MID_HEDGE_DELAY_SECONDS == 0.45
+    assert fdl._max_hedged_blocks(4) == 3
+    assert fdl._max_hedged_blocks(8) == 4
+    assert fdl._max_hedged_blocks(15) == 6
+    assert fdl._max_hedged_blocks(30) == 6
+
+    # 2. _prime_cdn_speedtest sends POST ?speedtest to BOTH US and EU hosts
+    fake_pool = MagicMock()
+    tiktok_vod_uploader._prime_cdn_speedtest(
+        fake_pool,
+        ["tos19-up-useast5.tiktokcdn-us.com", "tos-no1a16-up.tiktokcdn-eu.com", "tos-sg-up.tiktokcdn.com"],
+        payload_bytes=1024,
+    )
+    post_urls = [c.args[0] for c in fake_pool.post.call_args_list]
+    head_urls = [c.args[0] for c in fake_pool.head.call_args_list]
+    assert any("tos-useast5-v-0068-tx" in u and "?speedtest" in u for u in post_urls)
+    assert any("tos-no1a-v-0068-tx" in u and "?speedtest" in u for u in post_urls)
+    assert any("tos-sg-up.tiktokcdn.com" in u for u in head_urls)
+
+    # 3. EU >= 5 MB routes to 2-stream multi-chunk instead of single-stream 1-Shot
+    eu_file = tmp_path / "eu_8mb.mp4"
+    eu_file.write_bytes(b"e" * (6 * 1024 * 1024))
+    up = tiktok_vod_uploader.TikTokVodUploader(
+        session_cookies={"sessionid": "s"},
+        proxy_cfg={"use_proxy": True, "proxy_string": "1.2.3.4:8080", "proxy_type": "http"},
+    )
+    seen_calls = []
+
+    def fake_chunks(apply_d, vp, auth_data=None):
+        seen_calls.append(("chunks", apply_d["upload_host"]))
+        return [(1, "deadbeef")]
+
+    def fake_commit(apply_d, parts, auth_data, total_size=0):
+        seen_calls.append(("commit", apply_d["upload_host"]))
+        return {"vid": apply_d["vid"], "request_id": "req", "video_meta": {"Width": 480, "Height": 854, "Duration": 61.0}}
+
+    monkeypatch.setattr(up, "get_or_refresh_upload_auth", lambda force_refresh=False: ({"session_token": "t", "secret_access_key": "k", "user_id": "1"}, True))
+    monkeypatch.setattr(up, "consume_prefetched_apply_pair", lambda wait_timeout=5.0: [{"upload_host": "tos-no1a16-up.tiktokcdn-eu.com", "store_uri": "u", "store_auth": "a", "vid": "v_eu"}])
+    monkeypatch.setattr(up, "step3_upload_chunks", fake_chunks)
+    monkeypatch.setattr(up, "step4_commit", fake_commit)
+    # Bypass is_mocked check cleanly: monkeypatch sets plain functions (no assert_called)
+    res_eu = up.upload_video(str(eu_file))
+    assert res_eu.timings_ms["eu_2stream_selected"] is True
+    assert res_eu.timings_ms["oneshot_used"] is False
+    assert seen_calls == [("chunks", "tos-no1a16-up.tiktokcdn-eu.com"), ("commit", "tos-no1a16-up.tiktokcdn-eu.com")]
+
+    # 4. get_video_quality / set_video_quality support 360p, 480p, 720p, 1080p (isolated config)
+    mem_cfg = {}
+    monkeypatch.setattr(yt_core, "get_config", lambda: mem_cfg)
+    monkeypatch.setattr(yt_core, "_save_config", lambda c: mem_cfg.update(c))
+    for q in ("360p", "480p", "720p", "1080p"):
+        ok, _ = yt_core.set_video_quality(q)
+        assert ok is True
+        assert yt_core.get_video_quality() == q
+    ok_bad, _ = yt_core.set_video_quality("4k")
+    assert ok_bad is False
 
 
 

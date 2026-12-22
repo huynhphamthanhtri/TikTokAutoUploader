@@ -64,8 +64,13 @@ INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=f
 DEFAULT_RANGE_STEP_BYTES = 1024 * 1024  # 1 MB ranges (fallback helper)
 WORKSTEAL_BLOCK_BYTES = 512 * 1024      # 512 KB work-stealing blocks
 WORKSTEAL_HEDGE_DELAY_SECONDS = 0.25    # Straggler hedge cho <=2 block cuối
-WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.65 # Straggler hedge cho block treo bất thường giữa luồng
-WORKSTEAL_MAX_HEDGED_BLOCKS = 3         # Cứu tối đa 3 block/stream để tránh tự tranh băng thông trên cùng host GGC
+WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.45 # Straggler hedge cho block treo bất thường giữa luồng (0.65s -> 0.45s)
+WORKSTEAL_MAX_HEDGED_BLOCKS = 3         # Sàn tối thiểu vé cứu/stream (động tăng theo số block, trần 6)
+
+
+def _max_hedged_blocks(total_blocks: int) -> int:
+    """Tính số block hedge tối đa theo kích thước stream (sàn 3, trần 6)."""
+    return max(WORKSTEAL_MAX_HEDGED_BLOCKS, min(6, int(total_blocks) // 2))
 ENABLE_AV1_FAST_STREAM = True           # Ưu tiên AV1 khi được bật qua FASTDL_TRY_IOS_AV1=1 hoặc mock unit test
 IOS_403_COOLDOWN_SECONDS = 0.0          # Đã gỡ khóa toàn cục 30 phút nhánh IOS khi 1 video gặp 403
 SHORT_STRETCH_BUFFER_SECONDS = 0.25     # Bảo đảm đầu ra >= 61.20s với approxDurationMs chính xác
@@ -478,7 +483,8 @@ def _download_stream_worksteal_hedged(
         _record_stats(1, 0, b_ms)
         return b_data
 
-    ex = ThreadPoolExecutor(max_workers=max(1, max_workers) + WORKSTEAL_MAX_HEDGED_BLOCKS)
+    max_hedged = _max_hedged_blocks(total_blocks)
+    ex = ThreadPoolExecutor(max_workers=max(1, max_workers) + max_hedged)
     slowest_ms = 0.0
     try:
         q_iter = iter(blocks)
@@ -495,7 +501,7 @@ def _download_stream_worksteal_hedged(
             now_mono = time.monotonic()
             hedge_thresh = WORKSTEAL_HEDGE_DELAY_SECONDS if rem_left <= 2 else WORKSTEAL_MID_HEDGE_DELAY_SECONDS
             wait_to: Optional[float] = None
-            if len(hedged) < WORKSTEAL_MAX_HEDGED_BLOCKS:
+            if len(hedged) < max_hedged:
                 oldest_due: Optional[float] = None
                 for blk in inflight.values():
                     b_id = blk[0]
@@ -511,7 +517,7 @@ def _download_stream_worksteal_hedged(
                 now_h = time.monotonic()
                 for blk in list(inflight.values()):
                     b_id = blk[0]
-                    if len(hedged) >= WORKSTEAL_MAX_HEDGED_BLOCKS:
+                    if len(hedged) >= max_hedged:
                         break
                     if b_id not in results and b_id not in hedged:
                         if (now_h - inflight_started.get(b_id, now_h)) >= (hedge_thresh - 0.02):
@@ -728,7 +734,10 @@ def fast_download_and_prepare(
             v_dl_stats.clear()
             v_sz = int(v_fmt["contentLength"])
             a_sz = int(a_fmt["contentLength"])
-            v_workers = 2 if v_sz <= 1536 * 1024 else (6 if v_sz >= 3 * 1024 * 1024 else 3)
+            v_workers = (
+                2 if v_sz <= 1536 * 1024
+                else (8 if v_sz >= 6 * 1024 * 1024 else (6 if v_sz >= 3 * 1024 * 1024 else 3))
+            )
             with ThreadPoolExecutor(max_workers=2) as ex:
                 fut_audio: Future[Tuple[bytes, bool, float]] = ex.submit(
                     _dl_and_pipe_slow_audio, str(a_fmt["url"]), a_sz, a_ua_use

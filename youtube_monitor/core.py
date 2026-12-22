@@ -577,22 +577,30 @@ def set_max_video_minutes(minutes):
     return True, f"Đã lưu giới hạn: {text}."
 
 
+_VIDEO_QUALITY_LABELS = {
+    "360p": "Tối đa 360p (Siêu nhanh)",
+    "480p": "Tối đa 480p (Nhanh)",
+    "720p": "Tối đa 720p (Cân bằng)",
+    "1080p": "Tối đa 1080p (Sắc nét)",
+}
+
+
 def get_video_quality():
     try:
         q = str(get_config().get("video_quality", "720p")).strip().lower()
-        return "1080p" if q == "1080p" else "720p"
+        return q if q in _VIDEO_QUALITY_LABELS else "720p"
     except Exception:
         return "720p"
 
 
 def set_video_quality(quality):
     q = str(quality or "").strip().lower()
-    if q not in ("720p", "1080p"):
-        return False, "Chất lượng video không hợp lệ (chỉ chấp nhận 720p hoặc 1080p)."
+    if q not in _VIDEO_QUALITY_LABELS:
+        return False, "Chất lượng video không hợp lệ (chỉ chấp nhận 360p, 480p, 720p hoặc 1080p)."
     cfg = get_config()
     cfg["video_quality"] = q
     _save_config(cfg)
-    label = "Tối đa 1080p (Sắc nét)" if q == "1080p" else "Tối đa 720p (Nhanh)"
+    label = _VIDEO_QUALITY_LABELS[q]
     log(f"[Config] Chất lượng video: {label}")
     return True, f"Đã lưu chất lượng video: {label}."
 
@@ -2299,7 +2307,7 @@ def _register_detected_video(channel_id, video_id, published_iso, detected_iso, 
         return False
     _get_video_state_store().transition(channel_id, video_id, "QUEUED_DOWNLOAD")
     use_hot_direct = (
-        (source in ("API_HOT_POLL", "API_PREDICTIVE") or _is_hot_channel(channel_id))
+        (source in ("API_HOT_POLL", "API_PREDICTIVE", "WEBSUB") or _is_hot_channel(channel_id))
         and not hasattr(download_queue.put, "assert_called")
         and _monitor_started
     )
@@ -2441,6 +2449,16 @@ def _hot_prewarm_worker(run_gen):
                                     target_hosts[:4],
                                     1024 * 1024,
                                 )
+                            # Giữ nóng TLS Step 5 (_PROXY_SESSION_POOL -> www.tiktok.com) mỗi 20s
+                            with _vod_mod._SESSION_POOL_LOCK:
+                                tls_sessions = list(getattr(_vod_mod, "_PROXY_SESSION_POOL", {}).values())
+                            for _tsess in tls_sessions:
+                                if _tsess is None:
+                                    continue
+                                try:
+                                    _tsess.get("https://www.tiktok.com/robots.txt", timeout=(3.5, 4.5))
+                                except Exception:
+                                    pass
                         except Exception:
                             pass
                     if now_m - last_tiktok_warm >= 60.0:
