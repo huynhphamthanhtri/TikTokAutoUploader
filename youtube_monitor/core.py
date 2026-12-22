@@ -53,7 +53,7 @@ from . import ngrok_owner
 from .state_store import VideoStateStore
 from .login_browser import YouTubeLoginBrowser
 from .key_manager import ApiKeyManager
-from .schedule_learner import ScheduleLearner, PollingWindow, DEFAULT_TIMEZONE
+from .schedule_learner import ScheduleLearner, PollingWindow, DEFAULT_TIMEZONE, resolve_timezone
 from .predictive_scheduler import PredictiveScheduler, ping_google_hub
 from .polling_settings import normalize_settings
 
@@ -2416,13 +2416,31 @@ def _hot_prewarm_worker(run_gen):
                             import tiktok_vod_uploader as _vod_mod
                             with _vod_mod._SESSION_POOL_LOCK:
                                 pools = list(_vod_mod._PROXY_HTTP1_POOL.items())
+                            with _vod_mod._PREFETCH_APPLY_LOCK:
+                                last_hosts = dict(getattr(_vod_mod, "_LAST_UPLOAD_HOST_BY_PROXY", {}) or {})
+                                cached_hosts = []
+                                for _ck, (_cts, _cdata) in (getattr(_vod_mod, "_PREFETCH_APPLY_CACHE", {}) or {}).items():
+                                    _h = str((_cdata or {}).get("upload_host") or "").strip()
+                                    if _h and _h not in cached_hosts:
+                                        cached_hosts.append(_h)
+                            default_hosts = ["tos16-up-useast5.tiktokcdn-us.com", "tos19-up-useast5.tiktokcdn-us.com"]
                             for _px_url, _pool in pools:
-                                if _pool is not None:
-                                    _vod_mod._prime_cdn_speedtest(
-                                        _pool,
-                                        ["tos16-up-useast5.tiktokcdn-us.com", "tos19-up-useast5.tiktokcdn-us.com"],
-                                        1024 * 1024,
-                                    )
+                                if _pool is None:
+                                    continue
+                                target_hosts = []
+                                lh = str(last_hosts.get(_px_url) or "").strip()
+                                if lh:
+                                    target_hosts.append(lh)
+                                for ch_host in cached_hosts:
+                                    if ch_host not in target_hosts:
+                                        target_hosts.append(ch_host)
+                                if not target_hosts:
+                                    target_hosts = list(default_hosts)
+                                _vod_mod._prime_cdn_speedtest(
+                                    _pool,
+                                    target_hosts[:4],
+                                    1024 * 1024,
+                                )
                         except Exception:
                             pass
                     if now_m - last_tiktok_warm >= 60.0:
@@ -5184,14 +5202,18 @@ def stop_monitor():
     return True, "YouTube Monitor đã dừng."
 
 
-def analyze_channel_schedule(channel_id):
+def analyze_channel_schedule(channel_id, save: bool = True):
     """Lấy 30 video gần nhất qua API và phân tích thói quen đăng video của kênh."""
     cid = str(channel_id or "").strip()
     meta = channels_store.get_meta(cid)
     if not meta:
         return False, "Kênh không tồn tại trong danh sách."
     try:
-        playlist_id = meta.get("uploads_playlist_id") or _get_uploads_playlist_id(cid)
+        playlist_id = (
+            meta.get("uploads_playlist_id")
+            or derive_uploads_playlist_id(cid)
+            or _get_uploads_playlist_id(cid)
+        )
         if not playlist_id:
             return False, "Không xác định được uploads playlist của kênh."
 
@@ -5205,10 +5227,13 @@ def analyze_channel_schedule(channel_id):
         resp = execute_api_request(_call, action_desc=f"analyze_schedule {cid}")
 
         published_list = []
-        for it in resp.get("items", []):
-            pub = it.get("snippet", {}).get("publishedAt")
+        for it in (resp or {}).get("items", []):
+            pub = (it.get("snippet") or {}).get("publishedAt")
             if pub:
                 published_list.append(pub)
+
+        if not published_list:
+            return False, "Kênh chưa có video nào để phân tích."
 
         existing_windows = []
         for mw in (meta.get("manual_windows") or []):
@@ -5219,21 +5244,126 @@ def analyze_channel_schedule(channel_id):
             if isinstance(pw, dict):
                 existing_windows.append(PollingWindow.from_dict(pw))
 
-        learner = ScheduleLearner(meta.get("timezone") or DEFAULT_TIMEZONE)
+        channel_tz = meta.get("timezone") or DEFAULT_TIMEZONE
+        learner = ScheduleLearner(channel_tz)
         history, final_windows, analysis = learner.recluster_and_prune_unlocked(
             published_list, existing_windows
         )
+        now_dt = datetime.now(timezone.utc)
         res = dict(analysis)
         res["history"] = history
         res["predicted_windows"] = [w.to_dict() for w in final_windows if w.source == "LEARNED"]
-        res["last_analyzed_at"] = datetime.now(timezone.utc).isoformat()
+        res["last_analyzed_at"] = now_dt.isoformat()
+        res["last_daily_eval_date"] = now_dt.astimezone(resolve_timezone(channel_tz)).strftime("%Y-%m-%d")
         channels_store.update_meta(cid, schedule_learned=res, uploads_playlist_id=playlist_id)
-        channels_store.save_now()
+        if save:
+            channels_store.save_now()
         log(f"[Learner] Đã phân tích lịch {cid}: {len(res.get('predicted_windows', []))} khung giờ dự đoán (tin cậy: {res.get('confidence_score')})")
         return True, res
     except Exception as e:
         log(f"[Learner] Lỗi phân tích lịch kênh {cid}: {e}")
         return False, str(e)
+
+
+def reanalyze_all_channels_schedules(
+    channel_ids=None,
+    progress_callback=None,
+    max_workers: int = 6,
+) -> Dict[str, Any]:
+    """Học lại lịch đăng hàng loạt cho các kênh đang hoạt động (30 video mới nhất, 1 unit/kênh).
+
+    - Hoạt động được cả khi Monitor chưa bật.
+    - Giữ nguyên 100% khung giờ MANUAL và LOCKED.
+    - Đánh dấu ``last_daily_eval_date`` theo múi giờ từng kênh.
+    - Lỗi từng kênh được cô lập, không làm gián đoạn các kênh còn lại.
+    """
+    _sync_api_key_manager_if_needed()
+    if not api_key_manager.get_keys():
+        return {
+            "ok": False,
+            "error": "Chưa cấu hình YouTube API key.",
+            "total": 0,
+            "updated": 0,
+            "failed": 0,
+            "total_windows": 0,
+            "errors": [],
+        }
+
+    all_items = channels_store.all_items() or {}
+    if channel_ids is not None:
+        target_cids = []
+        seen = set()
+        for raw_cid in channel_ids:
+            cid = str(raw_cid or "").strip()
+            if cid and cid not in seen and cid in all_items:
+                seen.add(cid)
+                target_cids.append(cid)
+    else:
+        target_cids = [
+            cid for cid, meta in all_items.items()
+            if isinstance(meta, dict) and meta.get("active", True)
+        ]
+
+    total = len(target_cids)
+    if total == 0:
+        return {
+            "ok": True,
+            "error": "",
+            "total": 0,
+            "updated": 0,
+            "failed": 0,
+            "total_windows": 0,
+            "errors": [],
+        }
+
+    workers = max(1, min(int(max_workers or 6), total))
+    updated = 0
+    failed = 0
+    total_windows = 0
+    errors: List[Dict[str, str]] = []
+    done = 0
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(analyze_channel_schedule, cid, False): cid
+            for cid in target_cids
+        }
+        for fut in as_completed(future_map):
+            cid = future_map[fut]
+            done += 1
+            try:
+                ok, payload = fut.result()
+            except Exception as exc:
+                ok, payload = False, str(exc)
+
+            if ok and isinstance(payload, dict):
+                updated += 1
+                total_windows += len(payload.get("predicted_windows") or [])
+            else:
+                failed += 1
+                errors.append({"channel_id": cid, "error": str(payload)})
+
+            if callable(progress_callback):
+                try:
+                    progress_callback(done, total, cid, bool(ok), payload)
+                except Exception:
+                    pass
+
+    if updated > 0:
+        channels_store.save_now()
+
+    log(f"[Learner] Học hàng loạt xong: {updated}/{total} kênh ({total_windows} khung giờ), lỗi: {failed}")
+    return {
+        "ok": True,
+        "error": "",
+        "total": total,
+        "updated": updated,
+        "failed": failed,
+        "total_windows": total_windows,
+        "errors": errors,
+    }
 
 
 def update_channel_manual_windows(channel_id, manual_windows):

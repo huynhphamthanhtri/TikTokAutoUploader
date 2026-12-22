@@ -1,3 +1,8 @@
+# Phiên bản 1.5.13
+
+## Cải thiện
+- Tối ưu ổn định và lịch quét API.
+
 # Phiên bản 1.5.12
 
 ## Cải thiện

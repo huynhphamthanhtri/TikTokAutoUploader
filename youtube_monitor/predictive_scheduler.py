@@ -139,7 +139,7 @@ class PredictiveScheduler:
         raw = self.settings_provider() if self.settings_provider else {"poll_interval_seconds": self.micro_poll_interval}
         return normalize_settings(raw)
 
-    def current_windows(self, channel_id, dt=None):
+    def current_windows(self, channel_id, dt=None, *, mutate_state: bool = True):
         """Concrete occurrences keyed by channel, schedule ID and anchor date.
 
         Learned days belong to the expected publication date; manual days to
@@ -196,12 +196,13 @@ class PredictiveScheduler:
                 if start <= local <= end:
                     token = (channel_id, window.id or str(index), day.isoformat())
                     found[token] = end
-                    if learned and not window.locked:
+                    if mutate_state and learned and not window.locked:
                         with self._lock:
                             self._active_learned_occurrences[token] = end
-        self._prune_expired_missed_windows(dt)
-        with self._lock:
-            self._completed_windows = {k: v for k, v in self._completed_windows.items() if v >= dt}
+        if mutate_state:
+            self._prune_expired_missed_windows(dt)
+            with self._lock:
+                self._completed_windows = {k: v for k, v in self._completed_windows.items() if v >= dt}
         return found
 
     def _prune_expired_missed_windows(self, dt: datetime) -> None:
@@ -233,6 +234,11 @@ class PredictiveScheduler:
                     continue
                 wid = str(raw_w.get("id") or str(idx))
                 if wid in missed_wids and not raw_w.get("locked", False) and str(raw_w.get("source") or "LEARNED") == "LEARNED":
+                    # Khung giờ mạnh (>=5 mẫu) chỉ được thay thế qua đánh giá lại 30 video mỗi ngày,
+                    # tránh tự xóa nhầm do rớt tạm/mở tool trễ/miss 3 lần.
+                    if int(raw_w.get("sample_count") or 0) >= 5:
+                        kept.append(raw_w)
+                        continue
                     new_miss = int(raw_w.get("miss_count") or 0) + 1
                     changed = True
                     if new_miss >= MAX_CONSECUTIVE_WINDOW_MISSES:
@@ -368,9 +374,9 @@ class PredictiveScheduler:
         for cid, meta in self.channels_store.all_items().items():
             if not meta.get("active", True):
                 continue
-            if self.current_windows(cid, dt) and not self._window_completed(cid, dt):
+            if self.current_windows(cid, dt, mutate_state=False) and not self._window_completed(cid, dt):
                 out.append(cid)
-            elif lookahead_seconds > 0 and self.current_windows(cid, probe_future):
+            elif lookahead_seconds > 0 and self.current_windows(cid, probe_future, mutate_state=False):
                 out.append(cid)
         return out
 
@@ -957,14 +963,14 @@ class PredictiveScheduler:
                 if len(poll_targets) == 1:
                     cid0 = poll_targets[0]
                     src0 = "API_HOT_POLL" if cid0 in hot_cids else "API_PREDICTIVE"
-                    self.poll_channel_via_api(cid0, source=src0, max_results=1, prefer_activities=True)
+                    self.poll_channel_via_api(cid0, source=src0, max_results=3, prefer_activities=True)
                 else:
                     with ThreadPoolExecutor(max_workers=min(64, len(poll_targets))) as executor:
                         list(executor.map(
                             lambda c: self.poll_channel_via_api(
                                 c,
                                 source="API_HOT_POLL" if c in hot_cids else "API_PREDICTIVE",
-                                max_results=1,
+                                max_results=3,
                                 prefer_activities=True,
                             ) if not self.stop_event.is_set() else 0,
                             poll_targets,
@@ -980,11 +986,11 @@ class PredictiveScheduler:
                 if pred_interval is not None:
                     t_p0 = time.monotonic()
                     if len(active_cids) == 1:
-                        self.poll_channel_via_api(active_cids[0], source="API_PREDICTIVE", max_results=1, prefer_activities=True)
+                        self.poll_channel_via_api(active_cids[0], source="API_PREDICTIVE", max_results=3, prefer_activities=True)
                     else:
                         with ThreadPoolExecutor(max_workers=min(64, len(active_cids))) as executor:
                             list(executor.map(
-                                lambda c: self.poll_channel_via_api(c, source="API_PREDICTIVE", max_results=1, prefer_activities=True) if not self.stop_event.is_set() else 0,
+                                lambda c: self.poll_channel_via_api(c, source="API_PREDICTIVE", max_results=3, prefer_activities=True) if not self.stop_event.is_set() else 0,
                                 active_cids,
                             ))
                     wait_s = max(0.05, pred_interval - (time.monotonic() - t_p0))

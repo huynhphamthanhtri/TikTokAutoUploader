@@ -584,7 +584,7 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
         ops_btn_row = ctk.CTkFrame(card_ops, fg_color="transparent")
 
-        ops_btn_row.pack(fill="x", padx=10, pady=(0, 10))
+        ops_btn_row.pack(fill="x", padx=10, pady=(0, 6))
 
 
 
@@ -638,6 +638,17 @@ class YouTubeMonitorView(ctk.CTkFrame):
             command=self._stop,
 
         ).pack(side="right", padx=(4, 0))
+
+        self.btn_relearn_all = ctk.CTkButton(
+            card_ops,
+            text="🧠 Học lại lịch tất cả kênh",
+            font=UIThemeTokens.FONT_BUTTON,
+            height=32,
+            fg_color="#4f46e5",
+            hover_color="#4338ca",
+            command=self._relearn_all_schedules,
+        )
+        self.btn_relearn_all.pack(fill="x", padx=10, pady=(0, 10))
 
 
 
@@ -3408,6 +3419,79 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
 
 
+    def _relearn_all_schedules(self):
+        if getattr(self, "_relearn_all_running", False):
+            return
+        self._relearn_all_running = True
+        try:
+            self.btn_relearn_all.configure(state="disabled", text="⏳ Đang học lại lịch...")
+        except Exception:
+            pass
+        self.append_log("[Learner] Bắt đầu học lại lịch đăng hàng loạt (30 video mới nhất/kênh)...")
+
+        def _on_progress(done, total, _cid, _ok, _info):
+            def _upd():
+                try:
+                    self.btn_relearn_all.configure(text=f"⏳ Đang học ({done}/{total})...")
+                except Exception:
+                    pass
+            try:
+                self.after(0, _upd)
+            except Exception:
+                pass
+
+        def _run():
+            try:
+                from .core import reanalyze_all_channels_schedules
+                summary = reanalyze_all_channels_schedules(progress_callback=_on_progress)
+            except Exception as exc:
+                summary = {
+                    "ok": False,
+                    "error": str(exc),
+                    "total": 0,
+                    "updated": 0,
+                    "failed": 0,
+                    "total_windows": 0,
+                    "errors": [],
+                }
+
+            def _apply():
+                self._relearn_all_running = False
+                try:
+                    self.btn_relearn_all.configure(state="normal", text="🧠 Học lại lịch tất cả kênh")
+                except Exception:
+                    pass
+                if not summary.get("ok"):
+                    self.append_log(
+                        f"[Learner] Học hàng loạt thất bại: {summary.get('error') or 'Lỗi không xác định'}",
+                        error=True,
+                    )
+                    return
+                total = int(summary.get("total") or 0)
+                updated = int(summary.get("updated") or 0)
+                failed = int(summary.get("failed") or 0)
+                total_windows = int(summary.get("total_windows") or 0)
+                self.append_log(
+                    f"[Learner] Đã học lại {updated}/{total} kênh (tổng {total_windows} khung giờ), lỗi: {failed}."
+                )
+                for err in (summary.get("errors") or [])[:5]:
+                    self.append_log(
+                        f"[Learner] Lỗi {err.get('channel_id')}: {err.get('error')}",
+                        error=True,
+                    )
+                if updated > 0:
+                    try:
+                        self._refresh_channels_after_action(self.selected_channel_id)
+                    except Exception:
+                        pass
+
+            try:
+                self.after(0, _apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=_run, daemon=True).start()
+
     def _check_video_publish_time(self):
         raw = self.pub_check_url_var.get().strip() if hasattr(self, "pub_check_url_var") else ""
         if not raw:
@@ -4134,7 +4218,13 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
                 cf = int(float(pw.get("confidence", 0)) * 100)
 
-                ctk.CTkLabel(p_row, text=f"⏰ Giờ dự kiến: {exp}  ➔  Quét 1s từ {st} đến {et}", font=("Segoe UI Semibold", 10), text_color=UIThemeTokens.TEXT_PRIMARY).pack(side="left", padx=8, pady=4)
+                try:
+                    from .core import get_config as _get_yc
+                    _pi = float((_get_yc().get("predictive_polling") or {}).get("poll_interval_seconds", 0.5))
+                    _pi_lbl = f"{_pi:g}s"
+                except Exception:
+                    _pi_lbl = "0.5s"
+                ctk.CTkLabel(p_row, text=f"⏰ Giờ dự kiến: {exp}  ➔  Quét {_pi_lbl} từ {st} đến {et}", font=("Segoe UI Semibold", 10), text_color=UIThemeTokens.TEXT_PRIMARY).pack(side="left", padx=8, pady=4)
 
                 ctk.CTkLabel(p_row, text=f"Mẫu: {sm} video | Tin cậy: {cf}%", font=UIThemeTokens.FONT_BADGE, text_color=UIThemeTokens.TEXT_MUTED).pack(side="right", padx=8)
 
@@ -4142,7 +4232,7 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
         ctk.CTkLabel(
             content_scroll,
-            text="Lich dang duoc tu dong phan tich & cap nhat dinh ky moi 3 ngay.",
+            text="Lịch đang được tự động phân tích & cập nhật lại mỗi ngày từ 30 video gần nhất.",
             font=UIThemeTokens.FONT_BADGE,
             text_color=UIThemeTokens.TEXT_MUTED,
         ).pack(anchor="w", pady=(4, 10))
@@ -4195,7 +4285,13 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
                 lk = "🔒 Khóa" if mw.get("locked") else "Mở"
 
-                ctk.CTkLabel(m_row, text=f"Quét 1s từ {st} đến {et} ({lk})", font=("Segoe UI Semibold", 10), text_color=UIThemeTokens.TEXT_PRIMARY).pack(side="left", padx=8, pady=4)
+                try:
+                    from .core import get_config as _get_yc_m
+                    _pi_m = float((_get_yc_m().get("predictive_polling") or {}).get("poll_interval_seconds", 0.5))
+                    _pi_m_lbl = f"{_pi_m:g}s"
+                except Exception:
+                    _pi_m_lbl = "0.5s"
+                ctk.CTkLabel(m_row, text=f"Quét {_pi_m_lbl} từ {st} đến {et} ({lk})", font=("Segoe UI Semibold", 10), text_color=UIThemeTokens.TEXT_PRIMARY).pack(side="left", padx=8, pady=4)
 
 
 

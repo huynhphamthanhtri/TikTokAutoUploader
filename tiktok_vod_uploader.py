@@ -111,8 +111,12 @@ def _prime_cdn_speedtest(pool: requests.Session, hosts: List[str], payload_bytes
 
     def _hit(h: str) -> None:
         try:
-            url = f"https://{h}/upload/v1/tos-useast5-v-0068-tx/{uuid.uuid4().hex}?speedtest"
-            pool.post(url, data=dummy, headers=headers, timeout=(3.5, 5.0))
+            if "useast5" in str(h):
+                url = f"https://{h}/upload/v1/tos-useast5-v-0068-tx/{uuid.uuid4().hex}?speedtest"
+                pool.post(url, data=dummy, headers=headers, timeout=(3.5, 5.0))
+            else:
+                # Region khác (EU/SG...): giữ nóng TLS Keep-Alive bằng HEAD an toàn (không gửi sai bucket US)
+                pool.head(f"https://{h}/", timeout=(3.5, 5.0))
         except Exception:
             pass
 

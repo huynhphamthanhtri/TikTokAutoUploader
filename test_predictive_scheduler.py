@@ -242,6 +242,8 @@ class TestPredictiveScheduler(unittest.TestCase):
         # Lookahead 120s at 16:55:00 -> 16:57:00 hits dynamic ±3m window!
         self.assertIn("UC_DYN", sched.get_upcoming_or_active_channel_ids(lookahead_seconds=120.0, dt=dt_1655))
         self.assertNotIn("UC_DYN", sched.get_upcoming_or_active_channel_ids(lookahead_seconds=60.0, dt=dt_1655))
+        # Probing future lookahead MUST NOT mutate _active_learned_occurrences for UC_DYN
+        self.assertNotIn(("UC_DYN", "dyn_1700", "2026-12-22"), sched._active_learned_occurrences)
 
         # Inside 16:57–17:03: OPEN; at 17:04: CLOSED
         dt_1658 = datetime.fromisoformat("2026-12-22T16:58:00+07:00")
@@ -287,6 +289,117 @@ class TestPredictiveScheduler(unittest.TestCase):
         self.assertEqual(info["published_at_local"], "2026-12-22 02:18:08 (UTC+7)")
         self.assertEqual(info["duration_seconds"], 46.0)
         self.assertEqual(info["privacy_status"], "public")
+
+    def test_reanalyze_all_channels_schedules_isolated_and_preserves_locked(self):
+        from unittest.mock import patch
+        from youtube_monitor import core as yt_core
+
+        class MemStore:
+            def __init__(self, data):
+                self._data = data
+                self.save_count = 0
+
+            def all_items(self):
+                return self._data
+
+            def get_meta(self, cid):
+                return self._data.get(cid)
+
+            def update_meta(self, cid, **kw):
+                if cid in self._data:
+                    self._data[cid].update(kw)
+
+            def save_now(self):
+                self.save_count += 1
+
+        # 15 videos around 10:01 VN (03:01 UTC) + 15 videos around 16:00 VN (09:00 UTC)
+        items_ok = []
+        for day in range(1, 16):
+            items_ok.append({"snippet": {"publishedAt": f"2026-12-{day:02d}T03:01:{day % 50:02d}Z"}})
+            items_ok.append({"snippet": {"publishedAt": f"2026-12-{day:02d}T09:00:{day % 10:02d}Z"}})
+
+        cid_ok = "UC" + "A" * 22
+        cid_fail = "UC" + "B" * 22
+        cid_paused = "UC" + "C" * 22
+        manual_win = {
+            "id": "m_1800",
+            "start_time": "17:50",
+            "end_time": "18:10",
+            "days": [0, 1, 2, 3, 4, 5, 6],
+            "enabled": True,
+            "source": "MANUAL",
+            "locked": True,
+        }
+        locked_learned = {
+            "id": "lk_2000",
+            "expected_time": "20:00",
+            "start_time": "19:55",
+            "end_time": "20:05",
+            "days": [0, 1, 2, 3, 4, 5, 6],
+            "enabled": True,
+            "source": "LEARNED",
+            "locked": True,
+        }
+        store = MemStore({
+            cid_ok: {
+                "active": True,
+                "timezone": "Asia/Ho_Chi_Minh",
+                "manual_windows": [manual_win],
+                "schedule_learned": {"predicted_windows": [locked_learned]},
+            },
+            cid_fail: {
+                "active": True,
+                "timezone": "Asia/Ho_Chi_Minh",
+                "schedule_learned": {"predicted_windows": []},
+            },
+            cid_paused: {
+                "active": False,
+                "timezone": "Asia/Ho_Chi_Minh",
+            },
+        })
+
+        def fake_exec(req_builder, action_desc="", **_kw):
+            if cid_fail in action_desc:
+                raise RuntimeError("HTTP 404 playlist not found")
+            return {"items": items_ok}
+
+        progress_events = []
+        with patch.object(yt_core, "channels_store", store), \
+             patch.object(yt_core, "_sync_api_key_manager_if_needed"), \
+             patch.object(yt_core.api_key_manager, "get_keys", return_value=["KEY_FAKE"]), \
+             patch.object(yt_core, "execute_api_request", side_effect=fake_exec):
+            summary = yt_core.reanalyze_all_channels_schedules(
+                progress_callback=lambda d, t, c, ok, _i: progress_events.append((d, t, c, ok)),
+                max_workers=2,
+            )
+
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["total"], 2)  # skips cid_paused
+        self.assertEqual(summary["updated"], 1)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(len(summary["errors"]), 1)
+        self.assertEqual(summary["errors"][0]["channel_id"], cid_fail)
+        self.assertEqual(store.save_count, 1)  # saved once at the end
+        self.assertEqual(len(progress_events), 2)
+
+        # MANUAL + LOCKED learned window preserved + new 10:01 & 16:00 windows learned
+        meta_ok = store.get_meta(cid_ok)
+        self.assertEqual(meta_ok["manual_windows"], [manual_win])
+        learned = meta_ok["schedule_learned"]
+        self.assertTrue(learned.get("last_daily_eval_date"))
+        preds = learned.get("predicted_windows") or []
+        self.assertTrue(any(w.get("id") == "lk_2000" and w.get("locked") for w in preds))
+        times = {w.get("expected_time") for w in preds}
+        self.assertTrue(any(t in times for t in ("10:01", "10:00")))
+        self.assertIn("16:00", times)
+
+        # Missing API key returns clean error without crashing
+        with patch.object(yt_core, "channels_store", store), \
+             patch.object(yt_core, "_sync_api_key_manager_if_needed"), \
+             patch.object(yt_core.api_key_manager, "get_keys", return_value=[]):
+            no_key_res = yt_core.reanalyze_all_channels_schedules()
+        self.assertFalse(no_key_res["ok"])
+        self.assertIn("API key", no_key_res["error"])
 
 
 if __name__ == "__main__":
