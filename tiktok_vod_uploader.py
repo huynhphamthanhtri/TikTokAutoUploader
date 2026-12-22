@@ -939,21 +939,36 @@ class TikTokVodUploader:
                     if resp.status_code in (200, 201):
                         try:
                             rjson = resp.json()
-                            if isinstance(rjson, dict):
-                                if rjson.get("code") not in (None, 0, 2000):
-                                    last_err = f"API error: {rjson}"
+                        except Exception as json_err:
+                            body_preview = (getattr(resp, "text", "") or "")[:120]
+                            last_err = f"HTTP {resp.status_code} non-JSON response ({json_err}): {body_preview}"
+                            rjson = None
+                        if rjson is not None:
+                            if not isinstance(rjson, dict):
+                                last_err = f"HTTP {resp.status_code} unexpected JSON type: {type(rjson).__name__}"
+                            elif rjson.get("code") not in (None, 0, 2000):
+                                last_err = f"API error: {rjson}"
+                                code_val = rjson.get("code")
+                                if self._is_ticket_rejection_error(last_err) or code_val in (401, 403):
                                     dt_ms = (time.perf_counter() - t_try) * 1000.0
-                                    self._log(f"  -> [WARN] Phần {part_num}/{total_parts} lần {attempt}/{max_retries} lỗi ({dt_ms:.0f}ms): {last_err}")
-                                    if attempt < max_retries:
-                                        time.sleep(1.0 * attempt)
-                                    continue
+                                    self._log(f"  -> [WARN] Phần {part_num}/{total_parts} bị từ chối ({dt_ms:.0f}ms), dừng retry để xin phiên mới: {last_err}")
+                                    abort_event.set()
+                                    raise VodUploadError(f"Upload chunk {part_num}/{total_parts} bị từ chối: {last_err}")
+                            else:
                                 server_crc = (rjson.get("data") or {}).get("crc32")
-                                return part_num, (server_crc or crc32_hex)
-                        except Exception:
-                            pass
-                        return part_num, crc32_hex
+                                if server_crc and str(server_crc).strip().lower() != crc32_hex.lower():
+                                    last_err = f"CRC mismatch (client={crc32_hex}, server={server_crc})"
+                                else:
+                                    return part_num, (str(server_crc).strip() if server_crc else crc32_hex)
                     else:
                         last_err = f"HTTP {resp.status_code} ({resp.text[:100]})"
+                        if resp.status_code in (401, 403):
+                            dt_ms = (time.perf_counter() - t_try) * 1000.0
+                            self._log(f"  -> [WARN] Phần {part_num}/{total_parts} HTTP {resp.status_code} ({dt_ms:.0f}ms), dừng retry để xin phiên mới: {last_err}")
+                            abort_event.set()
+                            raise VodUploadError(f"Upload chunk {part_num}/{total_parts} bị từ chối: {last_err}")
+                except VodUploadError:
+                    raise
                 except Exception as err:
                     last_err = str(err)
 

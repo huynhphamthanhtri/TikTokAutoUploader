@@ -304,17 +304,20 @@ def test_dual_host_priming_and_server_upload_id(monkeypatch):
 
 def test_step3_proxy_h1_single_chunk_uses_proxy_pool(tmp_path, monkeypatch):
     """When bypass_hosts_for_chunks=False and file <= 8MB, Step 3 uses _get_proxy_http1_pool as 1 stream."""
+    import zlib
+    payload_3m = b"A" * (3 * 1024 * 1024)
     video = tmp_path / "proxy_h1.mp4"
-    video.write_bytes(b"A" * (3 * 1024 * 1024))
+    video.write_bytes(payload_3m)
+    real_crc = f"{zlib.crc32(payload_3m) & 0xFFFFFFFF:08x}"
 
     calls = []
 
     class FakeResp:
         status_code = 200
-        text = '{"code":0,"data":{"crc32":"deadbeef"}}'
+        text = f'{{"code":0,"data":{{"crc32":"{real_crc}"}}}}'
 
         def json(self):
-            return {"code": 0, "data": {"crc32": "deadbeef"}}
+            return {"code": 0, "data": {"crc32": real_crc}}
 
     class FakeProxyPool:
         def post(self, url, data=None, headers=None, timeout=None):
@@ -337,7 +340,7 @@ def test_step3_proxy_h1_single_chunk_uses_proxy_pool(tmp_path, monkeypatch):
         "upload_id": "srv_uid_999",
     }
     crcs = up.step3_upload_chunks(apply_data, video, auth_data={"user_id": "u1"})
-    assert crcs == ["deadbeef"]
+    assert crcs == [real_crc]
     assert len(calls) == 1
     assert "uploadid=srv_uid_999" in calls[0][0]
     assert calls[0][1] == 3 * 1024 * 1024
@@ -588,22 +591,25 @@ def test_group_a_proxy_thresholds_retry_logging_and_ticket_error_filter(tmp_path
     assert tiktok_vod_uploader.PROXY_SINGLE_STREAM_MAX_BYTES == 25 * 1024 * 1024
 
     # 1. 12MB and 20MB over proxy use 1 Keep-Alive stream
+    import zlib
     v20 = tmp_path / "p20.mp4"
     v20.write_bytes(b"X" * (20 * 1024 * 1024))
     seen = []
 
     class FakeResp:
-        def __init__(self, code=200, text='{"code":0,"data":{"crc32":"abc"}}'):
+        def __init__(self, code=200, crc="00000000"):
             self.status_code = code
-            self.text = text
+            self.text = f'{{"code":0,"data":{{"crc32":"{crc}"}}}}'
+            self._crc = crc
 
         def json(self):
-            return {"code": 0, "data": {"crc32": "abc"}}
+            return {"code": 0, "data": {"crc32": self._crc}}
 
     class FakePool:
         def post(self, url, data=None, headers=None, timeout=None):
             seen.append((len(data or b""), timeout))
-            return FakeResp()
+            c = f"{zlib.crc32(data or b'') & 0xFFFFFFFF:08x}"
+            return FakeResp(crc=c)
 
     monkeypatch.setattr(tiktok_vod_uploader, "_get_proxy_http1_pool", lambda _u: FakePool())
     logs = []
@@ -620,14 +626,17 @@ def test_group_a_proxy_thresholds_retry_logging_and_ticket_error_filter(tmp_path
         "store_auth": "a",
         "upload_id": "uid",
     }
-    assert up.step3_upload_chunks(apply_data, v20, auth_data={"user_id": "1"}) == ["abc"]
+    crc20 = f"{zlib.crc32(b'X' * (20 * 1024 * 1024)) & 0xFFFFFFFF:08x}"
+    assert up.step3_upload_chunks(apply_data, v20, auth_data={"user_id": "1"}) == [crc20]
     assert len(seen) == 1
     assert seen[0][0] == 20 * 1024 * 1024
     assert seen[0][1] == 60.0  # capped at 60s
 
     # 2. Retry logs last_err + elapsed ms and uses dynamic timeout (~25s for 4.3MB)
     v4 = tmp_path / "p4.mp4"
-    v4.write_bytes(b"Y" * int(4.3 * 1024 * 1024))
+    v4_bytes = b"Y" * int(4.3 * 1024 * 1024)
+    v4.write_bytes(v4_bytes)
+    crc4 = f"{zlib.crc32(v4_bytes) & 0xFFFFFFFF:08x}"
     attempts = []
 
     class FlakyPool:
@@ -635,13 +644,14 @@ def test_group_a_proxy_thresholds_retry_logging_and_ticket_error_filter(tmp_path
             attempts.append(timeout)
             if len(attempts) == 1:
                 raise TimeoutError("Read timed out after 25s")
-            return FakeResp()
+            c = f"{zlib.crc32(data or b'') & 0xFFFFFFFF:08x}"
+            return FakeResp(crc=c)
 
     monkeypatch.setattr(tiktok_vod_uploader, "_get_proxy_http1_pool", lambda _u: FlakyPool())
     monkeypatch.setattr(tiktok_vod_uploader.time, "sleep", lambda _s: None)
     retry_logs = []
     up.status_callback = retry_logs.append
-    assert up.step3_upload_chunks(apply_data, v4, auth_data={"user_id": "1"}) == ["abc"]
+    assert up.step3_upload_chunks(apply_data, v4, auth_data={"user_id": "1"}) == [crc4]
     assert len(attempts) == 2
     assert 24.0 <= attempts[0] <= 26.0
     assert any("[WARN]" in m and "Read timed out after 25s" in m for m in retry_logs)
@@ -1678,6 +1688,87 @@ def test_single_block_audio_and_r0_hedge_rescue_stall():
     assert hits["blk"] >= 2
     assert st["hedged_blocks"] >= 1
     assert elapsed < 2.2, f"Expected hedged rescue (~1.25s), got {elapsed:.2f}s"
+
+
+def test_step3_correctness_non_json_200_crc_mismatch_and_401_403_fail_fast(tmp_path, monkeypatch):
+    import zlib
+
+    vid = tmp_path / "chk.mp4"
+    payload = b"Z" * 1024
+    vid.write_bytes(payload)
+    good_crc = f"{zlib.crc32(payload) & 0xFFFFFFFF:08x}"
+    apply_data = {
+        "upload_host": "tos16-up-useast5.tiktokcdn-us.com",
+        "store_uri": "s",
+        "store_auth": "a",
+        "upload_id": "uid",
+    }
+    monkeypatch.setattr(tiktok_vod_uploader.time, "sleep", lambda _s: None)
+
+    class Resp:
+        def __init__(self, status_code, json_data=None, text="", json_err=False):
+            self.status_code = status_code
+            self._json = json_data
+            self.text = text
+            self._json_err = json_err
+
+        def json(self):
+            if self._json_err:
+                raise ValueError("not json")
+            return self._json
+
+    def make_up(pool):
+        monkeypatch.setattr(tiktok_vod_uploader, "_get_proxy_http1_pool", lambda _u: pool)
+        return tiktok_vod_uploader.TikTokVodUploader(
+            session_cookies={"sessionid": "s"},
+            proxy_cfg={"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"},
+            bypass_hosts_for_chunks=False,
+            use_session_pool=False,
+        )
+
+    # 1. HTTP 200 HTML proxy error page must FAIL & RETRY (not count as success!)
+    calls_html = []
+
+    class HtmlThenOkPool:
+        def post(self, *a, **kw):
+            calls_html.append(1)
+            if len(calls_html) == 1:
+                return Resp(200, text="<html>Proxy Error</html>", json_err=True)
+            return Resp(200, json_data={"code": 0, "data": {"crc32": good_crc}})
+
+    crcs = make_up(HtmlThenOkPool()).step3_upload_chunks(apply_data, vid, auth_data={"user_id": "1"})
+    assert len(calls_html) == 2
+    assert crcs == [good_crc]
+
+    # 2. CRC mismatch returned by server must FAIL & RETRY
+    calls_crc = []
+
+    class BadCrcThenOkPool:
+        def post(self, *a, **kw):
+            calls_crc.append(1)
+            if len(calls_crc) == 1:
+                return Resp(200, json_data={"code": 0, "data": {"crc32": "00000000"}})
+            return Resp(200, json_data={"code": 0, "data": {"crc32": good_crc}})
+
+    crcs2 = make_up(BadCrcThenOkPool()).step3_upload_chunks(apply_data, vid, auth_data={"user_id": "1"})
+    assert len(calls_crc) == 2
+    assert crcs2 == [good_crc]
+
+    # 3. HTTP 401/403 must STOP immediately on attempt 1 (no 3x retry waste)
+    for code in (401, 403):
+        calls_auth = []
+
+        class AuthFailPool:
+            def post(self, *a, **kw):
+                calls_auth.append(1)
+                return Resp(code, text="unauthorized")
+
+        try:
+            make_up(AuthFailPool()).step3_upload_chunks(apply_data, vid, auth_data={"user_id": "1"})
+            assert False, f"Expected VodUploadError on HTTP {code}"
+        except tiktok_vod_uploader.VodUploadError as exc:
+            assert f"HTTP {code}" in str(exc)
+        assert len(calls_auth) == 1, f"HTTP {code} retried {len(calls_auth)} times instead of failing fast!"
 
 
 

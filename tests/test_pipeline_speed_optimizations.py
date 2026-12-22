@@ -316,13 +316,18 @@ class TestStage3VodAndPublishSpeed(unittest.TestCase):
         self.proxy_cfg = {"use_proxy": True, "proxy_string": "127.0.0.1:8888", "proxy_type": "http"}
 
     def test_step3_proxy_h1_routing_single_under_8mb_3_workers_shorts_and_4_workers_above_16mb(self):
+        import zlib
         apply_data = {
             "upload_host": "tos16-up-useast5.tiktokcdn-us.com",
             "store_uri": "tos/mock_uri",
             "store_auth": "mock_auth",
         }
-        mock_resp = MagicMock(status_code=200)
-        mock_resp.json.return_value = {"code": 2000, "data": {"crc32": "deadbeef"}}
+
+        def _real_crc_resp(url, data=None, **kw):
+            c = f"{zlib.crc32(data or b'') & 0xFFFFFFFF:08x}"
+            r = MagicMock(status_code=200)
+            r.json.return_value = {"code": 2000, "data": {"crc32": c}}
+            return r
 
         def _forbid_direct():
             raise AssertionError("Must NOT use direct pool with proxy!")
@@ -331,26 +336,28 @@ class TestStage3VodAndPublishSpeed(unittest.TestCase):
             # 1) 1.5 MB <= 8 MB -> 1 stream via Proxy HTTP/1.1 Keep-Alive (never direct!)
             up1 = TikTokVodUploader(self.cookies, proxy_cfg=self.proxy_cfg, bypass_hosts_for_chunks=True, use_session_pool=False)
             f1 = Path(tmp) / "v1_5.mp4"
-            f1.write_bytes(b"a" * int(1.5 * 1024 * 1024))
+            b1 = b"a" * int(1.5 * 1024 * 1024)
+            f1.write_bytes(b1)
             mock_px_1 = MagicMock()
-            mock_px_1.post.return_value = mock_resp
+            mock_px_1.post.side_effect = _real_crc_resp
             with patch("tiktok_vod_uploader._get_proxy_http1_pool", return_value=mock_px_1), \
                  patch("tiktok_vod_uploader._get_direct_http_pool", new=_forbid_direct):
                 crc1 = up1.step3_upload_chunks(apply_data, f1)
-            self.assertEqual(crc1, ["deadbeef"])
+            self.assertEqual(crc1, [f"{zlib.crc32(b1) & 0xFFFFFFFF:08x}"])
             self.assertEqual(mock_px_1.post.call_count, 1)
 
             # 2) 5.5 MB <= 8 MB -> 1 stream via Proxy HTTP/1.1 Keep-Alive
             self.assertGreater(int(5.5 * 1024 * 1024), SINGLE_CHUNK_THRESHOLD_BYTES)
             up2 = TikTokVodUploader(self.cookies, proxy_cfg=self.proxy_cfg, bypass_hosts_for_chunks=True, use_session_pool=False)
             f5 = Path(tmp) / "v5_5.mp4"
-            f5.write_bytes(b"b" * int(5.5 * 1024 * 1024))
+            b5 = b"b" * int(5.5 * 1024 * 1024)
+            f5.write_bytes(b5)
             mock_px_5 = MagicMock()
-            mock_px_5.post.return_value = mock_resp
+            mock_px_5.post.side_effect = _real_crc_resp
             with patch("tiktok_vod_uploader._get_proxy_http1_pool", return_value=mock_px_5), \
                  patch("tiktok_vod_uploader._get_direct_http_pool", new=_forbid_direct):
                 crc5 = up2.step3_upload_chunks(apply_data, f5)
-            self.assertEqual(crc5, ["deadbeef"])
+            self.assertEqual(crc5, [f"{zlib.crc32(b5) & 0xFFFFFFFF:08x}"])
             self.assertEqual(mock_px_5.post.call_count, 1)
 
             # 3) 12 MB <= 25 MB -> vẫn giữ 1 stream Keep-Alive qua Proxy HTTP/1.1 (tránh contention)
@@ -358,7 +365,7 @@ class TestStage3VodAndPublishSpeed(unittest.TestCase):
             f12 = Path(tmp) / "v12.mp4"
             f12.write_bytes(b"m" * (12 * 1024 * 1024))
             mock_px_12 = MagicMock()
-            mock_px_12.post.return_value = mock_resp
+            mock_px_12.post.side_effect = _real_crc_resp
             with patch("tiktok_vod_uploader._get_proxy_http1_pool", return_value=mock_px_12), \
                  patch("tiktok_vod_uploader._get_direct_http_pool", new=_forbid_direct):
                 crc12 = up_m.step3_upload_chunks(apply_data, f12)
@@ -370,7 +377,7 @@ class TestStage3VodAndPublishSpeed(unittest.TestCase):
             f28 = Path(tmp) / "v28.mp4"
             f28.write_bytes(b"c" * (28 * 1024 * 1024))
             mock_px_28 = MagicMock()
-            mock_px_28.post.return_value = mock_resp
+            mock_px_28.post.side_effect = _real_crc_resp
             with patch("tiktok_vod_uploader._get_proxy_http1_pool", return_value=mock_px_28), \
                  patch("tiktok_vod_uploader._get_direct_http_pool", new=_forbid_direct):
                 crc28 = up3.step3_upload_chunks(apply_data, f28)
@@ -525,8 +532,7 @@ class TestStage3VodAndPublishSpeed(unittest.TestCase):
             "vid": "vid_initial",
         }
         auth_data = {"session_token": "st", "secret_access_key": "sk"}
-        step3_resp = MagicMock(status_code=200)
-        step3_resp.json.return_value = {"code": 2000, "data": {"crc32": "deadbeef"}}
+        import zlib
         step4_resp = MagicMock(status_code=200)
         step4_resp.json.return_value = {
             "code": 2000,
@@ -536,7 +542,11 @@ class TestStage3VodAndPublishSpeed(unittest.TestCase):
 
         def fake_proxy_h1_post(url, **kwargs):
             calls.append(kwargs.get("json") is not None)
-            return step4_resp if kwargs.get("json") is not None else step3_resp
+            if kwargs.get("json") is not None:
+                return step4_resp
+            r = MagicMock(status_code=200)
+            r.json.return_value = {"code": 2000, "data": {"crc32": f"{zlib.crc32(kwargs.get('data') or b'') & 0xFFFFFFFF:08x}"}}
+            return r
 
         def _forbid_direct():
             raise AssertionError("Should reuse proxy HTTP/1.1 pool, not direct pool")

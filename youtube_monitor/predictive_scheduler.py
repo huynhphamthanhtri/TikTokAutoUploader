@@ -117,6 +117,8 @@ class PredictiveScheduler:
         self._fast_track_channels: Set[str] = set()
         self._lock = threading.RLock()
         self._last_safety_net_at: float = 0.0
+        self._safety_net_inflight: bool = False
+        self._inflight_polls: Set[str] = set()
         self._bad_playlist_cooldown: Dict[str, float] = {}
         self._no_key_log_ts: float = 0.0
         self._daily_units_used: int = 0
@@ -131,7 +133,7 @@ class PredictiveScheduler:
 
         self._api_session = requests.Session()
         api_retries = Retry(total=1, backoff_factor=0.2, status_forcelist=[500, 502, 503, 504], raise_on_status=False)
-        api_adapter = HTTPAdapter(max_retries=api_retries, pool_connections=24, pool_maxsize=24)
+        api_adapter = HTTPAdapter(max_retries=api_retries, pool_connections=64, pool_maxsize=64)
         self._api_session.mount("https://", api_adapter)
         self._api_session.mount("http://", api_adapter)
 
@@ -939,79 +941,96 @@ class PredictiveScheduler:
 
     def run_loop(self) -> None:
         """Vòng lặp chính 3-Tier của scheduler:
-        - Tier 1 HOT (`hot_poll`/`priority=hot`/`YOUTUBE_HOT_CHANNELS`): micro-poll `activities.list` (~92ms RTT) có Budget Guard.
-        - Tier 1 WINDOW (cửa sổ dự đoán): micro-poll song song qua `playlistItems.list` / `activities.list`.
+        - Tier 1 HOT (`hot_poll`/`priority=hot`/`YOUTUBE_HOT_CHANNELS`): micro-poll `activities.list` (~92ms RTT).
+        - Tier 1 WINDOW (cửa sổ dự đoán): micro-poll song song KHÔNG CHẶN từng kênh trên persistent executor.
         - Tier 2 WARM (ngoài cửa sổ): WebSub + Safety Net định kỳ.
         """
-        logger.info("[Scheduler] Predictive Scheduler started (3-Tier + activities.list Full-Speed)")
+        logger.info("[Scheduler] Predictive Scheduler started (3-Tier + Non-Blocking Parallel Pool-64)")
         last_hub_pulse_at = 0.0
-        while not self.stop_event.is_set():
-            now = time.time()
-            active_cids = self.get_active_channels_now()
-            hot_cids = self._get_hot_channel_ids()
-            hot_interval = self._effective_hot_interval(self._get_hot_poll_base_interval()) if hot_cids else None
+        poll_executor = ThreadPoolExecutor(max_workers=64, thread_name_prefix="yt-poll")
 
-            # Pulse ping định kỳ 60s/lần cho Google Hub để giữ cho WebSub luôn tươi mới
-            if now - last_hub_pulse_at >= 60.0:
-                last_hub_pulse_at = now
-                self.ping_all_active_hubs_async()
+        def _dispatch_non_blocking(targets: List[Tuple[str, str]]) -> None:
+            for cid, src in targets:
+                if self.stop_event.is_set():
+                    break
+                with self._lock:
+                    if cid in self._inflight_polls:
+                        continue
+                    self._inflight_polls.add(cid)
 
-            if hot_cids and hot_interval is not None:
-                t_hot0 = time.monotonic()
-                extra_cids = [c for c in active_cids if c not in hot_cids]
-                poll_targets = list(hot_cids) + extra_cids
-                if len(poll_targets) == 1:
-                    cid0 = poll_targets[0]
-                    src0 = "API_HOT_POLL" if cid0 in hot_cids else "API_PREDICTIVE"
-                    self.poll_channel_via_api(cid0, source=src0, max_results=3, prefer_activities=True)
-                else:
-                    with ThreadPoolExecutor(max_workers=min(64, len(poll_targets))) as executor:
-                        list(executor.map(
-                            lambda c: self.poll_channel_via_api(
-                                c,
-                                source="API_HOT_POLL" if c in hot_cids else "API_PREDICTIVE",
-                                max_results=3,
-                                prefer_activities=True,
-                            ) if not self.stop_event.is_set() else 0,
-                            poll_targets,
-                        ))
-                if now - self._last_safety_net_at >= self.safety_net_interval:
+                def _worker(_cid: str = cid, _src: str = src) -> None:
+                    try:
+                        if not self.stop_event.is_set():
+                            self.poll_channel_via_api(_cid, source=_src, max_results=3, prefer_activities=True)
+                    finally:
+                        with self._lock:
+                            self._inflight_polls.discard(_cid)
+
+                poll_executor.submit(_worker)
+
+        def _run_safety_net_async() -> None:
+            with self._lock:
+                if self._safety_net_inflight:
+                    return
+                self._safety_net_inflight = True
+                self._last_safety_net_at = time.time()
+
+            def _sn_job() -> None:
+                try:
                     self.run_safety_net_check()
-                wait_s = max(0.05, hot_interval - (time.monotonic() - t_hot0))
-                self._wake_event.wait(timeout=wait_s)
-                self._wake_event.clear()
-            elif active_cids:
-                # GIAI ĐOẠN 1: Micro-Polling song song qua activities.list (~92ms RTT) + Budget Guard
-                pred_interval = self._effective_hot_interval(self.settings()["poll_interval_seconds"])
-                if pred_interval is not None:
-                    t_p0 = time.monotonic()
-                    if len(active_cids) == 1:
-                        self.poll_channel_via_api(active_cids[0], source="API_PREDICTIVE", max_results=3, prefer_activities=True)
-                    else:
-                        with ThreadPoolExecutor(max_workers=min(64, len(active_cids))) as executor:
-                            list(executor.map(
-                                lambda c: self.poll_channel_via_api(c, source="API_PREDICTIVE", max_results=3, prefer_activities=True) if not self.stop_event.is_set() else 0,
-                                active_cids,
-                            ))
-                    wait_s = max(0.05, pred_interval - (time.monotonic() - t_p0))
-                    self._wake_event.wait(timeout=wait_s)
+                except Exception as sn_err:
+                    logger.debug(f"[SafetyNet] Async lỗi: {sn_err}")
+                finally:
+                    with self._lock:
+                        self._safety_net_inflight = False
+
+            threading.Thread(target=_sn_job, daemon=True, name="yt-safety-net").start()
+
+        try:
+            while not self.stop_event.is_set():
+                now = time.time()
+                active_cids = self.get_active_channels_now()
+                hot_cids = self._get_hot_channel_ids()
+                hot_interval = self._effective_hot_interval(self._get_hot_poll_base_interval()) if hot_cids else None
+
+                # Pulse ping định kỳ 60s/lần cho Google Hub để giữ cho WebSub luôn tươi mới
+                if now - last_hub_pulse_at >= 60.0:
+                    last_hub_pulse_at = now
+                    self.ping_all_active_hubs_async()
+
+                if hot_cids and hot_interval is not None:
+                    extra_cids = [c for c in active_cids if c not in hot_cids]
+                    hot_set = set(hot_cids)
+                    targets = [(c, "API_HOT_POLL" if c in hot_set else "API_PREDICTIVE") for c in (list(hot_cids) + extra_cids)]
+                    _dispatch_non_blocking(targets)
+                    if now - self._last_safety_net_at >= self.safety_net_interval:
+                        _run_safety_net_async()
+                    self._wake_event.wait(timeout=hot_interval)
                     self._wake_event.clear()
+                elif active_cids:
+                    # GIAI ĐOẠN 1: Micro-Polling song song KHÔNG CHẶN trên persistent executor
+                    pred_interval = self._effective_hot_interval(self.settings()["poll_interval_seconds"])
+                    if pred_interval is not None:
+                        _dispatch_non_blocking([(c, "API_PREDICTIVE") for c in active_cids])
+                        self._wake_event.wait(timeout=pred_interval)
+                        self._wake_event.clear()
+                    else:
+                        if now - self._last_safety_net_at >= self.safety_net_interval:
+                            _run_safety_net_async()
+                        self._wake_event.wait(timeout=5.0)
+                        self._wake_event.clear()
                 else:
-                    # Quota >= 95%: nhường WebSub + Safety Net
+                    # GIAI ĐOẠN 2: Ngoài cửa sổ dự đoán -> Safety Net
                     if now - self._last_safety_net_at >= self.safety_net_interval:
                         self.run_safety_net_check()
+
+                    # GIAI ĐOẠN 3: Đánh giá lại lịch mỗi ngày trên thread nền (không chặn vòng lặp chính)
+                    self._trigger_daily_relearn_async()
+
+                    # Ngủ ngắn 5 giây để kiểm tra xem đã đến giờ mở cửa sổ dự đoán tiếp theo chưa
                     self._wake_event.wait(timeout=5.0)
                     self._wake_event.clear()
-            else:
-                # GIAI ĐOẠN 2: Ngoài cửa sổ dự đoán -> Safety Net
-                if now - self._last_safety_net_at >= self.safety_net_interval:
-                    self.run_safety_net_check()
-
-                # GIAI ĐOẠN 3: Đánh giá lại lịch mỗi ngày trên thread nền (không chặn vòng lặp chính)
-                self._trigger_daily_relearn_async()
-
-                # Ngủ ngắn 5 giây để kiểm tra xem đã đến giờ mở cửa sổ dự đoán tiếp theo chưa
-                self._wake_event.wait(timeout=5.0)
-                self._wake_event.clear()
+        finally:
+            poll_executor.shutdown(wait=False)
 
         logger.info("[Scheduler] Predictive Scheduler stopped")

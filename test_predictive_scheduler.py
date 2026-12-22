@@ -401,6 +401,64 @@ class TestPredictiveScheduler(unittest.TestCase):
         self.assertFalse(no_key_res["ok"])
         self.assertIn("API key", no_key_res["error"])
 
+    def test_concurrent_poll_non_blocking_slow_channel_and_pool_size_64(self):
+        # 1. HTTPAdapter pool size matches max_workers=64
+        https_adapter = PredictiveScheduler(MockChannelsStore({}), ApiKeyManager(["K1"]), lambda *a: True)._api_session.get_adapter("https://www.googleapis.com")
+        self.assertEqual(https_adapter._pool_connections, 64)
+        self.assertEqual(https_adapter._pool_maxsize, 64)
+
+        # 2. One slow channel (0.8s) MUST NOT block sibling healthy channel from polling every 0.1s
+        now_dt = datetime.fromisoformat("2026-12-22T18:00:00+07:00")
+        win = [{
+            "id": "w1",
+            "start_time": "17:50",
+            "end_time": "18:10",
+            "days": [0, 1, 2, 3, 4, 5, 6],
+            "enabled": True,
+        }]
+        store = MockChannelsStore({
+            "UC_SLOW": {"active": True, "timezone": "Asia/Ho_Chi_Minh", "manual_windows": win},
+            "UC_FAST": {"active": True, "timezone": "Asia/Ho_Chi_Minh", "manual_windows": win},
+        })
+        sched = PredictiveScheduler(
+            store,
+            ApiKeyManager(["K1"]),
+            lambda *a: False,
+            settings_provider=lambda: {"poll_interval_seconds": 0.1, "stop_after_detection": False},
+            clock=lambda: now_dt,
+        )
+        counts = {"UC_SLOW": 0, "UC_FAST": 0}
+        lock = threading.Lock()
+        slow_entered = threading.Event()
+        release_slow = threading.Event()
+
+        def fake_poll(cid, **_kw):
+            with lock:
+                counts[cid] += 1
+            if cid == "UC_SLOW":
+                slow_entered.set()
+                release_slow.wait(timeout=2.0)
+            return 0
+
+        sched.poll_channel_via_api = fake_poll
+        sched.run_safety_net_check = lambda: 0
+        t = threading.Thread(target=sched.run_loop, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(slow_entered.wait(timeout=1.0))
+            time.sleep(0.45)  # UC_SLOW is still blocked!
+            with lock:
+                fast_while_slow_blocked = counts["UC_FAST"]
+                slow_calls = counts["UC_SLOW"]
+        finally:
+            release_slow.set()
+            sched.stop_event.set()
+            sched._wake_event.set()
+            t.join(timeout=2.0)
+
+        self.assertGreaterEqual(fast_while_slow_blocked, 3, f"UC_FAST blocked by UC_SLOW: {counts}")
+        self.assertEqual(slow_calls, 1, "Inflight slow channel must not pile up duplicate polls")
+
 
 if __name__ == "__main__":
     unittest.main()
