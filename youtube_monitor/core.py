@@ -2449,14 +2449,17 @@ def _hot_prewarm_worker(run_gen):
                                     target_hosts[:4],
                                     1024 * 1024,
                                 )
-                            # Giữ nóng TLS Step 5 (_PROXY_SESSION_POOL -> www.tiktok.com) mỗi 20s
+                            # Giữ nóng TLS + edge backend API Step 5 (_PROXY_SESSION_POOL -> /api/v1/...) mỗi 20s
                             with _vod_mod._SESSION_POOL_LOCK:
                                 tls_sessions = list(getattr(_vod_mod, "_PROXY_SESSION_POOL", {}).values())
                             for _tsess in tls_sessions:
                                 if _tsess is None:
                                     continue
                                 try:
-                                    _tsess.get("https://www.tiktok.com/robots.txt", timeout=(3.5, 4.5))
+                                    _tsess.get(
+                                        "https://www.tiktok.com/api/v1/video/upload/auth/?aid=1988",
+                                        timeout=(3.5, 4.5),
+                                    )
                                 except Exception:
                                     pass
                         except Exception:

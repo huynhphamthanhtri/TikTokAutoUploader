@@ -64,13 +64,13 @@ INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=f
 DEFAULT_RANGE_STEP_BYTES = 1024 * 1024  # 1 MB ranges (fallback helper)
 WORKSTEAL_BLOCK_BYTES = 512 * 1024      # 512 KB work-stealing blocks
 WORKSTEAL_HEDGE_DELAY_SECONDS = 0.25    # Straggler hedge cho <=2 block cuối
-WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.45 # Straggler hedge cho block treo bất thường giữa luồng (0.65s -> 0.45s)
-WORKSTEAL_MAX_HEDGED_BLOCKS = 3         # Sàn tối thiểu vé cứu/stream (động tăng theo số block, trần 6)
+WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.85 # Chỉ cứu block giữa luồng thật sự treo (tránh bão hedge trên mạng ~4 MB/s)
+WORKSTEAL_MAX_HEDGED_BLOCKS = 3         # Trần 3 vé cứu/stream để tránh tự tranh băng thông trên cùng host GGC
 
 
 def _max_hedged_blocks(total_blocks: int) -> int:
-    """Tính số block hedge tối đa theo kích thước stream (sàn 3, trần 6)."""
-    return max(WORKSTEAL_MAX_HEDGED_BLOCKS, min(6, int(total_blocks) // 2))
+    """Giữ trần 3 vé cứu/stream (ưu tiên cứu 2 block cuối + block thật sự treo >0.85s)."""
+    return WORKSTEAL_MAX_HEDGED_BLOCKS
 ENABLE_AV1_FAST_STREAM = True           # Ưu tiên AV1 khi được bật qua FASTDL_TRY_IOS_AV1=1 hoặc mock unit test
 IOS_403_COOLDOWN_SECONDS = 0.0          # Đã gỡ khóa toàn cục 30 phút nhánh IOS khi 1 video gặp 403
 SHORT_STRETCH_BUFFER_SECONDS = 0.25     # Bảo đảm đầu ra >= 61.20s với approxDurationMs chính xác
@@ -734,10 +734,7 @@ def fast_download_and_prepare(
             v_dl_stats.clear()
             v_sz = int(v_fmt["contentLength"])
             a_sz = int(a_fmt["contentLength"])
-            v_workers = (
-                2 if v_sz <= 1536 * 1024
-                else (8 if v_sz >= 6 * 1024 * 1024 else (6 if v_sz >= 3 * 1024 * 1024 else 3))
-            )
+            v_workers = 2 if v_sz <= 1536 * 1024 else (6 if v_sz >= 3 * 1024 * 1024 else 3)
             with ThreadPoolExecutor(max_workers=2) as ex:
                 fut_audio: Future[Tuple[bytes, bool, float]] = ex.submit(
                     _dl_and_pipe_slow_audio, str(a_fmt["url"]), a_sz, a_ua_use

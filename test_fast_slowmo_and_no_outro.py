@@ -1565,12 +1565,12 @@ def test_abc_optimizations_dynamic_hedge_eu_cwnd_and_quality_options(tmp_path, m
     from youtube_monitor import core as yt_core
     from youtube_monitor import fast_youtube_dl as fdl
 
-    # 1. Dynamic FastDL max_hedged_blocks scales 3..6 and mid-hedge is 0.45s
-    assert fdl.WORKSTEAL_MID_HEDGE_DELAY_SECONDS == 0.45
+    # 1. Anti-storm FastDL settings: mid-hedge 0.85s and max_hedged capped at 3
+    assert fdl.WORKSTEAL_MID_HEDGE_DELAY_SECONDS == 0.85
     assert fdl._max_hedged_blocks(4) == 3
-    assert fdl._max_hedged_blocks(8) == 4
-    assert fdl._max_hedged_blocks(15) == 6
-    assert fdl._max_hedged_blocks(30) == 6
+    assert fdl._max_hedged_blocks(8) == 3
+    assert fdl._max_hedged_blocks(15) == 3
+    assert fdl._max_hedged_blocks(30) == 3
 
     # 2. _prime_cdn_speedtest sends POST ?speedtest to BOTH US and EU hosts
     fake_pool = MagicMock()

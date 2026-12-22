@@ -1,3 +1,8 @@
+# Phiên bản 1.5.16
+
+## Cải thiện
+- Tối ưu ổn định và tốc độ đăng API.
+
 # Phiên bản 1.5.15
 
 ## Cải thiện
