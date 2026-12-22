@@ -459,6 +459,80 @@ class TestPredictiveScheduler(unittest.TestCase):
         self.assertGreaterEqual(fast_while_slow_blocked, 3, f"UC_FAST blocked by UC_SLOW: {counts}")
         self.assertEqual(slow_calls, 1, "Inflight slow channel must not pile up duplicate polls")
 
+    def test_activities_playlist_interleaving_2_to_1_and_empty_fallback(self):
+        now_dt = datetime.fromisoformat("2026-12-22T22:00:00+07:00")
+        store = MockChannelsStore({
+            "UC_INT": {
+                "active": True,
+                "timezone": "Asia/Ho_Chi_Minh",
+                "manual_windows": [{"id": "w1", "start_time": "21:55", "end_time": "22:05", "days": [0, 1, 2, 3, 4, 5, 6], "enabled": True}],
+            }
+        })
+        sched = PredictiveScheduler(
+            store,
+            ApiKeyManager(["K1"]),
+            lambda *a: False,
+            settings_provider=lambda: {"poll_interval_seconds": 0.5, "stop_after_detection": False},
+            clock=lambda: now_dt,
+        )
+        # Force REST path (not mocked google client)
+        sched._use_mocked_google_client = lambda: False
+        calls = []
+
+        def fake_act(channel_id, max_results, action_desc="", max_key_rotations=3):
+            calls.append("activities")
+            if len(calls) == 2:
+                return {"items": []}  # trigger immediate fallback!
+            return {"items": [{"contentDetails": {"videoId": "V_OLD"}, "snippet": {"publishedAt": "2026-12-22T12:00:00Z"}}]}
+
+        def fake_pl(uploads_id, max_results, action_desc="", max_key_rotations=3):
+            calls.append("playlistItems")
+            return {"items": [{"contentDetails": {"videoId": "V_OLD"}, "snippet": {"publishedAt": "2026-12-22T12:00:00Z"}}]}
+
+        sched._fetch_activities_rest = fake_act
+        sched._fetch_playlist_items_rest = fake_pl
+
+        sched.poll_channel_via_api("UC_INT", source="API_PREDICTIVE", max_results=3, prefer_activities=True)
+        sched.poll_channel_via_api("UC_INT", source="API_PREDICTIVE", max_results=3, prefer_activities=True)
+        sched.poll_channel_via_api("UC_INT", source="API_PREDICTIVE", max_results=3, prefer_activities=True)
+        # Call 1 -> activities; Call 2 -> activities (empty) -> fallback playlistItems; Call 3 -> interleaved playlistItems
+        self.assertEqual(calls, ["activities", "activities", "playlistItems", "playlistItems"])
+
+    def test_window_health_heartbeat_and_warning_no_key_log(self):
+        now_dt = datetime.fromisoformat("2026-12-22T22:00:00+07:00")
+        store = MockChannelsStore({
+            "UC_WH": {
+                "active": True,
+                "timezone": "Asia/Ho_Chi_Minh",
+                "manual_windows": [{"id": "w1", "start_time": "21:55", "end_time": "22:05", "days": [0, 1, 2, 3, 4, 5, 6], "enabled": True}],
+            }
+        })
+        sched = PredictiveScheduler(
+            store,
+            ApiKeyManager([]),
+            lambda *a: False,
+            settings_provider=lambda: {"poll_interval_seconds": 0.1, "stop_after_detection": False},
+            clock=lambda: now_dt,
+        )
+        with self.assertLogs("youtube_monitor.predictive_scheduler", level="WARNING") as cm:
+            sched._log_no_key_throttled("API_PREDICTIVE")
+        self.assertTrue(any("WARNING" in msg and "chưa có YouTube API key" in msg for msg in cm.output))
+
+        # Trigger WindowHealth log by backdating _wh_window_start > 30s
+        sched._wh_last_tick_mono = time.monotonic() - 0.5
+        sched._wh_window_start = time.monotonic() - 31.0
+        sched._wh_req_count = 12
+        sched.poll_channel_via_api = lambda *a, **kw: 0
+        sched.run_safety_net_check = lambda: 0
+        with self.assertLogs("youtube_monitor.predictive_scheduler", level="INFO") as cm_info:
+            t = threading.Thread(target=sched.run_loop, daemon=True)
+            t.start()
+            time.sleep(0.15)
+            sched.stop_event.set()
+            sched._wake_event.set()
+            t.join(timeout=2.0)
+        self.assertTrue(any("WindowHealth:" in msg and "req=12/" in msg and "max_gap=" in msg and "err=0/60s" in msg for msg in cm_info.output), cm_info.output)
+
 
 if __name__ == "__main__":
     unittest.main()

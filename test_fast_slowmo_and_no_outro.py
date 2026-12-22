@@ -1771,6 +1771,65 @@ def test_step3_correctness_non_json_200_crc_mismatch_and_401_403_fail_fast(tmp_p
         assert len(calls_auth) == 1, f"HTTP {code} retried {len(calls_auth)} times instead of failing fast!"
 
 
+def test_v1520_ipv6_first_adapter_fallback_and_env_override(monkeypatch):
+    import socket as _sock
+    from youtube_monitor import fast_youtube_dl
+
+    # 1. _YT_SESSION mounts isolated _YTIPv6FirstHTTPAdapter
+    fast_youtube_dl._YT_SESSION = None
+    sess = fast_youtube_dl._get_yt_session()
+    assert isinstance(sess.get_adapter("https://www.youtube.com"), fast_youtube_dl._YTIPv6FirstHTTPAdapter)
+
+    class FakeConn:
+        _dns_host = "rr2---sn-8qj-nbo6k.googlevideo.com"
+        host = _dns_host
+        port = 443
+        timeout = 2.5
+        socket_options = []
+
+    # 2. FASTDL_IP_MODE=ipv4 disables IPv6 attempt
+    monkeypatch.setenv("FASTDL_IP_MODE", "ipv4")
+    assert fast_youtube_dl._create_ipv6_first_socket(FakeConn()) is None
+    assert fast_youtube_dl._LAST_YT_IP_FAMILY == "v4"
+
+    # 3. FASTDL_IP_MODE=ipv6 tries AF_INET6 first and succeeds -> marks v6
+    monkeypatch.setenv("FASTDL_IP_MODE", "ipv6")
+    connected = []
+
+    class FakeSock:
+        def __init__(self, af, st, pr):
+            self.af = af
+
+        def settimeout(self, _t):
+            pass
+
+        def setsockopt(self, *_a):
+            pass
+
+        def connect(self, sa):
+            connected.append((self.af, sa))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(_sock, "getaddrinfo", lambda h, p, af, st: [(af, st, 6, "", ("::1", p, 0, 0))])
+    monkeypatch.setattr(_sock, "socket", FakeSock)
+    s_ok = fast_youtube_dl._create_ipv6_first_socket(FakeConn())
+    assert s_ok is not None
+    assert fast_youtube_dl._LAST_YT_IP_FAMILY == "v6"
+    assert connected and connected[0][0] == _sock.AF_INET6
+
+    # 4. If AF_INET6 fails -> cleanly returns None (fallback to super()._new_conn() IPv4)
+    def _fail_gai(*_a):
+        raise OSError("network unreachable")
+
+    monkeypatch.setattr(_sock, "getaddrinfo", _fail_gai)
+    assert fast_youtube_dl._create_ipv6_first_socket(FakeConn()) is None
+    assert fast_youtube_dl._LAST_YT_IP_FAMILY == "v4"
+    fast_youtube_dl._YT_SESSION = None
+
+
+
 
 
 

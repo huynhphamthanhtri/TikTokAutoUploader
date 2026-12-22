@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import subprocess
 import tempfile
 import threading
@@ -28,6 +29,11 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection as _Urllib3HTTPConnection
+from urllib3.connection import HTTPSConnection as _Urllib3HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool as _Urllib3HTTPConnectionPool
+from urllib3.connectionpool import HTTPSConnectionPool as _Urllib3HTTPSConnectionPool
+from urllib3.poolmanager import PoolManager as _Urllib3PoolManager
 
 from fast_mp4_meta import (
     cache_recent_video_buffer,
@@ -81,8 +87,143 @@ _YT_SESSION: Optional[requests.Session] = None
 _AAC_MF_CACHE: Optional[bool] = None
 _AAC_MF_LOCK = threading.Lock()
 _LAST_GGC_HOST: str = ""
+_LAST_YT_IP_FAMILY: str = ""
+_IPV6_PROBE_LOCK = threading.Lock()
+_IPV6_PROBE_TS: float = 0.0
+_IPV6_PROBE_OK: Optional[bool] = None
+_IPV6_PROBE_TTL_SECONDS: float = 600.0
 _IOS_COOLDOWN_LOCK = threading.Lock()
 _IOS_COOLDOWN_UNTIL: float = 0.0
+
+
+def _probe_youtube_ipv6(timeout: float = 0.8) -> bool:
+    """Kiểm tra nhanh máy có tuyến IPv6 hoạt động tới youtube.com:443 không."""
+    try:
+        infos = socket.getaddrinfo("www.youtube.com", 443, socket.AF_INET6, socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for af, socktype, proto, _canon, sa in infos[:2]:
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(timeout)
+            sock.connect(sa)
+            return True
+        except OSError:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    return False
+
+
+def _should_prefer_ipv6() -> bool:
+    """Trả True nếu nên ưu tiên IPv6 trên _YT_SESSION (env FASTDL_IP_MODE=auto|ipv6|ipv4)."""
+    global _IPV6_PROBE_TS, _IPV6_PROBE_OK
+    mode = os.environ.get("FASTDL_IP_MODE", "auto").strip().lower()
+    if mode == "ipv4":
+        return False
+    if mode == "ipv6":
+        return True
+    now = time.monotonic()
+    with _IPV6_PROBE_LOCK:
+        if _IPV6_PROBE_OK is not None and (now - _IPV6_PROBE_TS) < _IPV6_PROBE_TTL_SECONDS:
+            return _IPV6_PROBE_OK
+    ok = _probe_youtube_ipv6()
+    with _IPV6_PROBE_LOCK:
+        _IPV6_PROBE_OK = ok
+        _IPV6_PROBE_TS = time.monotonic()
+    if ok:
+        logger.info("[FastDL] Phát hiện IPv6 hoạt động tới YouTube -> bật ưu tiên IPv6 (tự fallback IPv4 nếu lỗi).")
+    return ok
+
+
+def _create_ipv6_first_socket(conn_self: Any) -> Optional[socket.socket]:
+    """Thử kết nối AF_INET6 trước (giới hạn 2s), nếu lỗi trả None để fallback về super()._new_conn()."""
+    global _LAST_YT_IP_FAMILY
+    if not _should_prefer_ipv6():
+        _LAST_YT_IP_FAMILY = "v4"
+        return None
+    host = getattr(conn_self, "_dns_host", None) or getattr(conn_self, "host", "")
+    port = int(getattr(conn_self, "port", 443) or 443)
+    raw_to = getattr(conn_self, "timeout", 2.5)
+    try:
+        v6_to = max(0.3, min(float(raw_to), 2.0))
+    except (TypeError, ValueError):
+        v6_to = 2.0
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET6, socket.SOCK_STREAM)
+    except OSError:
+        _LAST_YT_IP_FAMILY = "v4"
+        return None
+    for af, socktype, proto, _canon, sa in infos:
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(v6_to)
+            sock_opts = getattr(conn_self, "socket_options", None) or []
+            for opt in sock_opts:
+                try:
+                    sock.setsockopt(*opt)
+                except OSError:
+                    pass
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            sock.connect(sa)
+            sock.settimeout(raw_to)
+            _LAST_YT_IP_FAMILY = "v6"
+            return sock
+        except OSError:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            continue
+    _LAST_YT_IP_FAMILY = "v4"
+    return None
+
+
+class _YTIPv6FirstHTTPConnection(_Urllib3HTTPConnection):
+    def _new_conn(self) -> socket.socket:
+        sock = _create_ipv6_first_socket(self)
+        if sock is not None:
+            return sock
+        return super()._new_conn()
+
+
+class _YTIPv6FirstHTTPSConnection(_Urllib3HTTPSConnection):
+    def _new_conn(self) -> socket.socket:
+        sock = _create_ipv6_first_socket(self)
+        if sock is not None:
+            return sock
+        return super()._new_conn()
+
+
+class _YTIPv6FirstHTTPConnectionPool(_Urllib3HTTPConnectionPool):
+    ConnectionCls = _YTIPv6FirstHTTPConnection
+
+
+class _YTIPv6FirstHTTPSConnectionPool(_Urllib3HTTPSConnectionPool):
+    ConnectionCls = _YTIPv6FirstHTTPSConnection
+
+
+class _YTIPv6FirstHTTPAdapter(HTTPAdapter):
+    """HTTPAdapter chỉ dùng cho _YT_SESSION: ưu tiên IPv6, lỗi tự fallback IPv4 (không ảnh hưởng proxy TikTok)."""
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pm = _Urllib3PoolManager(num_pools=connections, maxsize=maxsize, block=block, **pool_kwargs)
+        pm.pool_classes_by_scheme = {
+            **pm.pool_classes_by_scheme,
+            "http": _YTIPv6FirstHTTPConnectionPool,
+            "https": _YTIPv6FirstHTTPSConnectionPool,
+        }
+        self.poolmanager = pm
 
 
 def _is_ios_cooled_down() -> bool:
@@ -112,7 +253,7 @@ def _get_yt_session(pool_size: int = 24) -> requests.Session:
         if _YT_SESSION is None:
             s = requests.Session()
             s.trust_env = False
-            adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+            adapter = _YTIPv6FirstHTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
             s.mount("https://", adapter)
             s.mount("http://", adapter)
             _YT_SESSION = s
@@ -940,6 +1081,7 @@ def fast_download_and_prepare(
         "audio_dl_ms": float(a_dl_stats.get("wall_ms") or 0.0),
         "audio_max_blk_ms": float(a_dl_stats.get("slowest_chunk_ms") or 0.0),
         "audio_hedged_blocks": int(a_dl_stats.get("hedged_blocks") or 0),
+        "ip_family": _LAST_YT_IP_FAMILY or "v4",
     }
     v_client_lbl = "IOS" if v_ua == IOS_UA else "IOS_PRODUCER"
     _sz_final = len(out_bytes) if (async_save and not is_under_short) else os.path.getsize(final_path)
@@ -949,7 +1091,7 @@ def fast_download_and_prepare(
         f"mux={timings['mux_ms']:.0f}ms total={timings['total_ms']:.0f}ms dur={out_dur:.2f}s "
         f"size={_sz_final / 1048576:.2f}MB "
         f"itag={vsel.get('itag')}/{asel.get('itag')} client={v_client_lbl} "
-        f"ggc={timings['ggc_host']} max_blk={timings['slowest_chunk_ms']:.0f}ms "
+        f"ip={timings['ip_family']} ggc={timings['ggc_host']} max_blk={timings['slowest_chunk_ms']:.0f}ms "
         f"hedged={timings['hedged_blocks']}/{timings['video_blocks']} "
         f"aud_h={timings['audio_hedged_blocks']}"
     )

@@ -119,6 +119,12 @@ class PredictiveScheduler:
         self._last_safety_net_at: float = 0.0
         self._safety_net_inflight: bool = False
         self._inflight_polls: Set[str] = set()
+        self._poll_seq_by_channel: Dict[str, int] = {}
+        self._wh_window_start: float = time.monotonic()
+        self._wh_last_tick_mono: float = 0.0
+        self._wh_max_gap_s: float = 0.0
+        self._wh_req_count: int = 0
+        self._wh_err_timestamps: List[float] = []
         self._bad_playlist_cooldown: Dict[str, float] = {}
         self._no_key_log_ts: float = 0.0
         self._daily_units_used: int = 0
@@ -604,7 +610,17 @@ class PredictiveScheduler:
             if now_ts - self._no_key_log_ts < 60.0:
                 return
             self._no_key_log_ts = now_ts
-        logger.debug(f"[{source}] Bỏ qua tạm thời: chưa có YouTube API key khả dụng trong pool.")
+        logger.warning(f"[{source}] Bỏ qua tạm thời: chưa có YouTube API key khả dụng trong pool.")
+
+    def _record_poll_health(self, *, is_error: bool = False) -> None:
+        now_m = time.monotonic()
+        with self._lock:
+            self._wh_req_count += 1
+            if is_error:
+                self._wh_err_timestamps.append(now_m)
+            cutoff = now_m - 60.0
+            if self._wh_err_timestamps:
+                self._wh_err_timestamps = [t for t in self._wh_err_timestamps if t >= cutoff]
 
     def poll_channel_via_api(
         self,
@@ -650,11 +666,29 @@ class PredictiveScheduler:
                     action_desc=f"predictive_poll {channel_id}",
                 )
             elif use_activities:
-                resp = self._fetch_activities_rest(
-                    channel_id=channel_id,
-                    max_results=max_results,
-                    action_desc=f"hot_activities {channel_id}",
-                )
+                with self._lock:
+                    seq = self._poll_seq_by_channel.get(channel_id, 0) + 1
+                    self._poll_seq_by_channel[channel_id] = seq
+                # Đan xen 2:1 (activities.list : playlistItems.list) cùng 1 unit/lần -> 0% tăng quota,
+                # tránh điểm mù nếu activities.list bị cache trễ hơn WebSub; fallback khi activities trả rỗng.
+                if seq % 3 == 0:
+                    resp = self._fetch_playlist_items_rest(
+                        uploads_id=uploads_id,
+                        max_results=max_results,
+                        action_desc=f"interleaved_playlist {channel_id}",
+                    )
+                else:
+                    resp = self._fetch_activities_rest(
+                        channel_id=channel_id,
+                        max_results=max_results,
+                        action_desc=f"hot_activities {channel_id}",
+                    )
+                    if not (resp.get("items") or []):
+                        resp = self._fetch_playlist_items_rest(
+                            uploads_id=uploads_id,
+                            max_results=max_results,
+                            action_desc=f"fallback_playlist {channel_id}",
+                        )
             else:
                 resp = self._fetch_playlist_items_rest(
                     uploads_id=uploads_id,
@@ -662,6 +696,7 @@ class PredictiveScheduler:
                     action_desc=f"predictive_poll {channel_id}",
                 )
 
+            self._record_poll_health(is_error=False)
             items = resp.get("items", [])
             # Process oldest first
             for it in reversed(items):
@@ -679,12 +714,13 @@ class PredictiveScheduler:
                         logger.info(f"[{source}] Phát hiện video mới {vid} kênh {channel_id}")
 
         except Exception as e:
+            self._record_poll_health(is_error=True)
             err_msg = str(e)
             low_msg = err_msg.lower()
             if "404" in low_msg or "playlistnotfound" in low_msg:
                 self._bad_playlist_cooldown[channel_id] = time.time() + self.BAD_PLAYLIST_COOLDOWN_SECONDS
                 logger.warning(
-                    f"[{source}] Tạm dừng API poll kênh {channel_id} trong 60 phút do HTTP 404 playlistNotFound: {err_msg}"
+                    f"[{source}] Tạm dừng API poll kênh {channel_id} trong 5 phút do HTTP 404 playlistNotFound: {err_msg}"
                 )
             elif "không có youtube api key" in low_msg:
                 self._log_no_key_throttled(source)
@@ -986,6 +1022,38 @@ class PredictiveScheduler:
 
             threading.Thread(target=_sn_job, daemon=True, name="yt-safety-net").start()
 
+        def _record_tick_and_maybe_log_health(tracked_cids: List[str], eff_interval: float) -> None:
+            now_m = time.monotonic()
+            msg: Optional[str] = None
+            with self._lock:
+                if self._wh_last_tick_mono > 0.0:
+                    gap = now_m - self._wh_last_tick_mono
+                    if gap > self._wh_max_gap_s:
+                        self._wh_max_gap_s = gap
+                else:
+                    self._wh_window_start = now_m
+                    self._wh_req_count = 0
+                    self._wh_max_gap_s = 0.0
+                self._wh_last_tick_mono = now_m
+                elapsed = now_m - self._wh_window_start
+                if elapsed >= 30.0:
+                    cutoff = now_m - 60.0
+                    self._wh_err_timestamps = [t for t in self._wh_err_timestamps if t >= cutoff]
+                    err_60 = len(self._wh_err_timestamps)
+                    req_cnt = self._wh_req_count
+                    max_gap = self._wh_max_gap_s
+                    self._wh_window_start = now_m
+                    self._wh_req_count = 0
+                    self._wh_max_gap_s = 0.0
+                    msg = (
+                        f"[Scheduler] WindowHealth: req={req_cnt}/{elapsed:.0f}s "
+                        f"max_gap={max_gap:.2f}s err={err_60}/60s "
+                        f"interval={eff_interval:.2f}s active={len(tracked_cids)} "
+                        f"channels={tracked_cids[:6]}"
+                    )
+            if msg:
+                logger.info(msg)
+
         try:
             while not self.stop_event.is_set():
                 now = time.time()
@@ -1001,8 +1069,10 @@ class PredictiveScheduler:
                 if hot_cids and hot_interval is not None:
                     extra_cids = [c for c in active_cids if c not in hot_cids]
                     hot_set = set(hot_cids)
-                    targets = [(c, "API_HOT_POLL" if c in hot_set else "API_PREDICTIVE") for c in (list(hot_cids) + extra_cids)]
+                    all_cids = list(hot_cids) + extra_cids
+                    targets = [(c, "API_HOT_POLL" if c in hot_set else "API_PREDICTIVE") for c in all_cids]
                     _dispatch_non_blocking(targets)
+                    _record_tick_and_maybe_log_health(all_cids, hot_interval)
                     if now - self._last_safety_net_at >= self.safety_net_interval:
                         _run_safety_net_async()
                     self._wake_event.wait(timeout=hot_interval)
@@ -1012,6 +1082,7 @@ class PredictiveScheduler:
                     pred_interval = self._effective_hot_interval(self.settings()["poll_interval_seconds"])
                     if pred_interval is not None:
                         _dispatch_non_blocking([(c, "API_PREDICTIVE") for c in active_cids])
+                        _record_tick_and_maybe_log_health(active_cids, pred_interval)
                         self._wake_event.wait(timeout=pred_interval)
                         self._wake_event.clear()
                     else:
@@ -1020,6 +1091,9 @@ class PredictiveScheduler:
                         self._wake_event.wait(timeout=5.0)
                         self._wake_event.clear()
                 else:
+                    # Ngoài cửa sổ: reset đồng hồ tick để lần mở cửa sổ kế tiếp không ghi max_gap giả
+                    with self._lock:
+                        self._wh_last_tick_mono = 0.0
                     # GIAI ĐOẠN 2: Ngoài cửa sổ dự đoán -> Safety Net
                     if now - self._last_safety_net_at >= self.safety_net_interval:
                         self.run_safety_net_check()
@@ -1030,6 +1104,9 @@ class PredictiveScheduler:
                     # Ngủ ngắn 5 giây để kiểm tra xem đã đến giờ mở cửa sổ dự đoán tiếp theo chưa
                     self._wake_event.wait(timeout=5.0)
                     self._wake_event.clear()
+        except Exception as loop_err:
+            logger.exception(f"[Scheduler] CRASH trong run_loop: {loop_err}")
+            raise
         finally:
             poll_executor.shutdown(wait=False)
 
