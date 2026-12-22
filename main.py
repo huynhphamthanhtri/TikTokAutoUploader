@@ -6688,7 +6688,12 @@ def warmup_single_profile(
 
 
 def _prewarm_profile_by_name(profile_name: str) -> None:
-    """Pre-warm tức thì 1 profile khi YouTube bắt được video mới (chạy song song với yt-dlp)."""
+    """Pre-warm tức thì 1 profile khi YouTube bắt được video mới (chạy song song với FastDL).
+
+    Khởi chạy ``prefetch_vod_apply`` NGAY từ t=0 (không chờ ``prewarm_youtube_fast_client``
+    hay ``prewarm_proxy_post_connection``) để ``_PREFETCH_INFLIGHT`` được đăng ký tức thì,
+    tránh trường hợp ``FastDL`` kết thúc sớm (<2s) khiến ``consume_prefetched_apply_pair`` miss.
+    """
     prof = (profiles or {}).get(profile_name)
     if not prof:
         return
@@ -6696,33 +6701,64 @@ def _prewarm_profile_by_name(profile_name: str) -> None:
     mode = str(cfg.get("upload_mode", "auto") or "auto").strip().lower()
     if mode not in ("api", "auto"):
         return
+
+    cookies, proxy_cfg, ua = {}, None, None
     try:
-        from youtube_monitor.fast_youtube_dl import prewarm_youtube_fast_client
-        prewarm_youtube_fast_client()
+        cookies, proxy_cfg, ua = _extract_vod_runtime_inputs(cfg)
     except Exception:
-        pass
-    res = warmup_single_profile(profile_name, cfg, force_refresh=False, apply_defaults=False)
-    if res == "warmed":
+        cookies, proxy_cfg, ua = {}, None, None
+
+    def _warm_yt() -> None:
+        try:
+            from youtube_monitor.fast_youtube_dl import prewarm_youtube_fast_client
+            prewarm_youtube_fast_client()
+        except Exception:
+            pass
+
+    if not cookies:
+        _warm_yt()
+        warmup_single_profile(profile_name, cfg, force_refresh=False, apply_defaults=False)
+        return
+
+    def _warm_signer() -> None:
+        try:
+            from tiktok_signer_bridge import warmup_signer_daemon
+            warmup_signer_daemon()
+        except Exception as exc:
+            logger.warning(f"[Warmup] Signer daemon lỗi cho {profile_name}: {exc}")
+
+    def _warm_post() -> None:
+        try:
+            from tiktok_vod_uploader import prewarm_proxy_post_connection
+            prewarm_proxy_post_connection(session_cookies=cookies, proxy_cfg=proxy_cfg, user_agent=ua)
+        except Exception:
+            pass
+
+    def _prefetch_apply() -> None:
         try:
             from tiktok_vod_uploader import prefetch_vod_apply
-
-            cookies, proxy_cfg, ua = _extract_vod_runtime_inputs(cfg)
-            if cookies:
-                try:
-                    from tiktok_vod_uploader import prewarm_proxy_post_connection
-                    prewarm_proxy_post_connection(session_cookies=cookies, proxy_cfg=proxy_cfg, user_agent=ua)
-                except Exception:
-                    pass
-                prefetch_vod_apply(
-                    session_cookies=cookies,
-                    proxy_cfg=proxy_cfg,
-                    user_agent=ua,
-                    force_refresh_auth=False,
-                    prime_bandwidth=False,
-                    bypass_hosts_for_chunks=False,
-                )
+            prefetch_vod_apply(
+                session_cookies=cookies,
+                proxy_cfg=proxy_cfg,
+                user_agent=ua,
+                force_refresh_auth=False,
+                prime_bandwidth=False,
+                bypass_hosts_for_chunks=False,
+            )
         except Exception as err:
             logger.debug(f"[Warmup] Prefetch Step 2 lỗi cho {profile_name}: {err}")
+
+    # Bắn prefetch_vod_apply đầu tiên để _PREFETCH_INFLIGHT sẵn sàng trong <1ms
+    threads = [
+        threading.Thread(target=_prefetch_apply, daemon=True, name=f"prewarm-apply-{profile_name}"),
+        threading.Thread(target=_warm_post, daemon=True, name=f"prewarm-post-{profile_name}"),
+        threading.Thread(target=_warm_signer, daemon=True, name=f"prewarm-signer-{profile_name}"),
+        threading.Thread(target=_warm_yt, daemon=True, name=f"prewarm-yt-{profile_name}"),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=8.0)
 
 
 def run_periodic_warmup_cycle() -> int:

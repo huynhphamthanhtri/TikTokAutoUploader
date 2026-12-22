@@ -330,6 +330,37 @@ class DeliveryRegistry:
         rec.updated_at = time.time()
         return True
 
+    @staticmethod
+    def _is_same_tombstone_identity(
+        rec: DeliveryRecord,
+        did: str,
+        canonical_p: str,
+        size: int,
+        mtime_ns: int,
+        youtube_video_id: Optional[str],
+    ) -> bool:
+        """Return True only when a tombstoned record genuinely represents the same delivery/file.
+
+        Prevents false tombstone collisions on ``(file_size=0, file_mtime_ns=0)`` when
+        ``FASTDL_ASYNC_SAVE=1`` dispatches a brand-new YouTube video reusing the same filename
+        before the background write flushes to disk.
+        """
+        if rec.delivery_id == did:
+            return True
+        if rec.youtube_video_id and youtube_video_id and rec.youtube_video_id != youtube_video_id:
+            return False
+        has_real_file_id = (
+            size > 0
+            and mtime_ns > 0
+            and rec.file_size > 0
+            and rec.file_mtime_ns > 0
+        )
+        return has_real_file_id and (
+            rec.canonical_path == canonical_p
+            and rec.file_size == size
+            and rec.file_mtime_ns == mtime_ns
+        )
+
     def discover_delivery(self, path: str | Path, profile_name: str, generation: int = 0,
                           source: str = "MANUAL", channel_id: Optional[str] = None,
                           youtube_video_id: Optional[str] = None) -> Tuple[bool, DeliveryRecord, str]:
@@ -350,12 +381,7 @@ class DeliveryRegistry:
             if rec is not None:
                 if rec.state == DeliveryState.TERMINAL:
                     if rec.outcome in TOMBSTONE_OUTCOMES:
-                        same_identity = (
-                            rec.canonical_path == c
-                            and rec.file_size == size
-                            and rec.file_mtime_ns == mtime_ns
-                        )
-                        if rec.delivery_id == did or same_identity:
+                        if self._is_same_tombstone_identity(rec, did, c, size, mtime_ns, youtube_video_id):
                             if self._backfill_youtube_identity_unlocked(rec, profile_name, channel_id, youtube_video_id):
                                 self.save()
                             return False, rec, "tombstone"
@@ -426,12 +452,7 @@ class DeliveryRegistry:
             if rec is not None:
                 if rec.state == DeliveryState.TERMINAL:
                     if rec.outcome in TOMBSTONE_OUTCOMES:
-                        same_identity = (
-                            rec.canonical_path == c
-                            and rec.file_size == size
-                            and rec.file_mtime_ns == mtime_ns
-                        )
-                        if rec.delivery_id == did or same_identity:
+                        if self._is_same_tombstone_identity(rec, did, c, size, mtime_ns, youtube_video_id):
                             if self._backfill_youtube_identity_unlocked(rec, profile_name, channel_id, youtube_video_id):
                                 self.save()
                             return False, rec, "tombstone"

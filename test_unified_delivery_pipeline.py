@@ -757,5 +757,79 @@ class TestAccountBlockStopsQueue(unittest.TestCase):
         self.assertTrue(v2.exists())
 
 
+class TestAsyncZeroFileIdentityTombstone(unittest.TestCase):
+    """Regression test for real (0, 0) == (0, 0) false tombstone under FASTDL_ASYNC_SAVE=1."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        from watchdog_service import DeliveryRegistry
+        self.reg = DeliveryRegistry(self.root / "ledger.json")
+
+    def tearDown(self):
+        if hasattr(self.reg, "flush"):
+            self.reg.flush()
+        self.tmp.cleanup()
+
+    def test_new_youtube_video_with_same_title_not_blocked_by_zero_size_tombstone(self):
+        p = self.root / "same_title.mp4"  # intentionally absent -> _file_identity returns (0, 0)
+
+        # 1. Old video qNoR4CoBDBg claimed & posted while async save had not flushed yet (0, 0).
+        ok1, rec1, r1 = self.reg.claim_delivery(
+            p, "RT 1", 1, "FAST_PATH",
+            channel_id="UC_CH", youtube_video_id="qNoR4CoBDBg",
+        )
+        self.assertTrue(ok1, r1)
+        self.assertEqual((rec1.file_size, rec1.file_mtime_ns), (0, 0))
+        self.reg.complete_delivery(p, DeliveryOutcome.POSTED, post_dispatched=True)
+
+        # 2. Exact same video qNoR4CoBDBg MUST still be blocked as tombstone.
+        ok_dup, _, r_dup = self.reg.claim_delivery(
+            p, "RT 1", 1, "FAST_PATH",
+            channel_id="UC_CH", youtube_video_id="qNoR4CoBDBg",
+        )
+        self.assertFalse(ok_dup)
+        self.assertEqual(r_dup, "tombstone")
+
+        # 3. Brand-new video AvB8odtBJMU reusing the same filename while not yet on disk (0, 0)
+        # MUST NOT be blocked by qNoR4CoBDBg's (0, 0) tombstone.
+        ok_disc, _, r_disc = self.reg.discover_delivery(
+            p, "RT 1", 1, "FAST_PATH",
+            channel_id="UC_CH", youtube_video_id="AvB8odtBJMU",
+        )
+        self.assertTrue(ok_disc, r_disc)
+        ok_new, rec_new, r_new = self.reg.claim_delivery(
+            p, "RT 1", 1, "FAST_PATH",
+            channel_id="UC_CH", youtube_video_id="AvB8odtBJMU",
+        )
+        self.assertTrue(ok_new, r_new)
+        self.assertEqual(rec_new.youtube_video_id, "AvB8odtBJMU")
+
+    def test_real_file_identity_still_blocks_tombstone_duplicate(self):
+        p = self.root / "real_file.mp4"
+        p.write_bytes(b"1234567890")
+
+        ok1, _, _ = self.reg.claim_delivery(p, "RT 1", 1, "WATCHDOG_EVENT")
+        self.assertTrue(ok1)
+        self.reg.complete_delivery(p, DeliveryOutcome.POSTED, post_dispatched=True)
+
+        # Same real file (size > 0, mtime_ns > 0) with different/backfilled video ID stays blocked.
+        ok2, rec2, r2 = self.reg.claim_delivery(
+            p, "RT 1", 1, "FAST_PATH",
+            channel_id="UC_CH", youtube_video_id="VID_BACKFILL",
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(r2, "tombstone")
+        self.assertEqual(rec2.youtube_video_id, "VID_BACKFILL")
+
+        # Same path overwritten with genuinely different YouTube video ID must NOT be blocked.
+        ok3, rec3, r3 = self.reg.claim_delivery(
+            p, "RT 1", 1, "FAST_PATH",
+            channel_id="UC_CH", youtube_video_id="VID_OTHER",
+        )
+        self.assertTrue(ok3, r3)
+        self.assertEqual(rec3.youtube_video_id, "VID_OTHER")
+
+
 if __name__ == "__main__":
     unittest.main()
