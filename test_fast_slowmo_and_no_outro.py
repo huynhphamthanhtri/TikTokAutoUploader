@@ -1625,6 +1625,61 @@ def test_abc_optimizations_dynamic_hedge_eu_cwnd_and_quality_options(tmp_path, m
     assert ok_bad is False
 
 
+def test_single_block_audio_and_r0_hedge_rescue_stall():
+    import threading
+    import time
+    from youtube_monitor import fast_youtube_dl as fdl
+
+    data = b"a" * 300000  # 1 block (< 512 KB) simulating itag=139 audio after 302 redirect
+    hits = {"r0": 0, "blk": 0}
+    lock = threading.Lock()
+
+    class FakeResp:
+        def __init__(self, status_code, content=b"", headers=None):
+            self.status_code = status_code
+            self.content = content
+            self.headers = headers or {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class FakeSess:
+        def get(self, url, **_kw):
+            if "orig.example" in url:
+                with lock:
+                    hits["r0"] += 1
+                    n = hits["r0"]
+                if n == 1:
+                    time.sleep(2.5)  # stalled r0
+                return FakeResp(302, headers={"Location": "https://rr1.googlevideo.com/vid?ok=1"})
+            with lock:
+                hits["blk"] += 1
+                n = hits["blk"]
+            if n == 1:
+                time.sleep(2.5)  # stalled single audio block (previously hung 7-8s!)
+            return FakeResp(200, content=data)
+
+    st = {}
+    t0 = time.monotonic()
+    out = fdl._download_stream_worksteal_hedged(
+        FakeSess(),
+        "https://orig.example/audio?ok=1",
+        len(data),
+        "UA",
+        block_size=512 * 1024,
+        max_workers=2,
+        timeout=5.0,
+        stats_out=st,
+    )
+    elapsed = time.monotonic() - t0
+    assert out == data
+    assert hits["r0"] >= 2
+    assert hits["blk"] >= 2
+    assert st["hedged_blocks"] >= 1
+    assert elapsed < 2.2, f"Expected hedged rescue (~1.25s), got {elapsed:.2f}s"
+
+
 
 
 

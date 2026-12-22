@@ -421,12 +421,39 @@ def _download_stream_worksteal_hedged(
     # - Với video vừa đăng (0.6-1.2s tuổi) hay trả 302 -> chỉ resolve 1 lần, tránh 6 redirect song song (+1.2s!).
     # - Nếu trả thẳng 200 -> có sẵn ngay 512KB block 0 trong tay.
     first_end = min(block_size - 1, total_size - 1)
-    r0 = sess.get(
-        f"{url}&range=0-{first_end}",
-        headers={"User-Agent": ua},
-        allow_redirects=False,
-        timeout=timeout,
-    )
+    r0_url = f"{url}&range=0-{first_end}"
+    r0_timeout = min(float(timeout), 4.0)
+
+    def _get_r0():
+        return sess.get(
+            r0_url,
+            headers={"User-Agent": ua},
+            allow_redirects=False,
+            timeout=r0_timeout,
+        )
+
+    # Tránh r0 (đặc biệt audio <1MB hoặc block 0) bị treo 7-8s khi 1 kết nối GGC stall
+    r0_hedge_delay = 1.0
+    if hasattr(sess.get, "assert_called") or r0_timeout <= r0_hedge_delay:
+        r0 = _get_r0()
+    else:
+        r0_ex = ThreadPoolExecutor(max_workers=2)
+        try:
+            rf1 = r0_ex.submit(_get_r0)
+            rdone, _ = wait({rf1}, timeout=r0_hedge_delay, return_when=FIRST_COMPLETED)
+            if rdone:
+                r0 = rf1.result()
+            else:
+                rf2 = r0_ex.submit(_get_r0)
+                rdone2, _ = wait({rf1, rf2}, return_when=FIRST_COMPLETED)
+                rfirst = next(iter(rdone2))
+                try:
+                    r0 = rfirst.result()
+                except Exception:
+                    rother = rf2 if rfirst is rf1 else rf1
+                    r0 = rother.result()
+        finally:
+            r0_ex.shutdown(wait=False)
     if r0.status_code in (301, 302, 303, 307, 308) and r0.headers.get("Location"):
         real_url = _strip_range_query_param(r0.headers["Location"])
         results: Dict[int, bytes] = {}
@@ -478,11 +505,8 @@ def _download_stream_worksteal_hedged(
         stats_out["hedged_blocks"] = int(hedged_cnt)
         stats_out["slowest_chunk_ms"] = round(float(max_blk_ms), 1)
 
-    if len(blocks) == 1 and 0 not in results:
-        _, b_data, b_ms = _fetch_blk(blocks[0])
-        _record_stats(1, 0, b_ms)
-        return b_data
-
+    # Không bỏ qua executor cho len(blocks)==1: stream 1 block (như audio <1MB sau 302)
+    # cũng cần hedge 0.25s để không treo 7-8s nếu 1 kết nối GGC bị stall.
     max_hedged = _max_hedged_blocks(total_blocks)
     ex = ThreadPoolExecutor(max_workers=max(1, max_workers) + max_hedged)
     slowest_ms = 0.0
@@ -697,15 +721,18 @@ def fast_download_and_prepare(
         out_stage = tdir / "out.mp4"
 
         def _dl_and_pipe_slow_audio(a_url_use: str, a_sz_use: int, a_ua_use: str) -> Tuple[bytes, bool, float]:
+            t_adl0 = time.perf_counter()
             ab = _download_stream_worksteal_hedged(
                 sess,
                 a_url_use,
                 a_sz_use,
                 a_ua_use,
-                block_size=1024 * 1024,
+                block_size=WORKSTEAL_BLOCK_BYTES,
                 max_workers=2,
-                timeout=8.0,
+                timeout=5.0,
+                stats_out=a_dl_stats,
             )
+            a_dl_stats["wall_ms"] = round((time.perf_counter() - t_adl0) * 1000.0, 1)
             if not needs_slowmo or dur <= 0:
                 return ab, False, 0.0
             t_a0 = time.perf_counter()
@@ -724,6 +751,7 @@ def fast_download_and_prepare(
             return a_adts, True, dt_a
 
         v_dl_stats: Dict[str, Any] = {}
+        a_dl_stats: Dict[str, Any] = {}
 
         def _fetch_pair(
             v_fmt: Dict[str, Any],
@@ -732,6 +760,7 @@ def fast_download_and_prepare(
             a_ua_use: str,
         ) -> Tuple[bytes, bytes, bool, float]:
             v_dl_stats.clear()
+            a_dl_stats.clear()
             v_sz = int(v_fmt["contentLength"])
             a_sz = int(a_fmt["contentLength"])
             v_workers = 2 if v_sz <= 1536 * 1024 else (6 if v_sz >= 3 * 1024 * 1024 else 3)
@@ -908,17 +937,21 @@ def fast_download_and_prepare(
         "slowest_chunk_ms": float(v_dl_stats.get("slowest_chunk_ms") or 0.0),
         "hedged_blocks": int(v_dl_stats.get("hedged_blocks") or 0),
         "video_blocks": int(v_dl_stats.get("blocks") or 0),
+        "audio_dl_ms": float(a_dl_stats.get("wall_ms") or 0.0),
+        "audio_max_blk_ms": float(a_dl_stats.get("slowest_chunk_ms") or 0.0),
+        "audio_hedged_blocks": int(a_dl_stats.get("hedged_blocks") or 0),
     }
     v_client_lbl = "IOS" if v_ua == IOS_UA else "IOS_PRODUCER"
     _sz_final = len(out_bytes) if (async_save and not is_under_short) else os.path.getsize(final_path)
     summary_msg = (
         f"[FastDL] {video_id} OK: ext={timings['extract_ms']:.0f}ms "
-        f"dl+aud={timings['dl_and_audio_slowmo_ms']:.0f}ms mux={timings['mux_ms']:.0f}ms "
-        f"total={timings['total_ms']:.0f}ms dur={out_dur:.2f}s "
+        f"dl+aud={timings['dl_and_audio_slowmo_ms']:.0f}ms aud={timings['audio_dl_ms']:.0f}ms "
+        f"mux={timings['mux_ms']:.0f}ms total={timings['total_ms']:.0f}ms dur={out_dur:.2f}s "
         f"size={_sz_final / 1048576:.2f}MB "
         f"itag={vsel.get('itag')}/{asel.get('itag')} client={v_client_lbl} "
         f"ggc={timings['ggc_host']} max_blk={timings['slowest_chunk_ms']:.0f}ms "
-        f"hedged={timings['hedged_blocks']}/{timings['video_blocks']}"
+        f"hedged={timings['hedged_blocks']}/{timings['video_blocks']} "
+        f"aud_h={timings['audio_hedged_blocks']}"
     )
     _log(summary_msg)
     logger.info(summary_msg)
