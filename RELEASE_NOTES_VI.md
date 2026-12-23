@@ -1,3 +1,8 @@
+# Phiên bản 1.5.25
+
+## Cải thiện
+- Tối ưu ổn định và tốc độ tải/đăng API.
+
 # Phiên bản 1.5.24
 
 ## Cải thiện

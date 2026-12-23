@@ -1589,12 +1589,17 @@ def test_abc_optimizations_dynamic_hedge_eu_cwnd_and_quality_options(tmp_path, m
     from youtube_monitor import core as yt_core
     from youtube_monitor import fast_youtube_dl as fdl
 
-    # 1. Anti-storm FastDL settings: mid-hedge 0.85s and max_hedged capped at 3
-    assert fdl.WORKSTEAL_MID_HEDGE_DELAY_SECONDS == 0.85
-    assert fdl._max_hedged_blocks(4) == 3
-    assert fdl._max_hedged_blocks(8) == 3
-    assert fdl._max_hedged_blocks(15) == 3
-    assert fdl._max_hedged_blocks(30) == 3
+    # 1. v1.5.25 FastDL settings: mid-hedge 0.60s + dynamic hedge cap 5..8 + extract hedge 0.22s
+    assert fdl.WORKSTEAL_MID_HEDGE_DELAY_SECONDS == 0.60
+    assert fdl.EXTRACT_HEDGE_DELAY_SECONDS == 0.22
+    assert fdl.WORKSTEAL_SECOND_HEDGE_DELAY_SECONDS == 1.50
+    assert fdl.WORKSTEAL_AUDIO_SECOND_HEDGE_DELAY_SECONDS == 0.90
+    assert fdl._max_hedged_blocks(4) == 5
+    assert fdl._max_hedged_blocks(7) == 5
+    assert fdl._max_hedged_blocks(8) == 5
+    assert fdl._max_hedged_blocks(14) == 7
+    assert fdl._max_hedged_blocks(15) == 8
+    assert fdl._max_hedged_blocks(30) == 8
 
     # 2. _prime_cdn_speedtest sends POST ?speedtest to BOTH US and EU hosts
     fake_pool = MagicMock()
@@ -2018,6 +2023,161 @@ def test_v1523_r0_hedge_delay_035_rescues_slow_r0():
     assert st["r0_hedged"] == 1
     assert st["r0_code"] == 200
     assert elapsed < 0.85, f"r0 hedge 0.35s should rescue well before 0.85s, took {elapsed:.2f}s"
+
+
+def test_v1525_second_level_hedge_rescues_twice_stalled_block(monkeypatch):
+    """Tái hiện ca o8YZlGSC5Iw (block treo dù đã hedge 1 lần): hedge cấp 2 bắn lần 3 cứu kịp."""
+    import re as _re
+    import threading
+    import time
+    from youtube_monitor import fast_youtube_dl as fdl
+
+    payload = b"X" * (64 * 1024) + b"Y" * (64 * 1024)
+    blk1_lock = threading.Lock()
+    blk1_hits = 0
+
+    class _FakeResp:
+        def __init__(self, code, content, headers=None):
+            self.status_code = code
+            self.content = content
+            self.headers = headers or {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class _TwiceStalledSess:
+        def get(self, url, headers=None, allow_redirects=True, timeout=5.0):
+            nonlocal blk1_hits
+            m = _re.search(r"range=(\d+)-(\d+)", url)
+            assert m
+            s_i, e_i = int(m.group(1)), int(m.group(2))
+            if s_i == 0 and not allow_redirects:
+                return _FakeResp(302, b"", {"Location": "https://rr5---sn-ojnpo5-cx.googlevideo.com/vp?id=9"})
+            if s_i == 64 * 1024:
+                with blk1_lock:
+                    blk1_hits += 1
+                    hit = blk1_hits
+                if hit <= 2:
+                    time.sleep(0.90)  # both attempt 1 and hedge #1 stall
+            return _FakeResp(200, payload[s_i:e_i + 1])
+
+    monkeypatch.setattr(fdl, "WORKSTEAL_HEDGE_DELAY_SECONDS", 0.06)
+    monkeypatch.setattr(fdl, "WORKSTEAL_MID_HEDGE_DELAY_SECONDS", 0.06)
+    st = {}
+    t0 = time.monotonic()
+    out = fdl._download_stream_worksteal_hedged(
+        _TwiceStalledSess(),
+        "https://rr1---init.googlevideo.com/vp?id=9",
+        len(payload),
+        "UA",
+        block_size=64 * 1024,
+        max_workers=2,
+        timeout=5.0,
+        stats_out=st,
+        second_hedge_delay=0.10,
+    )
+    elapsed = time.monotonic() - t0
+    assert out == payload
+    assert blk1_hits >= 3, f"expected 2nd-level hedge (3rd attempt), got {blk1_hits}"
+    assert st["hedged_blocks"] >= 2
+    assert elapsed < 0.70, f"2nd-level hedge should rescue before 0.90s stall, took {elapsed:.2f}s"
+
+
+def test_v1525_extract_early_hedge_cuts_slow_player_call(monkeypatch):
+    """Hedge sớm IOS_PRODUCER /player sau EXTRACT_HEDGE_DELAY_SECONDS (0 tốn quota API v3)."""
+    import threading
+    import time
+    from youtube_monitor import fast_youtube_dl as fdl
+
+    lock = threading.Lock()
+    calls = 0
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class _SlowFirstPlayerSess:
+        def post(self, url, json=None, headers=None, timeout=5.0):
+            nonlocal calls
+            with lock:
+                calls += 1
+                n = calls
+            if n == 1:
+                time.sleep(0.55)
+            return _FakeResp({"playabilityStatus": {"status": "OK"}, "videoDetails": {"title": f"call-{n}"}})
+
+    monkeypatch.setattr(fdl, "EXTRACT_HEDGE_DELAY_SECONDS", 0.08)
+    est = {}
+    t0 = time.monotonic()
+    ios_data, prd_data = fdl._fetch_dual_innertube_players(
+        _SlowFirstPlayerSess(),
+        "testvid1234",
+        timeout=3.0,
+        include_ios=False,
+        extract_stats_out=est,
+    )
+    elapsed = time.monotonic() - t0
+    assert ios_data is None
+    assert prd_data["videoDetails"]["title"] == "call-2"
+    assert calls == 2
+    assert est["extract_hedged"] == 1
+    assert elapsed < 0.45, f"extract hedge should rescue well before 0.55s, took {elapsed:.2f}s"
+
+
+def test_v1525_prefetch_fetches_single_ticket_without_backup_log(tmp_path, monkeypatch):
+    """v1.5.25: prefetch chỉ xin 1 vé ApplyUploadInner và log Bước 2/4 không còn 'có vé dự phòng'."""
+    import tiktok_vod_uploader as vod
+
+    vod._STS_AUTH_CACHE.clear()
+    vod._PREFETCH_APPLY_CACHE.clear()
+    vod._PREFETCH_BACKUP_CACHE.clear()
+
+    apply_calls = []
+
+    def _fake_auth(self, force_refresh=False):
+        return {"access_key_id": "ak", "secret_access_key": "sk", "session_token": "st", "store_region": "us-east-1"}, True
+
+    def _fake_apply(self, auth_data):
+        idx = len(apply_calls) + 1
+        apply_calls.append(idx)
+        return {
+            "vid": f"v_single_{idx}",
+            "store_uri": "tos/1",
+            "upload_host": "tos19-up-useast5.tiktokcdn-us.com",
+            "auth": "a",
+            "session_key": "sk",
+            "upload_id": "u1",
+        }
+
+    monkeypatch.setattr(vod.TikTokVodUploader, "get_or_refresh_upload_auth", _fake_auth)
+    monkeypatch.setattr(vod.TikTokVodUploader, "step2_apply_upload", _fake_apply)
+
+    res = vod.prefetch_vod_apply({"sessionid": "s_v1525"}, None, prime_bandwidth=False)
+    assert res["vid"] == "v_single_1"
+    assert len(apply_calls) == 1, f"expected single ApplyUploadInner call, got {len(apply_calls)}"
+
+    logs = []
+    up = vod.TikTokVodUploader({"sessionid": "s_v1525"}, None, status_callback=logs.append)
+    vf = tmp_path / "one.mp4"
+    vf.write_bytes(b"0" * 4096)
+
+    def _fake_1shot(self, apply_data, video_bytes, auth_data):
+        return {"vid": apply_data["vid"], "video_meta": {"Width": 480, "Height": 854, "Duration": 61.3}, "request_id": "req1"}
+
+    monkeypatch.setattr(vod.TikTokVodUploader, "step34_merged_single_shot", _fake_1shot)
+    out = up.upload_video(vf)
+    assert out.vid == "v_single_1"
+    assert out.timings_ms["backup_ticket"] is False
+    assert all("có vé dự phòng" not in m for m in logs)
+
 
 
 

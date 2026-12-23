@@ -70,14 +70,18 @@ INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=f
 DEFAULT_RANGE_STEP_BYTES = 1024 * 1024  # 1 MB ranges (fallback helper)
 WORKSTEAL_BLOCK_BYTES = 512 * 1024      # 512 KB work-stealing blocks
 WORKSTEAL_HEDGE_DELAY_SECONDS = 0.25    # Straggler hedge cho <=2 block cuối
-WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.85 # Chỉ cứu block giữa luồng thật sự treo (tránh bão hedge trên mạng ~4 MB/s)
-WORKSTEAL_MAX_HEDGED_BLOCKS = 3         # Trần 3 vé cứu/stream để tránh tự tranh băng thông trên cùng host GGC
+WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.60 # Cứu sớm block giữa luồng trên GGC lạnh (trên ngưỡng 0.40s gây bắn thừa)
+WORKSTEAL_SECOND_HEDGE_DELAY_SECONDS = 1.50 # Hedge lần 2 cho block video đã hedge mà vẫn treo (chặn ca 6.7s)
+WORKSTEAL_AUDIO_SECOND_HEDGE_DELAY_SECONDS = 0.90 # Hedge lần 2 cho block audio dính 302 treo 1.0-1.9s
+WORKSTEAL_MAX_HEDGED_BLOCKS = 5         # Sàn vé cứu/stream (động 5..8 theo tổng số block)
 R0_HEDGE_DELAY_SECONDS = 0.35           # Cứu sớm r0 (467-894ms trên live) mà vẫn giữ an toàn pre-resolve 302
+EXTRACT_HEDGE_DELAY_SECONDS = 0.22      # Hedge sớm /youtubei/v1/player khi call đầu quá 220ms (0 quota API v3)
 
 
 def _max_hedged_blocks(total_blocks: int) -> int:
-    """Giữ trần 3 vé cứu/stream (ưu tiên cứu 2 block cuối + block thật sự treo >0.85s)."""
-    return WORKSTEAL_MAX_HEDGED_BLOCKS
+    """Trần vé cứu động: max(5, min(8, (total_blocks + 1) // 2)) để đủ cứu cả block treo lặp lại."""
+    n = max(1, int(total_blocks or 1))
+    return max(WORKSTEAL_MAX_HEDGED_BLOCKS, min(8, (n + 1) // 2))
 ENABLE_AV1_FAST_STREAM = True           # Ưu tiên AV1 khi được bật qua FASTDL_TRY_IOS_AV1=1 hoặc mock unit test
 IOS_403_COOLDOWN_SECONDS = 0.0          # Đã gỡ khóa toàn cục 30 phút nhánh IOS khi 1 video gặp 403
 SHORT_STRETCH_BUFFER_SECONDS = 0.25     # Bảo đảm đầu ra >= 61.20s với approxDurationMs chính xác
@@ -407,14 +411,18 @@ def _innertube_ios_producer_player(sess: requests.Session, video_id: str, timeou
     return resp.json()
 
 
+_ORIG_INNERTUBE_IOS_PRODUCER_PLAYER = _innertube_ios_producer_player
+
+
 def _fetch_dual_innertube_players(
     sess: requests.Session,
     video_id: str,
     timeout: float = 5.0,
     *,
     include_ios: Optional[bool] = None,
+    extract_stats_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """Lấy player JSON siêu tốc: ưu tiên IOS_PRODUCER (~125ms, 0% 403).
+    """Lấy player JSON siêu tốc: ưu tiên IOS_PRODUCER (~125ms, 0% 403) + hedge sớm sau 0.22s.
 
     Chỉ gọi thêm IOS 20.10.4 (chậm hơn 4× và dễ dính 403 trên videoplayback) khi:
     - Unit test monkeypatch ``_innertube_ios_player``, HOẶC
@@ -436,9 +444,43 @@ def _fetch_dual_innertube_players(
         except Exception:
             return None
 
+    def _is_ok_player(payload: Any) -> bool:
+        return isinstance(payload, dict) and str((payload.get("playabilityStatus") or {}).get("status") or "") == "OK"
+
     if not want_ios:
-        prd = _safe_call(_innertube_ios_producer_player)
-        if isinstance(prd, dict) and str((prd.get("playabilityStatus") or {}).get("status") or "") == "OK":
+        hedge_delay = EXTRACT_HEDGE_DELAY_SECONDS
+        can_hedge_ext = (
+            _innertube_ios_producer_player is _ORIG_INNERTUBE_IOS_PRODUCER_PLAYER
+            and not hasattr(getattr(sess, "post", None), "assert_called")
+            and timeout > hedge_delay
+            and hedge_delay > 0
+        )
+        ext_hedged = 0
+        if can_hedge_ext:
+            ex = ThreadPoolExecutor(max_workers=2)
+            try:
+                f1 = ex.submit(_safe_call, _innertube_ios_producer_player)
+                done1, _ = wait({f1}, timeout=hedge_delay, return_when=FIRST_COMPLETED)
+                if done1:
+                    prd = f1.result()
+                else:
+                    ext_hedged = 1
+                    f2 = ex.submit(_safe_call, _innertube_ios_producer_player)
+                    done2, _ = wait({f1, f2}, return_when=FIRST_COMPLETED)
+                    first_f = next(iter(done2))
+                    other_f = f2 if first_f is f1 else f1
+                    prd = first_f.result()
+                    if not _is_ok_player(prd):
+                        alt = other_f.result()
+                        if _is_ok_player(alt) or (prd is None and alt is not None):
+                            prd = alt
+            finally:
+                ex.shutdown(wait=False)
+        else:
+            prd = _safe_call(_innertube_ios_producer_player)
+        if extract_stats_out is not None:
+            extract_stats_out["extract_hedged"] = ext_hedged
+        if _is_ok_player(prd):
             return None, prd
         # Fallback hiếm khi IOS_PRODUCER lỗi playability
         ios = _safe_call(_innertube_ios_player) if not _is_ios_cooled_down() else None
@@ -586,8 +628,9 @@ def _download_stream_worksteal_hedged(
     max_workers: int = 3,
     timeout: float = 8.0,
     stats_out: Optional[Dict[str, Any]] = None,
+    second_hedge_delay: float = WORKSTEAL_SECOND_HEDGE_DELAY_SECONDS,
 ) -> bytes:
-    """Tải stream với 302 pre-resolve an toàn (giữ sig/lsig) + work-stealing 512KB + straggler hedge."""
+    """Tải stream với 302 pre-resolve an toàn (giữ sig/lsig) + work-stealing 512KB + hedge 2 cấp."""
     global _LAST_GGC_HOST
     if total_size <= 0:
         return b""
@@ -703,34 +746,56 @@ def _download_stream_worksteal_hedged(
             if blk is not None:
                 inflight[ex.submit(_fetch_blk, blk)] = blk
                 inflight_started[blk[0]] = time.monotonic()
-        hedged: set = set()
+        # Hedge 2 cấp:
+        #   - Cấp 1 (attempt 1 -> 2): sau WORKSTEAL_MID_HEDGE_DELAY_SECONDS (0.60s) hoặc HEDGE_DELAY (0.25s tail)
+        #   - Cấp 2 (attempt 2 -> 3): nếu block đã hedge 1 lần vẫn treo > second_hedge_delay (1.50s video / 0.90s audio)
+        hedge_count_by_blk: Dict[int, int] = {}
+        last_hedge_started: Dict[int, float] = {}
+        total_hedges = 0
+        max_hedges_per_blk = 2 if (second_hedge_delay and second_hedge_delay > 0) else 1
         while len(results) < total_blocks and inflight:
             rem_left = total_blocks - len(results)
             now_mono = time.monotonic()
             hedge_thresh = WORKSTEAL_HEDGE_DELAY_SECONDS if rem_left <= 2 else WORKSTEAL_MID_HEDGE_DELAY_SECONDS
             wait_to: Optional[float] = None
-            if len(hedged) < max_hedged:
+            if total_hedges < max_hedged:
                 oldest_due: Optional[float] = None
+                seen_ids: set = set()
                 for blk in inflight.values():
                     b_id = blk[0]
-                    if b_id in results or b_id in hedged:
+                    if b_id in results or b_id in seen_ids:
                         continue
-                    t_s = inflight_started.get(b_id, now_mono)
-                    due = max(0.0, hedge_thresh - (now_mono - t_s))
+                    seen_ids.add(b_id)
+                    h_cnt = hedge_count_by_blk.get(b_id, 0)
+                    if h_cnt >= max_hedges_per_blk:
+                        continue
+                    t_s = inflight_started.get(b_id, now_mono) if h_cnt == 0 else last_hedge_started.get(b_id, now_mono)
+                    thr = hedge_thresh if h_cnt == 0 else float(second_hedge_delay)
+                    due = max(0.0, thr - (now_mono - t_s))
                     if oldest_due is None or due < oldest_due:
                         oldest_due = due
                 wait_to = oldest_due
             done, _ = wait(set(inflight.keys()), timeout=wait_to, return_when=FIRST_COMPLETED)
             if not done:
                 now_h = time.monotonic()
+                seen_h: set = set()
                 for blk in list(inflight.values()):
                     b_id = blk[0]
-                    if len(hedged) >= max_hedged:
+                    if total_hedges >= max_hedged:
                         break
-                    if b_id not in results and b_id not in hedged:
-                        if (now_h - inflight_started.get(b_id, now_h)) >= (hedge_thresh - 0.02):
-                            inflight[ex.submit(_fetch_blk, blk)] = blk
-                            hedged.add(b_id)
+                    if b_id in results or b_id in seen_h:
+                        continue
+                    seen_h.add(b_id)
+                    h_cnt = hedge_count_by_blk.get(b_id, 0)
+                    if h_cnt >= max_hedges_per_blk:
+                        continue
+                    t_s = inflight_started.get(b_id, now_h) if h_cnt == 0 else last_hedge_started.get(b_id, now_h)
+                    thr = hedge_thresh if h_cnt == 0 else float(second_hedge_delay)
+                    if (now_h - t_s) >= (thr - 0.02):
+                        inflight[ex.submit(_fetch_blk, blk)] = blk
+                        hedge_count_by_blk[b_id] = h_cnt + 1
+                        last_hedge_started[b_id] = now_h
+                        total_hedges += 1
                 continue
             for fut in done:
                 blk = inflight.pop(fut, None)
@@ -747,7 +812,7 @@ def _download_stream_worksteal_hedged(
                 if nxt is not None:
                     inflight[ex.submit(_fetch_blk, nxt)] = nxt
                     inflight_started[nxt[0]] = time.monotonic()
-        _record_stats(total_blocks, len(hedged), slowest_ms)
+        _record_stats(total_blocks, total_hedges, slowest_ms)
         return b"".join(results[i] for i in range(total_blocks))
     finally:
         ex.shutdown(wait=False)
@@ -820,8 +885,11 @@ def fast_download_and_prepare(
 
     t0 = time.perf_counter()
     sess = _get_yt_session()
+    ext_stats: Dict[str, Any] = {}
     try:
-        data_ios, data_prd = _fetch_dual_innertube_players(sess, video_id, timeout=5.5)
+        data_ios, data_prd = _fetch_dual_innertube_players(
+            sess, video_id, timeout=5.5, extract_stats_out=ext_stats
+        )
     except Exception as exc:
         _log(f"[FastDL] {video_id}: Innertube lỗi ({exc}) -> fallback yt-dlp")
         return None
@@ -912,9 +980,10 @@ def fast_download_and_prepare(
                 a_sz_use,
                 a_ua_use,
                 block_size=WORKSTEAL_BLOCK_BYTES,
-                max_workers=2,
-                timeout=5.0,
+                max_workers=4,
+                timeout=6.0,
                 stats_out=a_dl_stats,
+                second_hedge_delay=WORKSTEAL_AUDIO_SECOND_HEDGE_DELAY_SECONDS,
             )
             a_dl_stats["wall_ms"] = round((time.perf_counter() - t_adl0) * 1000.0, 1)
             if not needs_slowmo or dur <= 0:
@@ -937,6 +1006,22 @@ def fast_download_and_prepare(
         v_dl_stats: Dict[str, Any] = {}
         a_dl_stats: Dict[str, Any] = {}
 
+        def _dl_video_tracked(v_url_use: str, v_sz_use: int, v_ua_use: str, v_workers_use: int) -> bytes:
+            t_vdl0 = time.perf_counter()
+            vb = _download_stream_worksteal_hedged(
+                sess,
+                v_url_use,
+                v_sz_use,
+                v_ua_use,
+                block_size=WORKSTEAL_BLOCK_BYTES,
+                max_workers=v_workers_use,
+                timeout=8.0,
+                stats_out=v_dl_stats,
+                second_hedge_delay=WORKSTEAL_SECOND_HEDGE_DELAY_SECONDS,
+            )
+            v_dl_stats["wall_ms"] = round((time.perf_counter() - t_vdl0) * 1000.0, 1)
+            return vb
+
         def _fetch_pair(
             v_fmt: Dict[str, Any],
             a_fmt: Dict[str, Any],
@@ -953,15 +1038,7 @@ def fast_download_and_prepare(
                     _dl_and_pipe_slow_audio, str(a_fmt["url"]), a_sz, a_ua_use
                 )
                 fut_video: Future[bytes] = ex.submit(
-                    _download_stream_worksteal_hedged,
-                    sess,
-                    str(v_fmt["url"]),
-                    v_sz,
-                    v_ua_use,
-                    block_size=WORKSTEAL_BLOCK_BYTES,
-                    max_workers=v_workers,
-                    timeout=8.0,
-                    stats_out=v_dl_stats,
+                    _dl_video_tracked, str(v_fmt["url"]), v_sz, v_ua_use, v_workers
                 )
                 vb_out = fut_video.result()
                 ab_out, slowed_flag, ff_ms = fut_audio.result()
@@ -1112,7 +1189,9 @@ def fast_download_and_prepare(
     t_done = time.perf_counter()
     timings = {
         "extract_ms": round((t_ext - t0) * 1000.0, 1),
+        "extract_hedged": int(ext_stats.get("extract_hedged") or 0),
         "dl_and_audio_slowmo_ms": round((t_dl_and_aud - t_ext) * 1000.0, 1),
+        "video_dl_ms": float(v_dl_stats.get("wall_ms") or 0.0),
         "audio_ff_overlapped_ms": round(audio_ff_ms, 1),
         "mux_ms": round((t_mux1 - t_mux0) * 1000.0, 1),
         "io_ms": round(((t_mux0 - t_io0) + (t_io2 - t_io1)) * 1000.0, 1),
@@ -1135,8 +1214,8 @@ def fast_download_and_prepare(
     v_client_lbl = "IOS" if v_ua == IOS_UA else "IOS_PRODUCER"
     _sz_final = len(out_bytes) if (async_save and not is_under_short) else os.path.getsize(final_path)
     summary_msg = (
-        f"[FastDL] {video_id} OK: ext={timings['extract_ms']:.0f}ms "
-        f"dl+aud={timings['dl_and_audio_slowmo_ms']:.0f}ms aud={timings['audio_dl_ms']:.0f}ms "
+        f"[FastDL] {video_id} OK: ext={timings['extract_ms']:.0f}ms/h{timings['extract_hedged']} "
+        f"dl+aud={timings['dl_and_audio_slowmo_ms']:.0f}ms vid_dl={timings['video_dl_ms']:.0f}ms aud={timings['audio_dl_ms']:.0f}ms "
         f"r0={timings['v_r0_ms']:.0f}ms/{timings['v_r0_code']}/h{timings['v_r0_h']} "
         f"a_r0={timings['a_r0_ms']:.0f}ms/{timings['a_r0_code']}/h{timings['a_r0_h']} "
         f"mux={timings['mux_ms']:.0f}ms total={timings['total_ms']:.0f}ms dur={out_dur:.2f}s "

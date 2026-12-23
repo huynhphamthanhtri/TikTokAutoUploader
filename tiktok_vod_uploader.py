@@ -419,27 +419,9 @@ def prefetch_vod_apply(
             _spawn_cdn_preconnect(uploader, known_host)
         auth_data, _ = uploader.get_or_refresh_upload_auth(force_refresh=force_refresh_auth)
 
-        # Dual-ticket parallel ApplyUploadInner: xin 2 vé độc lập đồng thời (~340ms) để sẵn sàng hedged 1-Shot Step 3+4
-        can_dual_ticket = (
-            not prime_bandwidth
-            and not hasattr(TikTokVodUploader.step2_apply_upload, "assert_called")
-            and not isinstance(getattr(TikTokVodUploader.step2_apply_upload, "side_effect", None), (list, tuple))
-            and not hasattr(uploader.proxy_session.get, "assert_called")
-        )
+        # 1-Shot đơn vé (v1.5.24+ đã bỏ hedge vé phụ): chỉ xin 1 vé ApplyUploadInner để giảm nửa request nền.
+        apply_data = uploader.step2_apply_upload(auth_data)
         backup_apply_data: Optional[Dict[str, Any]] = None
-        if can_dual_ticket:
-            from concurrent.futures import ThreadPoolExecutor
-
-            with ThreadPoolExecutor(max_workers=2) as tex:
-                f_a = tex.submit(uploader.step2_apply_upload, auth_data)
-                f_b = tex.submit(uploader.step2_apply_upload, auth_data)
-                apply_data = f_a.result()
-                try:
-                    backup_apply_data = f_b.result()
-                except Exception:
-                    backup_apply_data = None
-        else:
-            apply_data = uploader.step2_apply_upload(auth_data)
         upload_host = str(apply_data.get("upload_host") or "").strip()
 
         def _host_prime_key(h: str) -> str:
@@ -1432,10 +1414,8 @@ class TikTokVodUploader:
         auth_data, from_cache = self.get_or_refresh_upload_auth(force_refresh=False)
         timings["sts_cache_hit"] = bool(from_cache)
         timings["step1_ms"] = round((time.perf_counter() - t_s10) * 1000.0, 1)
-        backup_ticket: Optional[Dict[str, Any]] = None
         if tickets:
             used_prefetch = True
-            # Ưu tiên vé có host EWMA thấp nhất lên trước
             if len(tickets) > 1:
                 with _PREFETCH_APPLY_LOCK:
                     tickets = sorted(
@@ -1443,13 +1423,12 @@ class TikTokVodUploader:
                         key=lambda t: _HOST_EWMA_MS.get((px_key, str(t.get("upload_host") or "")), 1e9),
                     )
             apply_data = tickets[0]
-            backup_ticket = tickets[1] if len(tickets) > 1 else None
             timings["prefetch_hit"] = True
-            timings["backup_ticket"] = backup_ticket is not None
+            timings["backup_ticket"] = False
             timings["step2_ms"] = 0.0
             self._log(
                 f"Bước 2/4 (API): Dùng phiên VOD đã khởi tạo sẵn "
-                f"(Vid: {apply_data.get('vid', '')}{', có vé dự phòng' if backup_ticket else ''})"
+                f"(Vid: {apply_data.get('vid', '')})"
             )
         else:
             used_prefetch = False
