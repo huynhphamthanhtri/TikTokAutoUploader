@@ -1958,6 +1958,54 @@ def test_v1522_player_prewarm_r0_telemetry_and_one_time_poll_migration(tmp_path,
     assert yt_core.get_config()["predictive_polling"]["poll_interval_seconds"] == 1.0
 
 
+def test_v1523_r0_hedge_delay_035_rescues_slow_r0():
+    import threading
+    import time
+    from youtube_monitor import fast_youtube_dl as fdl
+
+    assert fdl.R0_HEDGE_DELAY_SECONDS == 0.35
+    payload = b"R" * 64 * 1024
+    calls = {"r0": 0}
+    lock = threading.Lock()
+
+    class FakeResp:
+        def __init__(self, status_code, content=b""):
+            self.status_code = status_code
+            self.content = content
+            self.headers = {}
+
+        def raise_for_status(self):
+            pass
+
+    class SlowFirstR0Sess:
+        def get(self, url, **_kw):
+            with lock:
+                calls["r0"] += 1
+                n = calls["r0"]
+            if n == 1:
+                time.sleep(1.5)  # simulates 638-894ms+ stalled r0
+            return FakeResp(200, content=payload)
+
+    st = {}
+    t0 = time.monotonic()
+    out = fdl._download_stream_worksteal_hedged(
+        SlowFirstR0Sess(),
+        "https://rr1.example.googlevideo.com/vp?id=1",
+        len(payload),
+        "UA",
+        block_size=64 * 1024,
+        max_workers=2,
+        timeout=5.0,
+        stats_out=st,
+    )
+    elapsed = time.monotonic() - t0
+    assert out == payload
+    assert calls["r0"] == 2
+    assert st["r0_hedged"] == 1
+    assert st["r0_code"] == 200
+    assert elapsed < 0.85, f"r0 hedge 0.35s should rescue well before 0.85s, took {elapsed:.2f}s"
+
+
 
 
 

@@ -72,6 +72,7 @@ WORKSTEAL_BLOCK_BYTES = 512 * 1024      # 512 KB work-stealing blocks
 WORKSTEAL_HEDGE_DELAY_SECONDS = 0.25    # Straggler hedge cho <=2 block cuối
 WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.85 # Chỉ cứu block giữa luồng thật sự treo (tránh bão hedge trên mạng ~4 MB/s)
 WORKSTEAL_MAX_HEDGED_BLOCKS = 3         # Trần 3 vé cứu/stream để tránh tự tranh băng thông trên cùng host GGC
+R0_HEDGE_DELAY_SECONDS = 0.35           # Cứu sớm r0 (467-894ms trên live) mà vẫn giữ an toàn pre-resolve 302
 
 
 def _max_hedged_blocks(total_blocks: int) -> int:
@@ -606,8 +607,8 @@ def _download_stream_worksteal_hedged(
             timeout=r0_timeout,
         )
 
-    # Tránh r0 (đặc biệt audio <1MB hoặc block 0) bị treo 7-8s khi 1 kết nối GGC stall
-    r0_hedge_delay = 1.0
+    # Tránh r0 (đặc biệt block 0 video 467-894ms hoặc audio 302) kéo dài toàn bộ luồng song song phía sau
+    r0_hedge_delay = R0_HEDGE_DELAY_SECONDS
     r0_hedged = 0
     t_r0_start = time.perf_counter()
     if hasattr(sess.get, "assert_called") or r0_timeout <= r0_hedge_delay:
