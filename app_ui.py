@@ -105,15 +105,16 @@ def classify_log_message(message: str) -> tuple[str, str | None]:
         base_tag = 'WARN'
 
     if any(x in msg_lower for x in (
-        'đang khởi động', 'đang dừng', 'đang đăng', 'đã gửi lệnh đăng', 'đã đăng',
-        'đang theo dõi', 'phát hiện video mới', 'proxy ok', 'đã đăng nhập',
+        'khởi động ok', 'đang dừng', 'đang đăng', 'đã gửi lệnh đăng', 'đã đăng video:',
+        'đã đăng', 'đang theo dõi', 'proxy ok', 'đã đăng nhập',
         'đã nạp', 'đã mở', 'sẵn sàng'
     )):
         important_tag = 'INFO'
 
     if any(x in msg_lower for x in (
         'không đăng', 'mất kết nối', 'ngắt phiên', 'driver lỗi', 'proxy sai',
-        'lỗi nghiêm trọng', 'exception init', 'lỗi khởi tạo', 'mismatch'
+        'lỗi nghiêm trọng', 'exception init', 'lỗi khởi tạo', 'mismatch',
+        'không thể khởi động', 'api check lỗi', 'lỗi batch start', 'timeout. dừng'
     )):
         important_tag = 'CRITICAL'
     elif base_tag in ('ERROR', 'WARN') and important_tag is None:

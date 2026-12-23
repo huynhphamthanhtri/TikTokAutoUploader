@@ -1367,7 +1367,7 @@ def fast_download_and_prepare(
         "a_r0_h": int(a_dl_stats.get("r0_hedged") or 0),
         "reprobe_fired": int(v_dl_stats.get("reprobe_fired") or 0),
         "reprobe_200": int(v_dl_stats.get("reprobe_200") or 0),
-        "ip_family": _LAST_YT_IP_FAMILY or "v4",
+        "ip_family": "auto" if getattr(sess, "is_h2", False) else (_LAST_YT_IP_FAMILY or "v4"),
         "proto": "h2" if getattr(sess, "is_h2", False) else "h1",
     }
     v_client_lbl = "IOS" if v_ua == IOS_UA else "IOS_PRODUCER"

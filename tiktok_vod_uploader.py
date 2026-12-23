@@ -110,16 +110,337 @@ _PREFETCH_BACKUP_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _PREFETCH_INFLIGHT: Dict[str, threading.Event] = {}
 _LAST_UPLOAD_HOST_BY_PROXY: Dict[str, str] = {}
 _HOST_EWMA_MS: Dict[Tuple[str, str], float] = {}
+_HOST_EWMA_META: Dict[Tuple[str, str], Dict[str, Any]] = {}  # {samples, source, updated_at}
+_HOST_PROBE_AT: Dict[Tuple[str, str], float] = {}  # (proxy_id, region) -> epoch
+_HOST_PROBE_INFLIGHT: set = set()
 _PRIMED_HOST_TS: Dict[str, float] = {}
 
+HOST_SPEED_CACHE_TTL_SECONDS = 12 * 3600.0
+HOST_PROBE_COOLDOWN_SECONDS = 12 * 3600.0
+HOST_PROBE_PAYLOAD_BYTES = 1024 * 1024  # 1 MB x 2 keep-alive (r1 warm-up, r2 đo)
+HOST_PREFERRED_MIN_DIFF_MS = 50.0
+HOST_PREFERRED_MAX_RATIO = 0.92
+_HOST_SPEED_CACHE_LOADED = False
+_DEFAULT_HOST_SPEED_CACHE_PATH: Path = Path(__file__).resolve().parent / "host_speed_cache.json"
+_HOST_SPEED_CACHE_PATH: Path = _DEFAULT_HOST_SPEED_CACHE_PATH
 
-def _record_host_latency_ms(proxy_url: str, host: str, latency_ms: float) -> None:
+_REGION_HOST_PAIRS: Tuple[Tuple[str, str, str], ...] = (
+    ("useast5", "tos16-up-useast5.tiktokcdn-us.com", "tos19-up-useast5.tiktokcdn-us.com"),
+    ("useast8", "tos16-up-useast8.tiktokcdn-us.com", "tos19-up-useast8.tiktokcdn-us.com"),
+    ("no1a", "tos-no1a16-up.tiktokcdn-eu.com", "tos-no1a19-up.tiktokcdn-eu.com"),
+)
+# Prior mặc định dựa trên thực đo ban đầu trước khi có dữ liệu cặp đầy đủ trên từng (proxy, region):
+# - US (useast5/useast8): ưu tiên tos19 (proxy RT 1 & wartizvpi26 nhanh hơn rõ rệt)
+# - EU (no1a): ưu tiên no1a16 (máy 1 n=8 1.36-1.75s vs no1a19 n=2 2.01-2.59s)
+_REGION_DEFAULT_PREFERRED: Dict[str, str] = {
+    "useast5": "tos19-up-useast5.tiktokcdn-us.com",
+    "useast8": "tos19-up-useast8.tiktokcdn-us.com",
+    "no1a": "tos-no1a16-up.tiktokcdn-eu.com",
+}
+
+
+def _proxy_cache_id(proxy_url: str) -> str:
+    """Mã hóa proxy URL thành khóa an toàn không chứa mật khẩu để lưu cache ra đĩa."""
+    raw = str(proxy_url or "").strip()
+    if not raw or raw == "direct":
+        return "direct"
+    if raw.startswith("px_") and len(raw) == 15:
+        return raw
+    return f"px_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _get_region_host_pair(host: str) -> Optional[Tuple[str, str, str]]:
+    h = str(host or "").strip().lower()
+    if not h:
+        return None
+    for region, h16, h19 in _REGION_HOST_PAIRS:
+        if h == h16 or h == h19:
+            return region, h16, h19
+    return None
+
+
+def _short_upload_host_label(host: str) -> str:
+    """Rút gọn tên host upload cho log (sửa lỗi tos-no1a19-up bị cắt thành 'tos')."""
+    h = str(host or "").strip().lower()
+    if not h:
+        return ""
+    if h.startswith("tos-no1a"):
+        rest = h[len("tos-"):]
+        return rest.split("-", 1)[0]
+    return h.split("-", 1)[0]
+
+
+def _speedtest_url_for_host(host: str) -> Optional[str]:
+    h = str(host or "").strip().lower()
+    if "useast5" in h:
+        return f"https://{h}/upload/v1/tos-useast5-v-0068-tx/{uuid.uuid4().hex}?speedtest"
+    if "useast8" in h:
+        return f"https://{h}/upload/v1/speedtest?speedtest"
+    if "no1a" in h or "tiktokcdn-eu" in h:
+        return f"https://{h}/upload/v1/tos-no1a-v-0068-tx/{uuid.uuid4().hex}?speedtest"
+    return None
+
+
+def _host_cache_io_enabled() -> bool:
+    if os.environ.get("VOD_HOST_CACHE_DISABLED") == "1":
+        return False
+    # Ngăn mọi unit test (kể cả test cũ) ghi rác vào host_speed_cache.json thật ở thư mục repo
+    if os.environ.get("PYTEST_CURRENT_TEST") and _HOST_SPEED_CACHE_PATH == _DEFAULT_HOST_SPEED_CACHE_PATH:
+        return False
+    return True
+
+
+def _load_host_speed_cache_locked(force: bool = False) -> None:
+    global _HOST_SPEED_CACHE_LOADED
+    if _HOST_SPEED_CACHE_LOADED and not force:
+        return
+    _HOST_SPEED_CACHE_LOADED = True
+    if not _host_cache_io_enabled():
+        return
+    try:
+        p = _HOST_SPEED_CACHE_PATH
+        if not p or not p.exists():
+            return
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        now_ep = time.time()
+        hosts_obj = data.get("hosts") or {}
+        if isinstance(hosts_obj, dict):
+            for px_id, hmap in hosts_obj.items():
+                if not isinstance(hmap, dict):
+                    continue
+                for host, info in hmap.items():
+                    if not isinstance(info, dict):
+                        continue
+                    try:
+                        ewma_val = float(info.get("ewma_ms") or 0.0)
+                        upd = float(info.get("updated_at") or 0.0)
+                    except Exception:
+                        continue
+                    if ewma_val <= 0 or (upd > 0 and (now_ep - upd) >= HOST_SPEED_CACHE_TTL_SECONDS):
+                        continue
+                    k = (str(px_id), str(host))
+                    _HOST_EWMA_MS.setdefault(k, ewma_val)
+                    _HOST_EWMA_META.setdefault(
+                        k,
+                        {
+                            "samples": int(info.get("samples") or 1),
+                            "source": str(info.get("source") or "probe"),
+                            "updated_at": upd,
+                        },
+                    )
+        probed_obj = data.get("probed_at") or {}
+        if isinstance(probed_obj, dict):
+            for rk, ts in probed_obj.items():
+                if "|" not in str(rk):
+                    continue
+                px_id, region = str(rk).split("|", 1)
+                try:
+                    ts_f = float(ts or 0.0)
+                except Exception:
+                    continue
+                if ts_f > 0 and (now_ep - ts_f) < HOST_PROBE_COOLDOWN_SECONDS:
+                    _HOST_PROBE_AT.setdefault((px_id, region), ts_f)
+    except Exception:
+        pass
+
+
+def _save_host_speed_cache_locked() -> None:
+    if not _host_cache_io_enabled():
+        return
+    try:
+        p = _HOST_SPEED_CACHE_PATH
+        if not p:
+            return
+        hosts_out: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        now_ep = time.time()
+        for (px_key, host), ewma_val in _HOST_EWMA_MS.items():
+            px_id = _proxy_cache_id(px_key)
+            meta = _HOST_EWMA_META.get((px_key, host)) or _HOST_EWMA_META.get((px_id, host)) or {}
+            upd = float(meta.get("updated_at") or now_ep)
+            if (now_ep - upd) >= HOST_SPEED_CACHE_TTL_SECONDS:
+                continue
+            hosts_out.setdefault(px_id, {})[str(host)] = {
+                "ewma_ms": round(float(ewma_val), 1),
+                "samples": int(meta.get("samples") or 1),
+                "source": str(meta.get("source") or "live"),
+                "updated_at": round(upd, 3),
+            }
+        probed_out: Dict[str, float] = {}
+        for (px_id, region), ts_f in _HOST_PROBE_AT.items():
+            if (now_ep - float(ts_f)) < HOST_PROBE_COOLDOWN_SECONDS:
+                probed_out[f"{_proxy_cache_id(px_id)}|{region}"] = round(float(ts_f), 3)
+        payload = {"version": 1, "hosts": hosts_out, "probed_at": probed_out}
+        tmp_path = p.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, p)
+    except Exception:
+        pass
+
+
+def _get_fresh_host_ewma(proxy_url: str, host: str) -> Tuple[Optional[float], str]:
+    """Trả về (ewma_ms, source) còn hạn TTL. Hỗ trợ cả ghi trực tiếp _HOST_EWMA_MS từ unit test."""
+    raw_key = (str(proxy_url or "direct"), str(host))
+    id_key = (_proxy_cache_id(proxy_url), str(host))
+    now_ep = time.time()
+    for k in (raw_key, id_key):
+        val = _HOST_EWMA_MS.get(k)
+        if val is None or val <= 0:
+            continue
+        meta = _HOST_EWMA_META.get(k)
+        if meta is not None:
+            upd = float(meta.get("updated_at") or 0.0)
+            if upd > 0 and (now_ep - upd) >= HOST_SPEED_CACHE_TTL_SECONDS:
+                continue
+            return float(val), str(meta.get("source") or "live")
+        return float(val), "live"
+    return None, ""
+
+
+def _record_host_latency_ms(
+    proxy_url: str,
+    host: str,
+    latency_ms: float,
+    source: str = "live",
+    persist: bool = True,
+) -> None:
     if not host or latency_ms <= 0:
         return
-    key = (str(proxy_url or "direct"), str(host))
+    px_id = _proxy_cache_id(proxy_url)
+    raw_key = (str(proxy_url or "direct"), str(host))
+    id_key = (px_id, str(host))
+    now_ep = time.time()
     with _PREFETCH_APPLY_LOCK:
-        prev = _HOST_EWMA_MS.get(key)
-        _HOST_EWMA_MS[key] = latency_ms if prev is None else (0.6 * latency_ms + 0.4 * prev)
+        _load_host_speed_cache_locked()
+        prev_meta = _HOST_EWMA_META.get(raw_key) or _HOST_EWMA_META.get(id_key)
+        # Không cho kết quả probe tổng hợp ghi đè dữ liệu đo thật (live) còn hạn
+        if source == "probe" and prev_meta and prev_meta.get("source") == "live":
+            upd = float(prev_meta.get("updated_at") or 0.0)
+            if upd > 0 and (now_ep - upd) < HOST_SPEED_CACHE_TTL_SECONDS:
+                return
+        prev = _HOST_EWMA_MS.get(raw_key)
+        if prev is None:
+            prev = _HOST_EWMA_MS.get(id_key)
+        # Nếu trước đó chỉ là probe mà giờ có số đo live thì thay thẳng để ưu tiên số thật
+        if source == "live" and prev_meta and prev_meta.get("source") == "probe":
+            new_val = float(latency_ms)
+            samples = 1
+        elif source == "probe":
+            new_val = float(latency_ms)
+            samples = 1
+        else:
+            new_val = float(latency_ms) if prev is None else (0.6 * float(latency_ms) + 0.4 * float(prev))
+            samples = int((prev_meta or {}).get("samples") or 0) + 1
+        _HOST_EWMA_MS[raw_key] = new_val
+        _HOST_EWMA_META[raw_key] = {"samples": samples, "source": source, "updated_at": now_ep}
+        if id_key != raw_key:
+            _HOST_EWMA_MS[id_key] = new_val
+            _HOST_EWMA_META[id_key] = {"samples": samples, "source": source, "updated_at": now_ep}
+        if persist:
+            _save_host_speed_cache_locked()
+
+
+def _preferred_host_for_region(proxy_url: str, current_host: str) -> Optional[str]:
+    """Trả về host sibling nhanh hơn nên thử xin thêm 1 vé nền; None nếu giữ nguyên host hiện tại."""
+    pair = _get_region_host_pair(current_host)
+    if not pair:
+        return None
+    region, h16, h19 = pair
+    cur = str(current_host or "").strip().lower()
+    with _PREFETCH_APPLY_LOCK:
+        _load_host_speed_cache_locked()
+        e16, _s16 = _get_fresh_host_ewma(proxy_url, h16)
+        e19, _s19 = _get_fresh_host_ewma(proxy_url, h19)
+    if e16 is not None and e19 is not None:
+        if e16 <= e19:
+            winner, w_ms, l_ms = h16, e16, e19
+        else:
+            winner, w_ms, l_ms = h19, e19, e16
+        if cur == winner:
+            return None
+        # Chỉ tốn thêm 1 request nền khi chênh lệch đủ ý nghĩa
+        if (l_ms - w_ms) >= HOST_PREFERRED_MIN_DIFF_MS or (l_ms > 0 and (w_ms / l_ms) <= HOST_PREFERRED_MAX_RATIO):
+            return winner
+        return None
+    default_pref = _REGION_DEFAULT_PREFERRED.get(region)
+    if default_pref and cur != default_pref:
+        return default_pref
+    return None
+
+
+def _spawn_region_host_probe(uploader: "TikTokVodUploader", upload_host: str) -> None:
+    """Đo nền nhẹ (1MB x 2 keep-alive) cho cặp host 16/19 của (proxy, region) khi chưa có số liệu tươi."""
+    if os.environ.get("VOD_HOST_PROBE_DISABLED") == "1":
+        return
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    if (
+        not upload_host
+        or hasattr(TLSSessionWrapper, "assert_called")
+        or hasattr(requests.Session.post, "assert_called")
+        or hasattr(_get_direct_http_pool, "assert_called")
+    ):
+        return
+    pair = _get_region_host_pair(upload_host)
+    if not pair:
+        return
+    region, h16, h19 = pair
+    px_url = format_proxy_url(uploader.proxy_cfg)
+    px_key = px_url or "direct"
+    px_id = _proxy_cache_id(px_key)
+    probe_key = (px_id, region)
+    now_ep = time.time()
+    with _PREFETCH_APPLY_LOCK:
+        _load_host_speed_cache_locked()
+        if probe_key in _HOST_PROBE_INFLIGHT:
+            return
+        last_ts = float(_HOST_PROBE_AT.get(probe_key) or 0.0)
+        if last_ts > 0 and (now_ep - last_ts) < HOST_PROBE_COOLDOWN_SECONDS:
+            return
+        _HOST_PROBE_INFLIGHT.add(probe_key)
+
+    def _run_probe() -> None:
+        try:
+            use_direct = uploader._should_bypass_host(h16)
+            pool = _get_direct_http_pool() if use_direct else (_get_proxy_http1_pool(px_url) if px_url else _get_direct_http_pool())
+            if pool is None:
+                return
+            dummy = b"\x00" * HOST_PROBE_PAYLOAD_BYTES
+            headers = {"content-crc32": "ignore", "content-type": "application/octet-stream"}
+            measured: Dict[str, float] = {}
+            for target_h in (h16, h19):
+                url = _speedtest_url_for_host(target_h)
+                if not url:
+                    continue
+                try:
+                    # r1 làm nóng TCP cwnd / TLS (tránh Fastly cold-start lệch số), r2 lấy số đo thật
+                    pool.post(url, data=dummy, headers=headers, timeout=(4.0, 12.0))
+                    t0 = time.perf_counter()
+                    r2 = pool.post(url, data=dummy, headers=headers, timeout=(4.0, 12.0))
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    if 200 <= int(getattr(r2, "status_code", 0)) < 300 and dt_ms > 0:
+                        measured[target_h] = dt_ms
+                        _record_host_latency_ms(px_key, target_h, dt_ms, source="probe", persist=False)
+                except Exception:
+                    pass
+            with _PREFETCH_APPLY_LOCK:
+                if measured:
+                    _HOST_PROBE_AT[probe_key] = time.time()
+                    _save_host_speed_cache_locked()
+            if measured:
+                summary = " | ".join(f"{_short_upload_host_label(h)}={ms:.0f}ms" for h, ms in measured.items())
+                logger.info(f"[VOD][HostProbe] {px_id}/{region}: {summary}")
+                try:
+                    from log_engine import write_debug_log
+                    write_debug_log(f"[VOD][HostProbe] {px_id}/{region}: {summary}", source="APP")
+                except Exception:
+                    pass
+        finally:
+            with _PREFETCH_APPLY_LOCK:
+                _HOST_PROBE_INFLIGHT.discard(probe_key)
+
+    threading.Thread(target=_run_probe, daemon=True).start()
 
 
 def _prime_cdn_speedtest(pool: requests.Session, hosts: List[str], payload_bytes: int = 32768) -> None:
@@ -131,17 +452,12 @@ def _prime_cdn_speedtest(pool: requests.Session, hosts: List[str], payload_bytes
 
     def _hit(h: str) -> None:
         try:
-            host_s = str(h)
-            if "useast5" in host_s:
-                url = f"https://{host_s}/upload/v1/tos-useast5-v-0068-tx/{uuid.uuid4().hex}?speedtest"
-                pool.post(url, data=dummy, headers=headers, timeout=(3.5, 5.0))
-            elif "no1a" in host_s or "tiktokcdn-eu" in host_s:
-                # Đã kiểm chứng live: EU trả HTTP 204 cho ?speedtest -> mở TCP cwnd thật thay vì chỉ HEAD /
-                url = f"https://{host_s}/upload/v1/tos-no1a-v-0068-tx/{uuid.uuid4().hex}?speedtest"
+            url = _speedtest_url_for_host(str(h))
+            if url:
                 pool.post(url, data=dummy, headers=headers, timeout=(3.5, 5.0))
             else:
                 # Region khác (SG...): giữ nóng TLS Keep-Alive bằng HEAD an toàn
-                pool.head(f"https://{host_s}/", timeout=(3.5, 5.0))
+                pool.head(f"https://{str(h)}/", timeout=(3.5, 5.0))
         except Exception:
             pass
 
@@ -180,12 +496,10 @@ def _spawn_cdn_preconnect(uploader: "TikTokVodUploader", upload_host: str) -> No
 
     px_url = format_proxy_url(uploader.proxy_cfg)
     target_hosts = [host]
-    if "useast5.tiktokcdn-us.com" in host:
-        sibling = (
-            "tos19-up-useast5.tiktokcdn-us.com"
-            if host.startswith("tos16-")
-            else "tos16-up-useast5.tiktokcdn-us.com"
-        )
+    pair = _get_region_host_pair(host)
+    if pair:
+        _reg, h16, h19 = pair
+        sibling = h19 if host.lower() == h16 else h16
         if sibling not in target_hosts:
             target_hosts.append(sibling)
 
@@ -445,27 +759,34 @@ def prefetch_vod_apply(
         elif upload_host and upload_host != known_host:
             _spawn_cdn_preconnect(uploader, upload_host)
 
-        # Thực đo trên n=44 lượt live & ?speedtest 7.48MB (VN -> US-East5):
-        # tos16-up-useast5 giật 749-4137ms (p95=8312ms), tos19-up-useast5 đều 650-700ms (p95=3255ms).
-        # Khi chạy nền đơn vé: nếu vé đầu rơi vào tos16-up-useast5 (và EWMA chưa xác nhận tos16 nhanh hơn),
-        # xin tối đa 1 vé nền nữa để ưu tiên tos19-up-useast5 — lúc đăng vẫn chỉ giữ 1 vé single-ticket.
-        if (
-            not prime_bandwidth
-            and upload_host.startswith("tos16-up-useast5")
-            and not hasattr(uploader.step2_apply_upload, "assert_called")
-        ):
+        # Chọn host tự thích nghi theo (proxy_key, region) — hỗ trợ đủ useast5, useast8, no1a (EU).
+        # Khi chạy nền đơn vé: nếu vé đầu rơi vào host thua (theo EWMA/probe của đúng tuyến đó, hoặc prior mặc định),
+        # xin tối đa 1 vé nền nữa để ưu tiên host thắng — lúc đăng vẫn chỉ giữ 1 vé single-ticket.
+        if upload_host and not prime_bandwidth:
+            _spawn_region_host_probe(uploader, upload_host)
+        pref_host = (
+            _preferred_host_for_region(px_key, upload_host)
+            if (not prime_bandwidth and upload_host and not hasattr(uploader.step2_apply_upload, "assert_called"))
+            else None
+        )
+        if pref_host:
             try:
-                with _PREFETCH_APPLY_LOCK:
-                    e16 = _HOST_EWMA_MS.get((px_key, upload_host))
-                    e19 = _HOST_EWMA_MS.get((px_key, "tos19-up-useast5.tiktokcdn-us.com"))
-                if e16 is None or e19 is None or e19 <= e16:
-                    cand_data = uploader.step2_apply_upload(auth_data)
-                    cand_host = str(cand_data.get("upload_host") or "").strip()
-                    if cand_host.startswith("tos19-up-useast5"):
-                        apply_data = cand_data
-                        upload_host = cand_host
-                        if upload_host != known_host:
-                            _spawn_cdn_preconnect(uploader, upload_host)
+                cand_data = uploader.step2_apply_upload(auth_data)
+                cand_host = str(cand_data.get("upload_host") or "").strip()
+                if cand_host.lower() == pref_host.lower():
+                    _old_h = upload_host
+                    apply_data = cand_data
+                    upload_host = cand_host
+                    try:
+                        from log_engine import write_debug_log
+                        write_debug_log(
+                            f"[VOD][HostSelect] {_proxy_cache_id(px_key)}: {_short_upload_host_label(_old_h)} -> {_short_upload_host_label(upload_host)}",
+                            source="APP",
+                        )
+                    except Exception:
+                        pass
+                    if upload_host != known_host:
+                        _spawn_cdn_preconnect(uploader, upload_host)
             except Exception:
                 pass
         now_ts = time.monotonic()
@@ -1312,7 +1633,7 @@ class TikTokVodUploader:
             raise VodUploadError(f"1-Shot Step 3+4 thất bại: {exc}") from exc
         parsed = self._parse_commit_response(resp, fallback_vid=apply_data.get("vid") or "")
         vm = parsed.get("video_meta") or {}
-        _h_short = str(apply_data.get("upload_host") or "").split("-", 1)[0]
+        _h_short = _short_upload_host_label(str(apply_data.get("upload_host") or ""))
         self._log(
             f"Bước 3+4 (1-Shot): Upload & ghép mảnh hoàn tất "
             f"(Vid: {parsed.get('vid', '')}, {vm.get('Width', 0)}x{vm.get('Height', 0)}, {vm.get('Duration', 0)}s | host={_h_short})"

@@ -460,6 +460,10 @@ _UI_SUPPRESSED_PATTERNS = (
     "phục hồi ",
     "đã tiếp nhận ",
     "bỏ qua ",
+    "phát hiện video mới:",
+    "đang khởi động...",
+    "bắt đầu khởi động ",
+    "hoàn tất khởi động batch",
     "hết video mới trong hàng chờ",
     "có video mới, đang mở profile",
 )
@@ -467,8 +471,13 @@ _UI_SUPPRESSED_PATTERNS = (
 # High-value concise user-facing prefixes/phrases that must ALWAYS show in UI,
 # even if a suppressed substring appears incidentally inside the title/message.
 _UI_ALLOW_OVERRIDE_PATTERNS = (
-    "phát hiện video mới:",
+    "đã đăng video:",
     "đã đăng:",
+    "khởi động ok",
+    "không thể khởi động",
+    "api check lỗi",
+    "lỗi batch start",
+    "timeout. dừng",
     "đăng lỗi:",
     "chưa xác nhận đăng:",
     "tải lỗi:",
@@ -486,7 +495,6 @@ _UI_ALLOW_OVERRIDE_PATTERNS = (
     "license ok",
     "youtube monitor đã start",
     "youtube monitor đã stop",
-    "hoàn tất khởi động batch",
     "lỗi mở browser",
     "lỗi khởi tạo",
     "driver lỗi",
@@ -563,9 +571,9 @@ def format_publish_to_live_summary(
     finished_epoch: Optional[float] = None,
     enqueued_epoch: Optional[float] = None,
 ) -> str:
-    """Format option-B timing summary for the concise UI 'Đã đăng:' line.
+    """Format timing summary for the concise UI 'Đã đăng video:' line.
 
-    Example: 'Tổng từ publish YT: 8.2s (phát hiện→đăng: 4.9s)'
+    Example: 'Tổng 8.2 giây (xử lý: 4.9 giây)'
     Falls back gracefully when published_iso or detected_iso is unavailable.
     """
     end_ts = float(finished_epoch) if finished_epoch is not None else time.time()
@@ -576,11 +584,11 @@ def format_publish_to_live_summary(
     det_s = (end_ts - det_ts) if (det_ts is not None and 0.0 <= (end_ts - det_ts) <= 7 * 86400) else None
 
     if pub_s is not None and det_s is not None:
-        return f"Tổng từ publish YT: {pub_s:.1f}s (phát hiện→đăng: {det_s:.1f}s)"
+        return f"Tổng {pub_s:.1f} giây (xử lý: {det_s:.1f} giây)"
     if pub_s is not None:
-        return f"Tổng từ publish YT: {pub_s:.1f}s"
+        return f"Tổng {pub_s:.1f} giây"
     if det_s is not None:
-        return f"phát hiện→đăng: {det_s:.1f}s"
+        return f"xử lý: {det_s:.1f} giây"
     if enqueued_epoch is not None and 0.0 <= (end_ts - float(enqueued_epoch)) <= 86400:
-        return f"Tổng xử lý: {end_ts - float(enqueued_epoch):.1f}s"
+        return f"xử lý: {end_ts - float(enqueued_epoch):.1f} giây"
     return ""

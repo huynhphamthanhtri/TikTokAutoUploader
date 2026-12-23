@@ -1,3 +1,8 @@
+# Phiên bản 1.5.29
+
+## Cải thiện
+- Tối ưu ổn định, tốc độ đăng API và rút gọn nhật ký hiển thị.
+
 # Phiên bản 1.5.28
 
 ## Cải thiện

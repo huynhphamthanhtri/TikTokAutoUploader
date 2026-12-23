@@ -139,6 +139,10 @@ class TestConciseUiAndDebugLog(unittest.TestCase):
             "[PREFETCH] warm",
             "[RT 1] Hết video mới trong hàng chờ, đã đóng trình duyệt để tiết kiệm tài nguyên.",
             "[RT 1] Có video mới, đang mở profile để đăng.",
+            "[RT 1] Đang khởi động...",
+            "[RT 1] Phát hiện video mới: Test Video",
+            "Bắt đầu khởi động 1 hồ sơ (Đã chọn)...",
+            "Hoàn tất khởi động batch (Đã chọn): Đã start 1, Đã chạy sẵn 0, bỏ qua 0.",
         ]
         for msg in hidden_samples:
             self.assertFalse(should_show_in_ui(msg), f"Expected hidden in UI: {msg}")
@@ -147,8 +151,9 @@ class TestConciseUiAndDebugLog(unittest.TestCase):
         visible_samples = [
             "License OK. Hệ thống sẵn sàng.",
             "[YouTube] YouTube Monitor đã start (WebSub qua cloudflare + polling).",
-            "[RT 1] Phát hiện video mới: Test Video",
-            "[RT 1] Đã đăng: Test Video | Tổng từ publish YT: 8.2s (phát hiện→đăng: 4.9s) | https://www.tiktok.com/video/123",
+            "[RT 1] Khởi động OK (0.5s).",
+            "[RT 1] Không thể khởi động: cookie hết hạn.",
+            "[RT 1] Đã đăng video: https://www.youtube.com/watch?v=abc123 | Tổng 8.2 giây (xử lý: 4.9 giây)",
             "[RT 1] Đăng lỗi: Test Video — lỗi kết nối proxy",
             "[RT 1] Chưa xác nhận đăng: Test Video — chưa xác nhận được kết quả từ TikTok",
             "[RT 1] Bỏ qua: abc.mp4 (đã xử lý trước đó)",
@@ -196,19 +201,19 @@ class TestConciseUiAndDebugLog(unittest.TestCase):
 
         self.assertEqual(
             format_publish_to_live_summary(pub_iso, det_iso, finished_epoch=finished),
-            "Tổng từ publish YT: 8.2s (phát hiện→đăng: 4.9s)",
+            "Tổng 8.2 giây (xử lý: 4.9 giây)",
         )
         self.assertEqual(
             format_publish_to_live_summary(pub_iso, "", finished_epoch=finished),
-            "Tổng từ publish YT: 8.2s",
+            "Tổng 8.2 giây",
         )
         self.assertEqual(
             format_publish_to_live_summary("", det_iso, finished_epoch=finished),
-            "phát hiện→đăng: 4.9s",
+            "xử lý: 4.9 giây",
         )
         self.assertEqual(
             format_publish_to_live_summary("", "", finished_epoch=finished, enqueued_epoch=finished - 2.4),
-            "Tổng xử lý: 2.4s",
+            "xử lý: 2.4 giây",
         )
         self.assertEqual(format_publish_to_live_summary("", "", finished_epoch=finished), "")
 
@@ -231,12 +236,12 @@ class TestConciseUiAndDebugLog(unittest.TestCase):
                 with patch("log_engine.get_log_engine", return_value=fake_engine), \
                      patch.dict(main.LOG_RING_BUFFER, {"important": [], "failed": [], "detail": []}, clear=True):
                     main.update_status("[RT 1] Bước 2/4 (API): Khởi tạo phiên tải lên VOD (Ký SigV4)...")
-                    main.update_status("[RT 1] Đã đăng: demo.mp4 | Tổng từ publish YT: 8.2s (phát hiện→đăng: 4.9s) | https://www.tiktok.com/video/1")
+                    main.update_status("[RT 1] Đã đăng video: https://www.youtube.com/watch?v=demo1 | Tổng 8.2 giây (xử lý: 4.9 giây)")
                     yt_core.log("[WebSub] POST verified bytes=412")
                     yt_core.log("[API_HOT_POLL] Bỏ qua: vid123 (profile 'RT 1' không nhận video: profile_not_running)")
 
                 self.assertEqual(fake_engine.post_log.call_count, 1)
-                self.assertIn("Đã đăng: demo.mp4", fake_engine.post_log.call_args[0][0])
+                self.assertIn("Đã đăng video: https://www.youtube.com/watch?v=demo1", fake_engine.post_log.call_args[0][0])
 
                 yt_ui_lines = yt_core.get_logs(20)
                 self.assertEqual(len(yt_ui_lines), 1)
@@ -245,7 +250,7 @@ class TestConciseUiAndDebugLog(unittest.TestCase):
                 raw = log_path.read_text(encoding="utf-8")
                 self.assertIn("Bước 2/4 (API): Khởi tạo phiên tải lên VOD", raw)
                 self.assertIn("[WebSub] POST verified bytes=412", raw)
-                self.assertIn("Đã đăng: demo.mp4", raw)
+                self.assertIn("Đã đăng video: https://www.youtube.com/watch?v=demo1", raw)
                 self.assertIn("Bỏ qua: vid123", raw)
             finally:
                 reset_debug_file_logger()
@@ -296,6 +301,7 @@ class TestConciseUiAndDebugLog(unittest.TestCase):
                     published_iso=pub_iso,
                     detected_iso=det_iso,
                     title="My Short Title",
+                    youtube_video_id="ytXYZ123",
                     source="FAST_PATH",
                 )
 
@@ -330,10 +336,10 @@ class TestConciseUiAndDebugLog(unittest.TestCase):
                 self.assertTrue(ok)
                 posted_msgs = [c[0][0] for c in fake_engine.post_log.call_args_list]
                 self.assertEqual(len(posted_msgs), 1, f"Expected 1 UI line on posted, got: {posted_msgs}")
-                self.assertIn("[RT 1] Đã đăng: My Short Title", posted_msgs[0])
-                self.assertIn("Tổng từ publish YT:", posted_msgs[0])
-                self.assertIn("(phát hiện→đăng:", posted_msgs[0])
-                self.assertIn("https://www.tiktok.com/video/999", posted_msgs[0])
+                self.assertIn("[RT 1] Đã đăng video: https://www.youtube.com/watch?v=ytXYZ123", posted_msgs[0])
+                self.assertIn("Tổng ", posted_msgs[0])
+                self.assertIn(" giây (xử lý: ", posted_msgs[0])
+                self.assertNotIn("tiktok.com/video/999", posted_msgs[0])
                 # Source timing cleaned up after completion
                 self.assertEqual(main._UPLOAD_SOURCE_TIMINGS.get(main._upload_timing_key(str(vid_path))), None)
             finally:

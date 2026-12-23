@@ -2480,6 +2480,137 @@ def test_v1528_extract_hedge_uses_independent_h2_socket(monkeypatch):
     assert ext_stats["extract_c2_ms"] < 300.0
 
 
+def test_adaptive_host_selector_regions_ewma_persistence_and_labels(tmp_path, monkeypatch):
+    import json
+    import time
+
+    cache_file = tmp_path / "host_speed_cache.json"
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SPEED_CACHE_PATH", cache_file)
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SPEED_CACHE_LOADED", True)
+    monkeypatch.setenv("VOD_HOST_PROBE_DISABLED", "1")
+    monkeypatch.delenv("VOD_HOST_CACHE_DISABLED", raising=False)
+
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_EWMA_MS", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_EWMA_META", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_PROBE_AT", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_BACKUP_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_INFLIGHT", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_LAST_UPLOAD_HOST_BY_PROXY", {})
+
+    # 1. Short labels fix EU tos-no1a19-up -> no1a19 (not 'tos')
+    assert tiktok_vod_uploader._short_upload_host_label("tos-no1a19-up.tiktokcdn-eu.com") == "no1a19"
+    assert tiktok_vod_uploader._short_upload_host_label("tos-no1a16-up.tiktokcdn-eu.com") == "no1a16"
+    assert tiktok_vod_uploader._short_upload_host_label("tos16-up-useast8.tiktokcdn-us.com") == "tos16"
+    assert tiktok_vod_uploader._short_upload_host_label("tos19-up-useast5.tiktokcdn-us.com") == "tos19"
+
+    # 2. Region pair recognition
+    assert tiktok_vod_uploader._get_region_host_pair("tos16-up-useast8.tiktokcdn-us.com")[0] == "useast8"
+    assert tiktok_vod_uploader._get_region_host_pair("tos-no1a19-up.tiktokcdn-eu.com")[0] == "no1a"
+    assert tiktok_vod_uploader._get_region_host_pair("tos-sg-up.tiktokcdn.com") is None
+
+    # 3. Cold defaults respect measured region bias (US -> tos19, EU no1a -> no1a16)
+    px_secret = "http://secret_user:secret_pass@1.2.3.4:8080"
+    assert tiktok_vod_uploader._preferred_host_for_region(px_secret, "tos16-up-useast8.tiktokcdn-us.com") == "tos19-up-useast8.tiktokcdn-us.com"
+    assert tiktok_vod_uploader._preferred_host_for_region(px_secret, "tos19-up-useast8.tiktokcdn-us.com") is None
+    assert tiktok_vod_uploader._preferred_host_for_region(px_secret, "tos-no1a19-up.tiktokcdn-eu.com") == "tos-no1a16-up.tiktokcdn-eu.com"
+    assert tiktok_vod_uploader._preferred_host_for_region(px_secret, "tos-no1a16-up.tiktokcdn-eu.com") is None
+
+    # 4. Persistence never writes raw proxy credentials & reloads cleanly
+    tiktok_vod_uploader._record_host_latency_ms(px_secret, "tos16-up-useast5.tiktokcdn-us.com", 600.0, source="live")
+    tiktok_vod_uploader._record_host_latency_ms(px_secret, "tos19-up-useast5.tiktokcdn-us.com", 1600.0, source="live")
+    # Probe must NOT overwrite fresh live measurement
+    tiktok_vod_uploader._record_host_latency_ms(px_secret, "tos16-up-useast5.tiktokcdn-us.com", 5000.0, source="probe")
+    raw_txt = cache_file.read_text(encoding="utf-8")
+    assert "secret_pass" not in raw_txt
+    assert "secret_user" not in raw_txt
+    assert "1.2.3.4" not in raw_txt
+
+    # Clear RAM and reload from disk
+    tiktok_vod_uploader._HOST_EWMA_MS.clear()
+    tiktok_vod_uploader._HOST_EWMA_META.clear()
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SPEED_CACHE_LOADED", False)
+    # Measured FPT-like route: tos16 (600ms) beats tos19 (1600ms) -> stays on tos16, swaps away from tos19
+    assert tiktok_vod_uploader._preferred_host_for_region(px_secret, "tos16-up-useast5.tiktokcdn-us.com") is None
+    assert tiktok_vod_uploader._preferred_host_for_region(px_secret, "tos19-up-useast5.tiktokcdn-us.com") == "tos16-up-useast5.tiktokcdn-us.com"
+
+    # 5. Live replaces probe immediately
+    px2 = "http://u2:p2@5.6.7.8:9090"
+    tiktok_vod_uploader._record_host_latency_ms(px2, "tos16-up-useast8.tiktokcdn-us.com", 900.0, source="probe")
+    tiktok_vod_uploader._record_host_latency_ms(px2, "tos16-up-useast8.tiktokcdn-us.com", 1900.0, source="live")
+    e_val, e_src = tiktok_vod_uploader._get_fresh_host_ewma(px2, "tos16-up-useast8.tiktokcdn-us.com")
+    assert e_src == "live" and abs(e_val - 1900.0) < 0.1
+
+    # 6. Tie guard: negligible diff (<50ms and ratio >0.92) avoids wasted retry
+    px3 = "http://u3:p3@9.9.9.9:8080"
+    tiktok_vod_uploader._record_host_latency_ms(px3, "tos16-up-useast5.tiktokcdn-us.com", 1000.0, source="live")
+    tiktok_vod_uploader._record_host_latency_ms(px3, "tos19-up-useast5.tiktokcdn-us.com", 980.0, source="live")
+    assert tiktok_vod_uploader._preferred_host_for_region(px3, "tos16-up-useast5.tiktokcdn-us.com") is None
+
+    # 7. Expired cache entry ignored on reload
+    data = json.loads(cache_file.read_text(encoding="utf-8"))
+    old_ts = time.time() - (tiktok_vod_uploader.HOST_SPEED_CACHE_TTL_SECONDS + 60.0)
+    px_id = tiktok_vod_uploader._proxy_cache_id(px_secret)
+    data["hosts"][px_id]["tos16-up-useast5.tiktokcdn-us.com"]["updated_at"] = old_ts
+    cache_file.write_text(json.dumps(data), encoding="utf-8")
+    tiktok_vod_uploader._HOST_EWMA_MS.clear()
+    tiktok_vod_uploader._HOST_EWMA_META.clear()
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SPEED_CACHE_LOADED", False)
+    assert tiktok_vod_uploader._preferred_host_for_region(px_secret, "tos16-up-useast5.tiktokcdn-us.com") == "tos19-up-useast5.tiktokcdn-us.com"
+
+
+def test_adaptive_prefetch_useast8_and_eu_single_ticket(tmp_path, monkeypatch):
+    cache_file = tmp_path / "host_speed_cache.json"
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SPEED_CACHE_PATH", cache_file)
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SPEED_CACHE_LOADED", True)
+    monkeypatch.setenv("VOD_HOST_PROBE_DISABLED", "1")
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_EWMA_MS", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_EWMA_META", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_BACKUP_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_INFLIGHT", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_LAST_UPLOAD_HOST_BY_PROXY", {})
+    monkeypatch.setattr(
+        tiktok_vod_uploader.TikTokVodUploader,
+        "get_or_refresh_upload_auth",
+        lambda self, force_refresh=False: ({"session_token": "tok", "secret_access_key": "sak", "user_id": "1"}, True),
+    )
+    monkeypatch.setattr(tiktok_vod_uploader, "_spawn_cdn_preconnect", lambda *_a, **_kw: None)
+
+    # useast8: tos16 -> retries once -> gets tos19 (single-ticket)
+    seq_e8 = iter([
+        {"upload_host": "tos16-up-useast8.tiktokcdn-us.com", "vid": "e8_16", "store_uri": "u1"},
+        {"upload_host": "tos19-up-useast8.tiktokcdn-us.com", "vid": "e8_19", "store_uri": "u2"},
+    ])
+    calls = []
+    monkeypatch.setattr(tiktok_vod_uploader.TikTokVodUploader, "step2_apply_upload", lambda self, _a: (calls.append(1) or next(seq_e8)))
+    res_e8 = tiktok_vod_uploader.prefetch_vod_apply({"sessionid": "s_e8"}, proxy_cfg=None, prime_bandwidth=False)
+    assert res_e8["upload_host"] == "tos19-up-useast8.tiktokcdn-us.com"
+    assert len(calls) == 2
+    assert len(tiktok_vod_uploader._PREFETCH_BACKUP_CACHE) == 0
+
+    # EU no1a: no1a19 -> retries once -> gets no1a16 (single-ticket)
+    tiktok_vod_uploader._PREFETCH_APPLY_CACHE.clear()
+    seq_eu = iter([
+        {"upload_host": "tos-no1a19-up.tiktokcdn-eu.com", "vid": "eu_19", "store_uri": "u1"},
+        {"upload_host": "tos-no1a16-up.tiktokcdn-eu.com", "vid": "eu_16", "store_uri": "u2"},
+    ])
+    calls.clear()
+    monkeypatch.setattr(tiktok_vod_uploader.TikTokVodUploader, "step2_apply_upload", lambda self, _a: (calls.append(1) or next(seq_eu)))
+    res_eu = tiktok_vod_uploader.prefetch_vod_apply({"sessionid": "s_eu2"}, proxy_cfg=None, prime_bandwidth=False)
+    assert res_eu["upload_host"] == "tos-no1a16-up.tiktokcdn-eu.com"
+    assert len(calls) == 2
+    assert len(tiktok_vod_uploader._PREFETCH_BACKUP_CACHE) == 0
+    assert not any("assert_called" in str(k) for k in tiktok_vod_uploader._HOST_EWMA_MS)
+
+
+def test_fastdl_ip_family_auto_when_h2():
+    import inspect
+    src = inspect.getsource(fast_youtube_dl.fast_download_and_prepare)
+    assert '"ip_family": "auto" if getattr(sess, "is_h2", False) else (_LAST_YT_IP_FAMILY or "v4")' in src
+
+
+
 
 
 

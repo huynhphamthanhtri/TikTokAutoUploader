@@ -486,7 +486,7 @@ def _get_upload_source_timing(video_path):
     key = _upload_timing_key(video_path)
     with upload_benchmark_lock:
         info = dict(_UPLOAD_SOURCE_TIMINGS.get(key) or {})
-    if not info.get("published_iso") or not info.get("detected_iso"):
+    if not info.get("published_iso") or not info.get("detected_iso") or not info.get("youtube_video_id"):
         try:
             from youtube_monitor import core as _yt_core_ref
             fdl = _yt_core_ref.get_recent_fastdl_telemetry(video_path) or {}
@@ -496,9 +496,11 @@ def _get_upload_source_timing(video_path):
                 info["detected_iso"] = str(fdl.get("detected_iso")).strip()
             if not info.get("title") and fdl.get("title"):
                 info["title"] = str(fdl.get("title")).strip()
+            if not info.get("youtube_video_id") and (fdl.get("video_id") or fdl.get("youtube_video_id")):
+                info["youtube_video_id"] = str(fdl.get("video_id") or fdl.get("youtube_video_id")).strip()
         except Exception:
             pass
-    if not info.get("published_iso") or not info.get("detected_iso"):
+    if not info.get("published_iso") or not info.get("detected_iso") or not info.get("youtube_video_id"):
         try:
             dl_meta = lookup_download(video_path, allow_basename_fallback=False) or {}
             if not info.get("published_iso") and dl_meta.get("published_iso"):
@@ -507,6 +509,8 @@ def _get_upload_source_timing(video_path):
                 info["detected_iso"] = str(dl_meta.get("detected_iso")).strip()
             if not info.get("title") and dl_meta.get("title"):
                 info["title"] = str(dl_meta.get("title")).strip()
+            if not info.get("youtube_video_id") and (dl_meta.get("video_id") or dl_meta.get("youtube_video_id")):
+                info["youtube_video_id"] = str(dl_meta.get("video_id") or dl_meta.get("youtube_video_id")).strip()
         except Exception:
             pass
     return info
@@ -3821,16 +3825,18 @@ def upload_video(profile_name, video_path):
                             finished_epoch=time.time(),
                             enqueued_epoch=_src_timing.get("enqueued_epoch"),
                         )
-                        _video_url = str((result.details or {}).get('video_url') or '').strip()
-                        _display_title = shorten_filename(_src_timing.get("title") or file_name)
-                        _parts = [f"[{profile_name}] Đã đăng: {_display_title}"]
+                        _yt_vid = str(_src_timing.get("youtube_video_id") or "").strip()
+                        _source_ref = (
+                            f"https://www.youtube.com/watch?v={_yt_vid}"
+                            if _yt_vid
+                            else shorten_filename(_src_timing.get("title") or file_name)
+                        )
+                        _parts = [f"[{profile_name}] Đã đăng video: {_source_ref}"]
                         if _time_summary:
                             _parts.append(_time_summary)
-                        if _video_url:
-                            _parts.append(_video_url)
                         update_status(" | ".join(_parts))
                     except Exception:
-                        update_status(f"[{profile_name}] Đã đăng: {short_name}")
+                        update_status(f"[{profile_name}] Đã đăng video: {short_name}")
                     _advance_patchright_migration(
                         profiles[profile_name]['config'],
                         MigrationState.LOGIN_VERIFIED.value,
@@ -5697,7 +5703,7 @@ def _thread_sequential_start(targets, context_name):
                     summary['already'] += 1
                     continue
                 update_status(f"[{name}] Đang khởi động...")
-                start_profile(name)
+                start_profile(name, emit_start_ok_log=False)
                 summary['started'] += 1
 
                 start_t = time.time()
@@ -5707,7 +5713,7 @@ def _thread_sequential_start(targets, context_name):
                     time.sleep(0.5)
 
                 if _is_profile_ready_after_start(name):
-                    update_status(f"[{name}] OK ({time.time()-start_t:.1f}s).")
+                    update_status(f"[{name}] Khởi động OK ({time.time()-start_t:.1f}s).")
                     time.sleep(0.5)
                 elif not profiles[name]['running']: pass
                 else:
@@ -5844,7 +5850,7 @@ def stop_all_in_project():
 # =========================
 # Single Profile Actions
 # =========================
-def start_profile(name=None, skip_waiting_startup=True):
+def start_profile(name=None, skip_waiting_startup=True, emit_start_ok_log=True):
     if not _license_guard(): return
     if name is None:
         sel = tree.selection()
@@ -5974,6 +5980,8 @@ def start_profile(name=None, skip_waiting_startup=True):
 
                 _set_profile_ui(name, status='Đang chạy', browser=browser_desc, upload='Chờ video mới')
                 update_status(f"[{name}] {status_desc}")
+                if emit_start_ok_log:
+                    update_status(f"[{name}] Khởi động OK.")
                 if upload_mode in ('api', 'auto') and api_ok:
                     threading.Thread(
                         target=warmup_single_profile,
@@ -6013,6 +6021,8 @@ def start_profile(name=None, skip_waiting_startup=True):
                     return
                 _set_profile_ui(name, status='Đang chạy', browser='Sẵn sàng', upload='Chờ video')
                 update_status(f"[{name}] Browser đã mở sẵn, đang chờ video mới.")
+                if emit_start_ok_log:
+                    update_status(f"[{name}] Khởi động OK.")
                 threading.Thread(target=process_video_queue_thread, args=(name,), daemon=True).start()
             else:
                 _set_profile_ui(name, status='Lỗi', browser='Bị lỗi', last_error='Driver lỗi hoặc proxy sai')
