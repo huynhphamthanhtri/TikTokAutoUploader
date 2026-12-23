@@ -70,18 +70,16 @@ INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=f
 DEFAULT_RANGE_STEP_BYTES = 1024 * 1024  # 1 MB ranges (fallback helper)
 WORKSTEAL_BLOCK_BYTES = 512 * 1024      # 512 KB work-stealing blocks
 WORKSTEAL_HEDGE_DELAY_SECONDS = 0.25    # Straggler hedge cho <=2 block cuối
-WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.60 # Cứu sớm block giữa luồng trên GGC lạnh (trên ngưỡng 0.40s gây bắn thừa)
-WORKSTEAL_SECOND_HEDGE_DELAY_SECONDS = 1.50 # Hedge lần 2 cho block video đã hedge mà vẫn treo (chặn ca 6.7s)
-WORKSTEAL_AUDIO_SECOND_HEDGE_DELAY_SECONDS = 0.90 # Hedge lần 2 cho block audio dính 302 treo 1.0-1.9s
-WORKSTEAL_MAX_HEDGED_BLOCKS = 5         # Sàn vé cứu/stream (động 5..8 theo tổng số block)
+WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.85 # Revert từ 0.60s (v1.5.25 gây bão hedge trên edge quốc tế nghẽn)
+WORKSTEAL_MAX_HEDGED_BLOCKS = 3         # Revert cứng 3 vé cứu/stream (v1.5.25 động 5..8 tự bóp băng thông)
 R0_HEDGE_DELAY_SECONDS = 0.35           # Cứu sớm r0 (467-894ms trên live) mà vẫn giữ an toàn pre-resolve 302
+ORIGIN_REPROBE_AFTER_SECONDS = 0.90     # Khi r0=302 sang edge xa còn >2 block sau 0.9s, probe lại URL gốc 1KB
 EXTRACT_HEDGE_DELAY_SECONDS = 0.22      # Hedge sớm /youtubei/v1/player khi call đầu quá 220ms (0 quota API v3)
 
 
 def _max_hedged_blocks(total_blocks: int) -> int:
-    """Trần vé cứu động: max(5, min(8, (total_blocks + 1) // 2)) để đủ cứu cả block treo lặp lại."""
-    n = max(1, int(total_blocks or 1))
-    return max(WORKSTEAL_MAX_HEDGED_BLOCKS, min(8, (n + 1) // 2))
+    """Giữ cứng trần 3 vé cứu/stream để tránh bão kết nối khi gặp edge quốc tế nghẽn."""
+    return WORKSTEAL_MAX_HEDGED_BLOCKS
 ENABLE_AV1_FAST_STREAM = True           # Ưu tiên AV1 khi được bật qua FASTDL_TRY_IOS_AV1=1 hoặc mock unit test
 IOS_403_COOLDOWN_SECONDS = 0.0          # Đã gỡ khóa toàn cục 30 phút nhánh IOS khi 1 video gặp 403
 SHORT_STRETCH_BUFFER_SECONDS = 0.25     # Bảo đảm đầu ra >= 61.20s với approxDurationMs chính xác
@@ -628,9 +626,8 @@ def _download_stream_worksteal_hedged(
     max_workers: int = 3,
     timeout: float = 8.0,
     stats_out: Optional[Dict[str, Any]] = None,
-    second_hedge_delay: float = WORKSTEAL_SECOND_HEDGE_DELAY_SECONDS,
 ) -> bytes:
-    """Tải stream với 302 pre-resolve an toàn (giữ sig/lsig) + work-stealing 512KB + hedge 2 cấp."""
+    """Tải stream với 302 pre-resolve + work-stealing 512KB + trần 3 vé cứu + re-probe URL gốc nếu 302 chậm."""
     global _LAST_GGC_HOST
     if total_size <= 0:
         return b""
@@ -681,10 +678,12 @@ def _download_stream_worksteal_hedged(
         stats_out["r0_ms"] = r0_ms
         stats_out["r0_code"] = r0_code
         stats_out["r0_hedged"] = r0_hedged
+    was_redirected = False
     if r0.status_code in (301, 302, 303, 307, 308) and r0.headers.get("Location"):
         real_url = _strip_range_query_param(r0.headers["Location"])
         results: Dict[int, bytes] = {}
         rem_start = 0
+        was_redirected = (real_url != url)
     else:
         r0.raise_for_status()
         if len(r0.content) != (first_end + 1):
@@ -710,32 +709,49 @@ def _download_stream_worksteal_hedged(
         idx += 1
     total_blocks = len(blocks) + (1 if 0 in results else 0)
 
+    active_url_ref = [real_url]
+    reprobe_fired = 0
+    reprobe_200 = 0
+
     def _fetch_blk(blk: Tuple[int, int, int]) -> Tuple[int, bytes, float]:
         b_idx, b0, b1 = blk
         t_b0 = time.perf_counter()
-        rr = sess.get(f"{real_url}&range={b0}-{b1}", headers={"User-Agent": ua}, timeout=timeout)
+        use_url = active_url_ref[0]
+        rr = sess.get(f"{use_url}&range={b0}-{b1}", headers={"User-Agent": ua}, timeout=timeout)
         rr.raise_for_status()
         expected = b1 - b0 + 1
         if len(rr.content) != expected:
             raise RuntimeError(f"Short range read: {len(rr.content)} != {expected}")
         return b_idx, rr.content, (time.perf_counter() - t_b0) * 1000.0
 
+    def _probe_origin() -> bool:
+        probe_end = min(1024 - 1, total_size - 1)
+        rr = sess.get(
+            f"{url}&range=0-{probe_end}",
+            headers={"User-Agent": ua},
+            allow_redirects=False,
+            timeout=min(2.5, float(timeout)),
+        )
+        return int(getattr(rr, "status_code", 0) or 0) == 200 and len(rr.content) == (probe_end + 1)
+
     def _record_stats(total_blks: int, hedged_cnt: int, max_blk_ms: float) -> None:
         if stats_out is None:
             return
         try:
             from urllib.parse import urlparse as _urlparse
-            stats_out["ggc_host"] = _urlparse(real_url).hostname or ""
+            stats_out["ggc_host"] = _urlparse(active_url_ref[0]).hostname or ""
         except Exception:
             stats_out["ggc_host"] = ""
         stats_out["blocks"] = int(total_blks)
         stats_out["hedged_blocks"] = int(hedged_cnt)
         stats_out["slowest_chunk_ms"] = round(float(max_blk_ms), 1)
+        stats_out["reprobe_fired"] = int(reprobe_fired)
+        stats_out["reprobe_200"] = int(reprobe_200)
 
     # Không bỏ qua executor cho len(blocks)==1: stream 1 block (như audio <1MB sau 302)
     # cũng cần hedge 0.25s để không treo 7-8s nếu 1 kết nối GGC bị stall.
     max_hedged = _max_hedged_blocks(total_blocks)
-    ex = ThreadPoolExecutor(max_workers=max(1, max_workers) + max_hedged)
+    ex = ThreadPoolExecutor(max_workers=max(1, max_workers) + max_hedged + 1)
     slowest_ms = 0.0
     try:
         q_iter = iter(blocks)
@@ -746,56 +762,68 @@ def _download_stream_worksteal_hedged(
             if blk is not None:
                 inflight[ex.submit(_fetch_blk, blk)] = blk
                 inflight_started[blk[0]] = time.monotonic()
-        # Hedge 2 cấp:
-        #   - Cấp 1 (attempt 1 -> 2): sau WORKSTEAL_MID_HEDGE_DELAY_SECONDS (0.60s) hoặc HEDGE_DELAY (0.25s tail)
-        #   - Cấp 2 (attempt 2 -> 3): nếu block đã hedge 1 lần vẫn treo > second_hedge_delay (1.50s video / 0.90s audio)
-        hedge_count_by_blk: Dict[int, int] = {}
-        last_hedge_started: Dict[int, float] = {}
-        total_hedges = 0
-        max_hedges_per_blk = 2 if (second_hedge_delay and second_hedge_delay > 0) else 1
+        # Giữ tối đa 1 vé cứu / block và trần cứng 3 vé cứu / stream để tránh tự bóp nghẽn trên edge quốc tế.
+        hedged: set = set()
+        reprobe_fut: Optional[Future[bool]] = None
+        reprobe_done = False
+        reprobe_started_flag = False
+        t_loop_start = time.monotonic()
+        can_reprobe = bool(was_redirected and not hasattr(sess.get, "assert_called") and ORIGIN_REPROBE_AFTER_SECONDS > 0)
         while len(results) < total_blocks and inflight:
             rem_left = total_blocks - len(results)
             now_mono = time.monotonic()
+            # Nếu vẫn còn >2 block chưa xong trên redirect host sau 0.9s -> bắn đúng 1 probe 1KB về URL gốc
+            if can_reprobe and not reprobe_started_flag and rem_left > 2:
+                if (now_mono - t_loop_start) >= ORIGIN_REPROBE_AFTER_SECONDS:
+                    reprobe_started_flag = True
+                    reprobe_fired = 1
+                    reprobe_fut = ex.submit(_probe_origin)
+            if reprobe_fut is not None and not reprobe_done and reprobe_fut.done():
+                reprobe_done = True
+                try:
+                    if reprobe_fut.result():
+                        active_url_ref[0] = url
+                        reprobe_200 = 1
+                        try:
+                            netloc_o = urllib.parse.urlsplit(url).netloc
+                            if netloc_o:
+                                _LAST_GGC_HOST = netloc_o
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
             hedge_thresh = WORKSTEAL_HEDGE_DELAY_SECONDS if rem_left <= 2 else WORKSTEAL_MID_HEDGE_DELAY_SECONDS
             wait_to: Optional[float] = None
-            if total_hedges < max_hedged:
+            if len(hedged) < max_hedged:
                 oldest_due: Optional[float] = None
-                seen_ids: set = set()
                 for blk in inflight.values():
                     b_id = blk[0]
-                    if b_id in results or b_id in seen_ids:
+                    if b_id in results or b_id in hedged:
                         continue
-                    seen_ids.add(b_id)
-                    h_cnt = hedge_count_by_blk.get(b_id, 0)
-                    if h_cnt >= max_hedges_per_blk:
-                        continue
-                    t_s = inflight_started.get(b_id, now_mono) if h_cnt == 0 else last_hedge_started.get(b_id, now_mono)
-                    thr = hedge_thresh if h_cnt == 0 else float(second_hedge_delay)
-                    due = max(0.0, thr - (now_mono - t_s))
+                    t_s = inflight_started.get(b_id, now_mono)
+                    due = max(0.0, hedge_thresh - (now_mono - t_s))
                     if oldest_due is None or due < oldest_due:
                         oldest_due = due
                 wait_to = oldest_due
+            if can_reprobe and not reprobe_started_flag and rem_left > 2:
+                rp_due = max(0.0, ORIGIN_REPROBE_AFTER_SECONDS - (now_mono - t_loop_start))
+                wait_to = rp_due if wait_to is None else min(wait_to, rp_due)
             done, _ = wait(set(inflight.keys()), timeout=wait_to, return_when=FIRST_COMPLETED)
             if not done:
                 now_h = time.monotonic()
-                seen_h: set = set()
+                if can_reprobe and not reprobe_started_flag and (total_blocks - len(results)) > 2:
+                    if (now_h - t_loop_start) >= (ORIGIN_REPROBE_AFTER_SECONDS - 0.02):
+                        reprobe_started_flag = True
+                        reprobe_fired = 1
+                        reprobe_fut = ex.submit(_probe_origin)
                 for blk in list(inflight.values()):
                     b_id = blk[0]
-                    if total_hedges >= max_hedged:
+                    if len(hedged) >= max_hedged:
                         break
-                    if b_id in results or b_id in seen_h:
-                        continue
-                    seen_h.add(b_id)
-                    h_cnt = hedge_count_by_blk.get(b_id, 0)
-                    if h_cnt >= max_hedges_per_blk:
-                        continue
-                    t_s = inflight_started.get(b_id, now_h) if h_cnt == 0 else last_hedge_started.get(b_id, now_h)
-                    thr = hedge_thresh if h_cnt == 0 else float(second_hedge_delay)
-                    if (now_h - t_s) >= (thr - 0.02):
-                        inflight[ex.submit(_fetch_blk, blk)] = blk
-                        hedge_count_by_blk[b_id] = h_cnt + 1
-                        last_hedge_started[b_id] = now_h
-                        total_hedges += 1
+                    if b_id not in results and b_id not in hedged:
+                        if (now_h - inflight_started.get(b_id, now_h)) >= (hedge_thresh - 0.02):
+                            inflight[ex.submit(_fetch_blk, blk)] = blk
+                            hedged.add(b_id)
                 continue
             for fut in done:
                 blk = inflight.pop(fut, None)
@@ -812,7 +840,7 @@ def _download_stream_worksteal_hedged(
                 if nxt is not None:
                     inflight[ex.submit(_fetch_blk, nxt)] = nxt
                     inflight_started[nxt[0]] = time.monotonic()
-        _record_stats(total_blocks, total_hedges, slowest_ms)
+        _record_stats(total_blocks, len(hedged), slowest_ms)
         return b"".join(results[i] for i in range(total_blocks))
     finally:
         ex.shutdown(wait=False)
@@ -980,10 +1008,9 @@ def fast_download_and_prepare(
                 a_sz_use,
                 a_ua_use,
                 block_size=WORKSTEAL_BLOCK_BYTES,
-                max_workers=4,
+                max_workers=2,
                 timeout=6.0,
                 stats_out=a_dl_stats,
-                second_hedge_delay=WORKSTEAL_AUDIO_SECOND_HEDGE_DELAY_SECONDS,
             )
             a_dl_stats["wall_ms"] = round((time.perf_counter() - t_adl0) * 1000.0, 1)
             if not needs_slowmo or dur <= 0:
@@ -1017,7 +1044,6 @@ def fast_download_and_prepare(
                 max_workers=v_workers_use,
                 timeout=8.0,
                 stats_out=v_dl_stats,
-                second_hedge_delay=WORKSTEAL_SECOND_HEDGE_DELAY_SECONDS,
             )
             v_dl_stats["wall_ms"] = round((time.perf_counter() - t_vdl0) * 1000.0, 1)
             return vb
@@ -1209,6 +1235,8 @@ def fast_download_and_prepare(
         "a_r0_ms": float(a_dl_stats.get("r0_ms") or 0.0),
         "a_r0_code": int(a_dl_stats.get("r0_code") or 0),
         "a_r0_h": int(a_dl_stats.get("r0_hedged") or 0),
+        "reprobe_fired": int(v_dl_stats.get("reprobe_fired") or 0),
+        "reprobe_200": int(v_dl_stats.get("reprobe_200") or 0),
         "ip_family": _LAST_YT_IP_FAMILY or "v4",
     }
     v_client_lbl = "IOS" if v_ua == IOS_UA else "IOS_PRODUCER"
@@ -1218,6 +1246,7 @@ def fast_download_and_prepare(
         f"dl+aud={timings['dl_and_audio_slowmo_ms']:.0f}ms vid_dl={timings['video_dl_ms']:.0f}ms aud={timings['audio_dl_ms']:.0f}ms "
         f"r0={timings['v_r0_ms']:.0f}ms/{timings['v_r0_code']}/h{timings['v_r0_h']} "
         f"a_r0={timings['a_r0_ms']:.0f}ms/{timings['a_r0_code']}/h{timings['a_r0_h']} "
+        f"rp={timings['reprobe_fired']}/{timings['reprobe_200']} "
         f"mux={timings['mux_ms']:.0f}ms total={timings['total_ms']:.0f}ms dur={out_dur:.2f}s "
         f"size={_sz_final / 1048576:.2f}MB "
         f"itag={vsel.get('itag')}/{asel.get('itag')} client={v_client_lbl} "

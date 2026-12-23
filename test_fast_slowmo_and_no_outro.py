@@ -1589,17 +1589,16 @@ def test_abc_optimizations_dynamic_hedge_eu_cwnd_and_quality_options(tmp_path, m
     from youtube_monitor import core as yt_core
     from youtube_monitor import fast_youtube_dl as fdl
 
-    # 1. v1.5.25 FastDL settings: mid-hedge 0.60s + dynamic hedge cap 5..8 + extract hedge 0.22s
-    assert fdl.WORKSTEAL_MID_HEDGE_DELAY_SECONDS == 0.60
+    # 1. v1.5.26 anti-storm FastDL settings: mid-hedge 0.85s, hard cap 3, extract hedge 0.22s, origin reprobe 0.90s
+    assert fdl.WORKSTEAL_MID_HEDGE_DELAY_SECONDS == 0.85
     assert fdl.EXTRACT_HEDGE_DELAY_SECONDS == 0.22
-    assert fdl.WORKSTEAL_SECOND_HEDGE_DELAY_SECONDS == 1.50
-    assert fdl.WORKSTEAL_AUDIO_SECOND_HEDGE_DELAY_SECONDS == 0.90
-    assert fdl._max_hedged_blocks(4) == 5
-    assert fdl._max_hedged_blocks(7) == 5
-    assert fdl._max_hedged_blocks(8) == 5
-    assert fdl._max_hedged_blocks(14) == 7
-    assert fdl._max_hedged_blocks(15) == 8
-    assert fdl._max_hedged_blocks(30) == 8
+    assert fdl.ORIGIN_REPROBE_AFTER_SECONDS == 0.90
+    assert fdl._max_hedged_blocks(4) == 3
+    assert fdl._max_hedged_blocks(7) == 3
+    assert fdl._max_hedged_blocks(8) == 3
+    assert fdl._max_hedged_blocks(14) == 3
+    assert fdl._max_hedged_blocks(15) == 3
+    assert fdl._max_hedged_blocks(30) == 3
 
     # 2. _prime_cdn_speedtest sends POST ?speedtest to BOTH US and EU hosts
     fake_pool = MagicMock()
@@ -2025,16 +2024,23 @@ def test_v1523_r0_hedge_delay_035_rescues_slow_r0():
     assert elapsed < 0.85, f"r0 hedge 0.35s should rescue well before 0.85s, took {elapsed:.2f}s"
 
 
-def test_v1525_second_level_hedge_rescues_twice_stalled_block(monkeypatch):
-    """Tái hiện ca o8YZlGSC5Iw (block treo dù đã hedge 1 lần): hedge cấp 2 bắn lần 3 cứu kịp."""
+def test_v1526_origin_reprobe_switches_back_to_200_host_after_302(monkeypatch):
+    """v1.5.26: khi r0=302 sang edge xa chậm và còn >2 block, probe 1KB về URL gốc -> chuyển sang host 200."""
     import re as _re
     import threading
     import time
     from youtube_monitor import fast_youtube_dl as fdl
 
-    payload = b"X" * (64 * 1024) + b"Y" * (64 * 1024)
-    blk1_lock = threading.Lock()
-    blk1_hits = 0
+    blk_sz = 16 * 1024
+    total_blks = 6
+    payload = b"".join(bytes([65 + i]) * blk_sz for i in range(total_blks))
+    origin_url = "https://rr5---sn-42u-nbozs.googlevideo.com/vp?id=26"
+    redirect_url = "https://rr3---sn-npoeeney.googlevideo.com/vp?id=26"
+
+    lock = threading.Lock()
+    origin_probe_calls = 0
+    origin_blk_calls = 0
+    redirect_blk_calls = 0
 
     class _FakeResp:
         def __init__(self, code, content, headers=None):
@@ -2046,42 +2052,93 @@ def test_v1525_second_level_hedge_rescues_twice_stalled_block(monkeypatch):
             if self.status_code >= 400:
                 raise RuntimeError(f"HTTP {self.status_code}")
 
-    class _TwiceStalledSess:
+    class _ReprobeSess:
         def get(self, url, headers=None, allow_redirects=True, timeout=5.0):
-            nonlocal blk1_hits
+            nonlocal origin_probe_calls, origin_blk_calls, redirect_blk_calls
             m = _re.search(r"range=(\d+)-(\d+)", url)
             assert m
             s_i, e_i = int(m.group(1)), int(m.group(2))
-            if s_i == 0 and not allow_redirects:
-                return _FakeResp(302, b"", {"Location": "https://rr5---sn-ojnpo5-cx.googlevideo.com/vp?id=9"})
-            if s_i == 64 * 1024:
-                with blk1_lock:
-                    blk1_hits += 1
-                    hit = blk1_hits
-                if hit <= 2:
-                    time.sleep(0.90)  # both attempt 1 and hedge #1 stall
+            if url.startswith(origin_url):
+                if not allow_redirects and s_i == 0 and e_i == blk_sz - 1:
+                    return _FakeResp(302, b"", {"Location": redirect_url})
+                if not allow_redirects and s_i == 0 and e_i == 1023:
+                    with lock:
+                        origin_probe_calls += 1
+                    return _FakeResp(200, payload[:1024])
+                with lock:
+                    origin_blk_calls += 1
+                return _FakeResp(200, payload[s_i:e_i + 1])
+            with lock:
+                redirect_blk_calls += 1
+            time.sleep(0.12)  # slow overseas edge keeps >2 blocks remaining past reprobe threshold
             return _FakeResp(200, payload[s_i:e_i + 1])
 
-    monkeypatch.setattr(fdl, "WORKSTEAL_HEDGE_DELAY_SECONDS", 0.06)
-    monkeypatch.setattr(fdl, "WORKSTEAL_MID_HEDGE_DELAY_SECONDS", 0.06)
+    monkeypatch.setattr(fdl, "ORIGIN_REPROBE_AFTER_SECONDS", 0.05)
+    monkeypatch.setattr(fdl, "WORKSTEAL_MID_HEDGE_DELAY_SECONDS", 0.85)
     st = {}
-    t0 = time.monotonic()
     out = fdl._download_stream_worksteal_hedged(
-        _TwiceStalledSess(),
-        "https://rr1---init.googlevideo.com/vp?id=9",
+        _ReprobeSess(),
+        origin_url,
         len(payload),
         "UA",
-        block_size=64 * 1024,
+        block_size=blk_sz,
         max_workers=2,
         timeout=5.0,
         stats_out=st,
-        second_hedge_delay=0.10,
     )
-    elapsed = time.monotonic() - t0
     assert out == payload
-    assert blk1_hits >= 3, f"expected 2nd-level hedge (3rd attempt), got {blk1_hits}"
-    assert st["hedged_blocks"] >= 2
-    assert elapsed < 0.70, f"2nd-level hedge should rescue before 0.90s stall, took {elapsed:.2f}s"
+    assert origin_probe_calls == 1
+    assert origin_blk_calls >= 1
+    assert redirect_blk_calls >= 1
+    assert st["reprobe_fired"] == 1
+    assert st["reprobe_200"] == 1
+    assert st["ggc_host"] == "rr5---sn-42u-nbozs.googlevideo.com"
+
+
+def test_v1526_reprobe_skipped_when_r0_is_direct_200(monkeypatch):
+    """v1.5.26: stream đã trả thẳng 200 DIRECT thì tuyệt đối không bắn reprobe."""
+    import re as _re
+    from youtube_monitor import fast_youtube_dl as fdl
+
+    blk_sz = 16 * 1024
+    payload = b"Z" * (blk_sz * 4)
+    origin_url = "https://rr2---sn-42u-nboze.googlevideo.com/vp?id=27"
+    probe_calls = 0
+
+    class _FakeResp:
+        def __init__(self, code, content):
+            self.status_code = code
+            self.content = content
+            self.headers = {}
+
+        def raise_for_status(self):
+            return None
+
+    class _DirectSess:
+        def get(self, url, headers=None, allow_redirects=True, timeout=5.0):
+            nonlocal probe_calls
+            m = _re.search(r"range=(\d+)-(\d+)", url)
+            s_i, e_i = int(m.group(1)), int(m.group(2))
+            if not allow_redirects and e_i == 1023:
+                probe_calls += 1
+            return _FakeResp(200, payload[s_i:e_i + 1])
+
+    monkeypatch.setattr(fdl, "ORIGIN_REPROBE_AFTER_SECONDS", 0.01)
+    st = {}
+    out = fdl._download_stream_worksteal_hedged(
+        _DirectSess(),
+        origin_url,
+        len(payload),
+        "UA",
+        block_size=blk_sz,
+        max_workers=2,
+        timeout=5.0,
+        stats_out=st,
+    )
+    assert out == payload
+    assert probe_calls == 0
+    assert st["reprobe_fired"] == 0
+    assert st["reprobe_200"] == 0
 
 
 def test_v1525_extract_early_hedge_cuts_slow_player_call(monkeypatch):
