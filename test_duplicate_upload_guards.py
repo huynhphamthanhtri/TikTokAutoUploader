@@ -140,6 +140,52 @@ def test_upload_video_auto_mode_never_falls_back_to_browser_after_post_dispatche
     assert len(browser_calls) == 0
 
 
+def test_upload_video_auto_mode_never_falls_back_to_browser_before_post(tmp_path, monkeypatch):
+    """In upload_mode='auto', even pre-post API errors MUST NOT fall back to Browser."""
+    reg = DeliveryRegistry(ledger_path=tmp_path / "ledger_no_fb.json")
+    video = tmp_path / "auto_no_fb.mp4"
+    video.write_bytes(b"video")
+
+    reg.claim_delivery(str(video), "p1", generation=1, source="FAST_PATH")
+    reg.transition_delivery(str(video), DeliveryState.ENQUEUED)
+    reg.transition_delivery(str(video), DeliveryState.PROCESSING)
+
+    api_calls = []
+    browser_calls = []
+
+    def fake_direct_upload(**kwargs):
+        api_calls.append(kwargs)
+        return UploadResult(
+            outcome="failed",
+            message="Proxy upload timeout",
+            post_dispatched=False,
+        )
+
+    def fake_browser_upload(*args, **kwargs):
+        browser_calls.append(args)
+        return UploadResult(outcome="posted", message="browser posted", post_dispatched=True)
+
+    lc_mock = SimpleNamespace(
+        is_cancelled=False,
+        cancellation_event=SimpleNamespace(is_set=lambda: False),
+        detach_automation=lambda: None,
+    )
+    monkeypatch.setattr(main, "get_delivery_registry", lambda: reg)
+    monkeypatch.setattr(main, "get_lifecycle", lambda _p: lc_mock)
+    monkeypatch.setattr(main, "run_direct_upload", fake_direct_upload)
+    monkeypatch.setattr(main.browser_glue, "run_upload", fake_browser_upload)
+    monkeypatch.setattr(main, "ensure_driver", lambda _p: SimpleNamespace())
+    monkeypatch.setattr(main, "update_status", lambda *_a, **_kw: None)
+    monkeypatch.setattr(main, "_set_profile_ui", lambda *_a, **_kw: None)
+    monkeypatch.setattr(main, "_append_failed_upload_log", lambda *_a, **_kw: None)
+    monkeypatch.setitem(main.profiles, "p1", {"running": True, "config": {"upload_mode": "auto"}, "driver": None})
+
+    res = main.upload_video("p1", str(video))
+    assert res is False
+    assert len(api_calls) == 1
+    assert len(browser_calls) == 0
+
+
 def test_complete_delivery_marks_browser_timeout_as_post_uncertain_tombstone(tmp_path, monkeypatch):
     """Browser SessionSetupError after upload_invoked produces last_error='post_uncertain: ...' -> TOMBSTONE."""
     reg = DeliveryRegistry(ledger_path=tmp_path / "ledger_timeout.json")

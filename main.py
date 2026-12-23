@@ -3768,7 +3768,8 @@ def upload_video(profile_name, video_path):
                         if api_res.outcome in ('posted', 'prepared'):
                             result = api_res
                             upload_invoked = True
-                        elif upload_mode == 'api':
+                        elif upload_mode in ('api', 'auto'):
+                            # Đã bỏ cơ chế tự động fallback sang Browser ở mode 'auto' để tránh chậm 40s-5p và rủi ro trùng bài.
                             result = api_res
                             upload_invoked = True
                         elif bool(getattr(api_res, 'post_dispatched', False)) or api_res.outcome in ('post_uncertain', 'cancelled_uncertain'):
@@ -3777,18 +3778,12 @@ def upload_video(profile_name, video_path):
                             result = api_res
                             upload_invoked = True
                         else:
-                            # Mode 'auto': nếu gặp lỗi tài khoản bị block thì dừng hẳn
-                            if api_res.outcome == 'rejected' and str(api_res.details.get('rejection_scope') or '') == 'account_posting_blocked':
-                                result = api_res
-                                upload_invoked = True
-                            else:
-                                update_status(f"[{profile_name}] [INFO] API Upload chưa hoàn tất ({api_res.message}), tự động chuyển sang Browser Fallback...")
-                                result = None
+                            result = api_res
+                            upload_invoked = True
                     except Exception as api_err:
-                        if upload_mode == 'api':
+                        if upload_mode in ('api', 'auto'):
                             raise
-                        update_status(f"[{profile_name}] [WARN] API Upload gặp lỗi ({api_err}), chuyển sang Browser Fallback...")
-                        result = None
+                        raise
 
                 # Engine 2: Nếu chưa có kết quả (Mode browser hoặc Fallback từ API)
                 if result is None:
@@ -3872,9 +3867,13 @@ def upload_video(profile_name, video_path):
                     )
                     return 'prepared'
 
-                no_retry = result.post_dispatched or result.outcome in {
-                    'post_uncertain', 'cancelled_safe', 'cancelled_uncertain', 'rejected', 'login_required'
-                }
+                no_retry = (
+                    upload_mode in ('api', 'auto')
+                    or result.post_dispatched
+                    or result.outcome in {
+                        'post_uncertain', 'cancelled_safe', 'cancelled_uncertain', 'rejected', 'login_required'
+                    }
+                )
                 upload_state = 'Chưa xác nhận' if result.post_dispatched or result.outcome in {'post_uncertain', 'cancelled_uncertain'} else 'Đăng lỗi'
                 if result.outcome == 'login_required':
                     _set_profile_ui(profile_name, login='Cần đăng nhập lại')
@@ -5965,8 +5964,10 @@ def start_profile(name=None, skip_waiting_startup=True):
                         browser_desc = 'Chờ video (API Sẵn sàng)'
                         status_desc = f'Mặc định đăng API: {api_msg}.'
                     else:
-                        browser_desc = 'Chờ video (Fallback Browser)'
-                        status_desc = f'Mặc định đăng API: {api_msg}. Sẽ mở trình duyệt khi có video mới.'
+                        update_status(f"[{name}] [API Check Lỗi]: {api_msg}. Đã tắt fallback trình duyệt — vui lòng bấm 'Mở Chrome' để đăng nhập lại.")
+                        _set_profile_ui(name, status='Lỗi', browser='Cần đăng nhập', last_error=api_msg)
+                        stop_profile(name)
+                        return
                 else:
                     browser_desc = 'Chờ video'
                     status_desc = 'Chế độ chỉ mở khi có video mới: bỏ qua video cũ, đang chờ video mới.'

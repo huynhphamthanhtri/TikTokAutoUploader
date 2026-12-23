@@ -44,13 +44,26 @@ SINGLE_CHUNK_RACE_MAX_BYTES = 8 * 1024 * 1024   # <= 8 MB (720p30/480p30): 1 chu
 DIRECT_PROXY_RESCUE_DELAY_SECONDS = 0.85        # Ngưỡng chờ trước khi bắn dự phòng qua proxy HTTP/1.1 Keep-Alive
 MERGED_SINGLE_SHOT_MAX_BYTES = 16 * 1024 * 1024  # <= 16 MB: gộp Bước 3+4 thành 1 POST multipart (X-Upload-With-PostUpload: 1)
 PROXY_SINGLE_STREAM_MAX_BYTES = 25 * 1024 * 1024  # <= 25 MB qua proxy: giữ 1 stream Keep-Alive tránh nghẽn băng thông
-PROXY_EU_MULTICHUNK_MIN_BYTES = 8 * 1024 * 1024   # EU >= 8 MB: 2 stream song song (5-8 MB giữ 1-Shot để tránh Step 4 +1.1s)
+PROXY_EU_MULTICHUNK_MIN_BYTES = 12 * 1024 * 1024  # EU >= 12 MB: 2 stream song song (<= 12 MB giữ 1-Shot để tránh Step 4 +1.1s)
 PROXY_EU_MULTICHUNK_WORKERS = 2
 MERGED_HEDGED_TICKET_DELAY_SECONDS = 1.80       # Ngưỡng cơ sở cho file <= 6 MB (động tăng +0.08s/MB tối đa 2.6s)
-MERGED_SINGLE_SHOT_TIMEOUT_SECONDS = 25.0       # Giảm chờ treo 1-Shot trên proxy yếu (45s -> 25s)
+MERGED_SINGLE_SHOT_TIMEOUT_SECONDS = 45.0       # Sàn timeout 1-Shot (động 45s -> 120s theo dung lượng, không ảnh hưởng proxy mạnh)
 SHORT_MULTI_CHUNK_WORKERS = 3                   # 8 - 16 MB (720p60): 3 stream + Early Straggler Hedged Retry
 MULTI_CHUNK_WORKERS = 4                         # > 16 MB direct: tối đa 4 stream song song
 PROXY_MULTI_CHUNK_WORKERS = 2                   # > 25 MB qua proxy: giới hạn 2 stream tránh tranh băng thông pipe yếu
+
+
+def _merged_oneshot_timeout_seconds(total_size: int) -> float:
+    """Timeout động read/write cho 1-Shot (connect giữ 10s).
+
+    - <= 4 MB: 45s
+    - > 4 MB: max(45s, min(120s, size_mb * 5.0 + 25.0)) (vd 8MB -> 65s, 12MB -> 85s, 16MB -> 105s)
+    Proxy mạnh trả về ngay sau 1.0–1.5s nên không bị chậm thêm 1ms nào.
+    """
+    if total_size <= 0:
+        return MERGED_SINGLE_SHOT_TIMEOUT_SECONDS
+    size_mb = total_size / (1024 * 1024)
+    return round(max(MERGED_SINGLE_SHOT_TIMEOUT_SECONDS, min(120.0, size_mb * 5.0 + 25.0)), 1)
 
 
 def _merged_hedge_delay_seconds(total_size: int) -> float:
@@ -1286,8 +1299,9 @@ class TikTokVodUploader:
             else:
                 sess = _get_direct_http_pool()
 
+        oneshot_read_timeout = _merged_oneshot_timeout_seconds(len(video_bytes))
         try:
-            resp = sess.post(url, data=mp_body, headers=headers, timeout=(10.0, MERGED_SINGLE_SHOT_TIMEOUT_SECONDS))
+            resp = sess.post(url, data=mp_body, headers=headers, timeout=(10.0, oneshot_read_timeout))
         except Exception as exc:
             raise VodUploadError(f"1-Shot Step 3+4 thất bại: {exc}") from exc
         parsed = self._parse_commit_response(resp, fallback_vid=apply_data.get("vid") or "")
@@ -1479,92 +1493,17 @@ class TikTokVodUploader:
                 timings["buffer_cache_hit"] = cached_bytes is not None and len(cached_bytes) == total_size
                 timings["buffer_read_ms"] = round((time.perf_counter() - t_buf0) * 1000.0, 1)
                 t_1s0 = time.perf_counter()
-                winning_apply = apply_data
+                oneshot_timeout_s = _merged_oneshot_timeout_seconds(total_size)
                 timings["primary_host"] = str(apply_data.get("upload_host") or "")
-                timings["backup_host"] = str(backup_ticket.get("upload_host") or "") if backup_ticket else ""
-                timings["hedge_winner"] = "primary"
+                timings["backup_host"] = ""
+                timings["hedge_fired"] = False
+                timings["hedge_winner"] = "single_shot_no_hedge"
+                timings["oneshot_timeout_s"] = oneshot_timeout_s
                 timings["primary_error"] = ""
-                if backup_ticket is not None:
-                    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-
-                    pre_crc = f"{zlib.crc32(video_bytes) & 0xFFFFFFFF:08x}"
-                    def _call_1shot(tkt: Dict[str, Any]) -> Dict[str, Any]:
-                        try:
-                            return self.step34_merged_single_shot(tkt, video_bytes, auth_data, precomputed_crc=pre_crc)
-                        except TypeError:
-                            return self.step34_merged_single_shot(tkt, video_bytes, auth_data)
-
-                    hedge_delay = _merged_hedge_delay_seconds(total_size)
-                    timings["hedge_delay_s"] = hedge_delay
-                    ex = ThreadPoolExecutor(max_workers=2)
-                    try:
-                        f1 = ex.submit(_call_1shot, apply_data)
-                        done, _ = wait({f1}, timeout=hedge_delay, return_when=FIRST_COMPLETED)
-                        commit_data = None
-                        f1_err: Optional[Exception] = None
-                        if done:
-                            try:
-                                commit_data = f1.result()
-                            except Exception as exc:
-                                f1_err = exc
-                                timings["primary_error"] = str(exc)[:160]
-                        if f1_err is not None and _is_write_timeout_error(f1_err):
-                            # Proxy quá chậm gây write timeout -> không bắn thêm vé dự phòng cùng ống proxy nghẽn
-                            raise f1_err
-                        if commit_data is None:
-                            same_host = bool(
-                                timings["primary_host"]
-                                and timings["backup_host"]
-                                and timings["primary_host"] == timings["backup_host"]
-                            )
-                            if same_host and f1_err is None:
-                                # Không bắn thêm vé dự phòng vào đúng cùng 1 host đang chậm & cùng ống proxy
-                                timings["hedge_skipped_same_host"] = True
-                                try:
-                                    commit_data = f1.result()
-                                    timings["hedge_winner"] = "primary_same_host_no_hedge"
-                                except Exception as exc:
-                                    f1_err = exc
-                                    timings["primary_error"] = str(exc)[:160]
-                                    if _is_write_timeout_error(f1_err):
-                                        raise f1_err
-                        if commit_data is None:
-                            timings["hedge_fired"] = True
-                            self._log(
-                                f"Bước 3+4 (1-Shot): Vé chính "
-                                f"{'lỗi (' + timings['primary_error'] + ')' if f1_err is not None else f'quá {hedge_delay:.2f}s'} -> "
-                                f"bắn vé dự phòng ({backup_ticket.get('upload_host', '')[:5]})..."
-                            )
-                            f2 = ex.submit(_call_1shot, backup_ticket)
-                            if f1_err is not None:
-                                commit_data = f2.result()
-                                winning_apply = backup_ticket
-                                timings["hedge_winner"] = "backup_after_error"
-                            else:
-                                done2, _ = wait({f1, f2}, return_when=FIRST_COMPLETED)
-                                first_f = next(iter(done2))
-                                try:
-                                    commit_data = first_f.result()
-                                    if first_f is f2:
-                                        winning_apply = backup_ticket
-                                        timings["hedge_winner"] = "backup_race"
-                                    else:
-                                        winning_apply = apply_data
-                                        timings["hedge_winner"] = "primary_race"
-                                except Exception as first_exc:
-                                    if first_f is f1:
-                                        timings["primary_error"] = str(first_exc)[:160]
-                                    other_f = f2 if first_f is f1 else f1
-                                    commit_data = other_f.result()
-                                    winning_apply = backup_ticket if other_f is f2 else apply_data
-                                    timings["hedge_winner"] = "backup_after_error" if other_f is f2 else "primary_after_backup_error"
-                    finally:
-                        ex.shutdown(wait=False)
-                else:
-                    commit_data = self.step34_merged_single_shot(apply_data, video_bytes, auth_data)
+                commit_data = self.step34_merged_single_shot(apply_data, video_bytes, auth_data)
 
                 oneshot_ms = round((time.perf_counter() - t_1s0) * 1000.0, 1)
-                win_host = str(winning_apply.get("upload_host") or "")
+                win_host = str(apply_data.get("upload_host") or "")
                 _record_host_latency_ms(px_key, win_host, oneshot_ms)
                 timings["oneshot_used"] = True
                 timings["oneshot_ms"] = oneshot_ms
@@ -1572,9 +1511,9 @@ class TikTokVodUploader:
                 timings["vod_total_ms"] = round((time.perf_counter() - t_vod0) * 1000.0, 1)
 
                 return VodUploadResult(
-                    vid=commit_data.get("vid") or winning_apply["vid"],
+                    vid=commit_data.get("vid") or apply_data["vid"],
                     upload_host=win_host,
-                    store_uri=winning_apply["store_uri"],
+                    store_uri=apply_data["store_uri"],
                     video_meta=commit_data["video_meta"],
                     request_id=commit_data["request_id"],
                     store_region=auth_data.get("store_region", "us-east-1"),
@@ -1582,11 +1521,13 @@ class TikTokVodUploader:
                     timings_ms=timings,
                 )
             except Exception as oneshot_err:
+                timings["oneshot_used"] = True
                 timings["oneshot_error"] = str(oneshot_err)[:160]
-                self._log(f"1-Shot Step 3+4 lỗi ({oneshot_err}) -> fallback luồng 2 bước chuẩn...")
-                if used_prefetch:
-                    auth_data, apply_data = self._acquire_apply_data(auth_data, from_cache)
-                    used_prefetch = False
+                timings["primary_error"] = timings["oneshot_error"]
+                self._log(f"1-Shot Step 3+4 thất bại ({oneshot_err}) — dừng, không bắn vé phụ / không xin lại vé.")
+                if isinstance(oneshot_err, VodUploadError):
+                    raise
+                raise VodUploadError(f"1-Shot Step 3+4 thất bại: {oneshot_err}") from oneshot_err
 
         # 3. Chunks (luồng 2 bước chuẩn hoặc fallback; chỉ xin phiên mới nếu server thực sự từ chối vé prefetch, không lặp lại khi timeout/lỗi proxy)
         t_s30 = time.perf_counter()

@@ -498,11 +498,12 @@ def test_1shot_merged_step34_multipart_format_and_fallback_to_2step(tmp_path, mo
     assert b'name="post_upload_param"' not in captured["data"]
     assert b"VIDEO_BYTES" in captured["data"]
 
-    # Fallback check: when 1-shot raises, upload_video transparently falls back to 2-step flow
+    # Fail-fast check: when 1-shot raises, upload_video does NOT fire backup or fall back to 2-step / re-request ticket
     vfile = tmp_path / "fb.mp4"
     vfile.write_bytes(b"Z" * 2048)
     s3_calls = []
     s4_calls = []
+    acq_calls = []
 
     def fail_1shot(*_a, **_kw):
         raise tiktok_vod_uploader.VodUploadError("1-shot rejected")
@@ -510,14 +511,18 @@ def test_1shot_merged_step34_multipart_format_and_fallback_to_2step(tmp_path, mo
     monkeypatch.setattr(up, "get_or_refresh_upload_auth", lambda force_refresh=False: (auth_data, True))
     monkeypatch.setattr(up, "consume_prefetched_apply_pair", lambda wait_timeout=5.0: [apply_data])
     monkeypatch.setattr(up, "step34_merged_single_shot", fail_1shot)
-    monkeypatch.setattr(up, "_acquire_apply_data", lambda ad, _c: (ad, apply_data))
+    monkeypatch.setattr(up, "_acquire_apply_data", lambda ad, _c: (acq_calls.append(1) or (ad, apply_data)))
     monkeypatch.setattr(up, "step3_upload_chunks", lambda _ad, _vp, auth_data=None: (s3_calls.append(1) or ["deadbeef"]))
     monkeypatch.setattr(up, "step4_commit", lambda _ad, _crc, _au, total_size=0: (s4_calls.append(total_size) or {"vid": "v_2step_fb", "video_meta": {}, "request_id": "r2"}))
 
-    fb_res = up.upload_video(vfile)
-    assert fb_res.vid == "v_2step_fb"
-    assert s3_calls == [1]
-    assert s4_calls == [2048]
+    try:
+        up.upload_video(vfile)
+        assert False, "Expected VodUploadError when 1-shot fails"
+    except tiktok_vod_uploader.VodUploadError as exc:
+        assert "1-shot rejected" in str(exc)
+    assert s3_calls == []
+    assert s4_calls == []
+    assert acq_calls == []
 
 
 def test_dual_ticket_hedged_1shot_and_dual_vid_presign(tmp_path, monkeypatch):
@@ -538,12 +543,12 @@ def test_dual_ticket_hedged_1shot_and_dual_vid_presign(tmp_path, monkeypatch):
     ticket_b = {"upload_host": "tos19-up-useast5.tiktokcdn-us.com", "store_uri": "uB", "store_auth": "aB", "session_key": "kB", "vid": "vid_B"}
     auth_d = {"user_id": "u1", "session_token": "tok", "secret_access_key": "sec", "store_region": "us-east-1"}
 
+    shot_vids = []
+
     def fake_1shot(self, app_d, _vb, _auth, session_override=None):
-        if app_d["vid"] == "vid_A":
-            _time.sleep(0.30)
-            return {"vid": "vid_A", "video_meta": {"Width": 608, "Height": 1080, "Duration": 61.20}, "request_id": "rA"}
-        _time.sleep(0.01)
-        return {"vid": "vid_B", "video_meta": {"Width": 608, "Height": 1080, "Duration": 61.20}, "request_id": "rB"}
+        shot_vids.append(app_d["vid"])
+        _time.sleep(0.05)
+        return {"vid": app_d["vid"], "video_meta": {"Width": 608, "Height": 1080, "Duration": 61.20}, "request_id": "rA"}
 
     monkeypatch.setattr(tiktok_vod_uploader.TikTokVodUploader, "get_or_refresh_upload_auth", lambda self, force_refresh=False: (auth_d, True))
     monkeypatch.setattr(tiktok_vod_uploader.TikTokVodUploader, "consume_prefetched_apply_pair", lambda self, wait_timeout=5.0: [ticket_a, ticket_b])
@@ -579,10 +584,11 @@ def test_dual_ticket_hedged_1shot_and_dual_vid_presign(tmp_path, monkeypatch):
     )
     elapsed = _time.perf_counter() - t0
     assert res.outcome == "posted"
-    assert res.details["vid"] == "vid_B"
-    assert exec_vids == ["vid_B"]
+    assert res.details["vid"] == "vid_A"
+    assert shot_vids == ["vid_A"]  # Single ticket only; backup vid_B is NOT fired!
+    assert exec_vids == ["vid_A"]
     assert pub_calls == []
-    assert elapsed < 0.22
+    assert elapsed < 0.25
 
 
 def test_group_a_proxy_thresholds_retry_logging_and_ticket_error_filter(tmp_path, monkeypatch):
@@ -1104,11 +1110,12 @@ def test_wave3_parallel_t0_fastdl_and_hedge_winner_telemetry(tmp_path, monkeypat
         proxy_cfg={"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"},
         use_session_pool=False,
     )
-    res = up.upload_video(vf)
-    assert order == ["tos16", "tos19"]  # faster EWMA host tried first!
-    assert res.timings_ms["hedge_fired"] is True
-    assert res.timings_ms["hedge_winner"] == "backup_after_error"
-    assert "HTTP 503 primary boom" in res.timings_ms["primary_error"]
+    try:
+        up.upload_video(vf)
+        assert False, "Expected VodUploadError on primary failure with no backup ticket"
+    except tiktok_vod_uploader.VodUploadError as exc:
+        assert "HTTP 503 primary boom" in str(exc)
+    assert order == ["tos16"]  # faster EWMA host tried once; NO backup fired!
 
 
 def test_policy_2b_monitor_skips_download_when_profile_stopped_or_capped(monkeypatch):
@@ -1262,11 +1269,17 @@ def test_part_c_weak_proxy_write_timeout_fast_fail_and_abort(tmp_path, monkeypat
         )
     assert len(calls) == 1  # failed fast after 1 attempt instead of 3x60s!
 
-    # 3. 1-Shot hedge skips backup ticket on write timeout (falls back to 2-step immediately)
-    assert tiktok_vod_uploader.MERGED_SINGLE_SHOT_TIMEOUT_SECONDS == 25.0
+    # 3. 1-Shot uses raised dynamic timeout (45s -> 120s) and stops cleanly on failure (no backup / no 2-step / no ticket re-request)
+    mb = 1024 * 1024
+    assert tiktok_vod_uploader.MERGED_SINGLE_SHOT_TIMEOUT_SECONDS == 45.0
+    assert tiktok_vod_uploader._merged_oneshot_timeout_seconds(4 * mb) == 45.0
+    assert tiktok_vod_uploader._merged_oneshot_timeout_seconds(8 * mb) == 65.0
+    assert tiktok_vod_uploader._merged_oneshot_timeout_seconds(12 * mb) == 85.0
+    assert tiktok_vod_uploader._merged_oneshot_timeout_seconds(16 * mb) == 105.0
+    assert tiktok_vod_uploader._merged_oneshot_timeout_seconds(25 * mb) == 120.0
     assert tiktok_vod_uploader.PROXY_MULTI_CHUNK_WORKERS == 2
 
-    # 4. Verify 1-Shot write timeout does NOT fire backup ticket
+    # 4. Verify 1-Shot write timeout does NOT fire backup ticket or fall back to 2-step
     small_vid = tmp_path / "small_1shot.mp4"
     small_vid.write_bytes(b"z" * (2 * 1024 * 1024))
     shot_calls = []
@@ -1279,14 +1292,16 @@ def test_part_c_weak_proxy_write_timeout_fast_fail_and_abort(tmp_path, monkeypat
         {"upload_host": "tos16.example", "store_uri": "u1", "store_auth": "a1", "vid": "v1"},
         {"upload_host": "tos19.example", "store_uri": "u2", "store_auth": "a2", "vid": "v2"},
     ])
-    monkeypatch.setattr(up, "_acquire_apply_data", lambda auth, cached: ({"session_token": "tok", "secret_access_key": "sak"}, {"upload_host": "tos16.example", "store_uri": "u3", "store_auth": "a3", "vid": "v3"}))
+    monkeypatch.setattr(up, "_acquire_apply_data", lambda auth, cached: (_ for _ in ()).throw(AssertionError("Must not re-request ticket")))
     monkeypatch.setattr(up, "step34_merged_single_shot", fake_1shot)
     monkeypatch.setattr(up, "get_or_refresh_upload_auth", lambda force_refresh=False: ({"session_token": "tok", "secret_access_key": "sak", "user_id": "1"}, True))
-    monkeypatch.setattr(up, "step3_upload_chunks", lambda *a, **kw: ["crc1"])
-    monkeypatch.setattr(up, "step4_commit", lambda *a, **kw: {"vid": "v3", "request_id": "req3", "video_meta": {"Width": 480, "Height": 854, "Duration": 61.0}})
-    res_commit = up.upload_video(str(small_vid))
-    assert res_commit.vid == "v3"
-    assert shot_calls == ["tos16.example"]  # backup tos19 was NOT fired after write timeout!
+    monkeypatch.setattr(up, "step3_upload_chunks", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Must not fall back to 2-step")))
+    try:
+        up.upload_video(str(small_vid))
+        assert False, "Expected VodUploadError on write timeout"
+    except tiktok_vod_uploader.VodUploadError as exc:
+        assert "write operation timed out" in str(exc)
+    assert shot_calls == ["tos16.example"]  # single ticket only!
 
 
 def test_set_profile_ui_thread_safe_and_fastdl_chunk_stats(monkeypatch):
@@ -1383,9 +1398,8 @@ def test_same_host_1shot_hedge_guard_and_midstream_block_hedge(tmp_path, monkeyp
     res = up.upload_video(str(small_vid))
     assert res.vid == "v1"
     assert shot_calls == ["tos16.example"]
-    assert res.timings_ms.get("hedge_skipped_same_host") is True
     assert res.timings_ms.get("hedge_fired") is False
-    assert res.timings_ms.get("hedge_winner") == "primary_same_host_no_hedge"
+    assert res.timings_ms.get("hedge_winner") == "single_shot_no_hedge"
 
     # 2. FastDL mid-stream age-based hedge fires even when rem_left > 2
     payload = bytes(range(256)) * (4 * 4 * 1024)  # 4 x 16KB blocks = 64KB
@@ -1597,8 +1611,8 @@ def test_abc_optimizations_dynamic_hedge_eu_cwnd_and_quality_options(tmp_path, m
     assert any("tos-sg-up.tiktokcdn.com" in u for u in head_urls)
 
     # 3. EU >= 5 MB routes to 2-stream multi-chunk instead of single-stream 1-Shot
-    eu_file = tmp_path / "eu_8mb.mp4"
-    eu_file.write_bytes(b"e" * (int(8.5 * 1024 * 1024)))
+    eu_file = tmp_path / "eu_12mb.mp4"
+    eu_file.write_bytes(b"e" * (int(12.5 * 1024 * 1024)))
     up = tiktok_vod_uploader.TikTokVodUploader(
         session_cookies={"sessionid": "s"},
         proxy_cfg={"use_proxy": True, "proxy_string": "1.2.3.4:8080", "proxy_type": "http"},
@@ -1623,15 +1637,15 @@ def test_abc_optimizations_dynamic_hedge_eu_cwnd_and_quality_options(tmp_path, m
     assert res_eu.timings_ms["oneshot_used"] is False
     assert seen_calls == [("chunks", "tos-no1a16-up.tiktokcdn-eu.com"), ("commit", "tos-no1a16-up.tiktokcdn-eu.com")]
 
-    # 3b. EU 5.1 MB stays on 1-Shot (avoids Step 4 +1.1s penalty; threshold raised 5MB -> 8MB in v1.5.21)
-    assert tiktok_vod_uploader.PROXY_EU_MULTICHUNK_MIN_BYTES == 8 * 1024 * 1024
-    eu_5mb = tmp_path / "eu_5mb.mp4"
-    eu_5mb.write_bytes(b"e" * int(5.1 * 1024 * 1024))
+    # 3b. EU 8.7 MB stays on 1-Shot (avoids Step 4 +1.19s penalty; threshold raised 8MB -> 12MB)
+    assert tiktok_vod_uploader.PROXY_EU_MULTICHUNK_MIN_BYTES == 12 * 1024 * 1024
+    eu_8mb = tmp_path / "eu_8mb.mp4"
+    eu_8mb.write_bytes(b"e" * int(8.7 * 1024 * 1024))
     oneshot_called = []
-    monkeypatch.setattr(up, "step34_merged_single_shot", lambda *a, **kw: (oneshot_called.append(1) or {"vid": "v_eu5", "request_id": "r5", "video_meta": {"Width": 360, "Height": 640, "Duration": 139.0}}))
-    res_eu5 = up.upload_video(str(eu_5mb))
-    assert res_eu5.timings_ms["eu_2stream_selected"] is False
-    assert res_eu5.timings_ms["oneshot_used"] is True
+    monkeypatch.setattr(up, "step34_merged_single_shot", lambda *a, **kw: (oneshot_called.append(1) or {"vid": "v_eu8", "request_id": "r8", "video_meta": {"Width": 480, "Height": 854, "Duration": 124.0}}))
+    res_eu8 = up.upload_video(str(eu_8mb))
+    assert res_eu8.timings_ms["eu_2stream_selected"] is False
+    assert res_eu8.timings_ms["oneshot_used"] is True
     assert len(oneshot_called) == 1
 
     # 4. get_video_quality / set_video_quality support 360p, 480p, 720p, 1080p (isolated config)
