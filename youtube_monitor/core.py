@@ -2335,10 +2335,10 @@ def _register_detected_video(channel_id, video_id, published_iso, detected_iso, 
         and _monitor_started
     )
     if use_hot_direct:
-        channels_store.update_watermark(channel_id, pub_epoch)
         log(f"[{source}] HOT_DIRECT {video_id}@{channel_id}")
         _safe_trigger_prewarm_profile((meta or {}).get("profile_name", ""))
         _dispatch_hot_download_direct(channel_id, video_id, published_iso or None, detected_iso, source)
+        channels_store.update_watermark(channel_id, pub_epoch)
     else:
         download_queue.put((channel_id, video_id, published_iso or None, detected_iso))
         channels_store.update_watermark(channel_id, pub_epoch)

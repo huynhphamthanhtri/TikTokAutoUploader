@@ -1589,9 +1589,10 @@ def test_abc_optimizations_dynamic_hedge_eu_cwnd_and_quality_options(tmp_path, m
     from youtube_monitor import core as yt_core
     from youtube_monitor import fast_youtube_dl as fdl
 
-    # 1. v1.5.26 anti-storm FastDL settings: mid-hedge 0.85s, hard cap 3, extract hedge 0.22s, origin reprobe 0.90s
+    # 1. v1.5.27 FastDL settings: mid-hedge 0.85s, hard cap 3, extract hedge 0.15s, player prewarm 8s, origin reprobe 0.90s
     assert fdl.WORKSTEAL_MID_HEDGE_DELAY_SECONDS == 0.85
-    assert fdl.EXTRACT_HEDGE_DELAY_SECONDS == 0.22
+    assert fdl.EXTRACT_HEDGE_DELAY_SECONDS == 0.15
+    assert fdl._PLAYER_PREWARM_INTERVAL_SECONDS == 8.0
     assert fdl.ORIGIN_REPROBE_AFTER_SECONDS == 0.90
     assert fdl._max_hedged_blocks(4) == 3
     assert fdl._max_hedged_blocks(7) == 3
@@ -2186,6 +2187,8 @@ def test_v1525_extract_early_hedge_cuts_slow_player_call(monkeypatch):
     assert prd_data["videoDetails"]["title"] == "call-2"
     assert calls == 2
     assert est["extract_hedged"] == 1
+    assert est["extract_winner"] == 2
+    assert est["extract_c2_ms"] > 0
     assert elapsed < 0.45, f"extract hedge should rescue well before 0.55s, took {elapsed:.2f}s"
 
 
@@ -2234,6 +2237,62 @@ def test_v1525_prefetch_fetches_single_ticket_without_backup_log(tmp_path, monke
     assert out.vid == "v_single_1"
     assert out.timings_ms["backup_ticket"] is False
     assert all("có vé dự phòng" not in m for m in logs)
+
+
+def test_v1527_ram_cache_pending_write_and_confirm_prevents_miss(tmp_path, monkeypatch):
+    """Tái hiện Bug #1: async_save=True gọi cache trước khi file tồn tại -> vẫn hit RAM, khóa mtime sau replace."""
+    import fast_mp4_meta as fm
+    import tiktok_vod_uploader as vod
+
+    fm._RECENT_VIDEO_BYTES_CACHE.clear()
+    target = tmp_path / "async_video.mp4"
+    data = b"MP4DATA" * 1024  # 7 KB
+
+    # 1. File CHƯA tồn tại trên đĩa: old API (pending_write=False) miss, new API (pending_write=True) hit!
+    fm.cache_recent_video_buffer(target, data, pending_write=False)
+    assert fm.get_cached_video_buffer(target) is None
+
+    fm.cache_recent_video_buffer(target, data, pending_write=True)
+    assert fm.get_cached_video_buffer(target) == data
+
+    # 2. upload_video() đọc thẳng từ RAM NGAY CẢ KHI file chưa kịp ghi ra đĩa (total_size > 0, buf=RAM)!
+    vod._STS_AUTH_CACHE.clear()
+    vod._PREFETCH_APPLY_CACHE.clear()
+    logs = []
+    monkeypatch.setattr(
+        vod.TikTokVodUploader,
+        "get_or_refresh_upload_auth",
+        lambda self, force_refresh=False: (
+            {"access_key_id": "ak", "secret_access_key": "sk", "session_token": "st", "store_region": "us-east-1"},
+            True,
+        ),
+    )
+    monkeypatch.setattr(
+        vod.TikTokVodUploader,
+        "consume_prefetched_apply_pair",
+        lambda self, wait_timeout=5.0: [
+            {"vid": "v_ram_1", "store_uri": "tos/1", "upload_host": "tos19-up-useast5.tiktokcdn-us.com"}
+        ],
+    )
+    monkeypatch.setattr(
+        vod.TikTokVodUploader,
+        "step34_merged_single_shot",
+        lambda self, app_d, vb, ad: {"vid": app_d["vid"], "video_meta": {"Width": 480, "Height": 854, "Duration": 61.3}, "request_id": "r1"},
+    )
+    up = vod.TikTokVodUploader({"sessionid": "s_ram"}, None, status_callback=logs.append)
+    res = up.upload_video(target)
+    assert res.timings_ms["buffer_cache_hit"] is True
+    assert res.timings_ms["size_bytes"] == len(data)
+    assert any("host=tos19-up-useast5.tiktokcdn-us.com" in m and "buf=RAM" in m for m in logs)
+
+    # 3. Sau khi _persist_bg() ghi xong -> confirm_cached_video_buffer_stat khóa mtime_ns và vẫn hit
+    target.write_bytes(data)
+    fm.confirm_cached_video_buffer_stat(target, len(data))
+    assert fm.get_cached_video_buffer(target) == data
+
+    # 4. Nếu file khác dung lượng ghi đè lên đường dẫn đó -> invalidate an toàn (không trả nhầm bytes cũ)
+    target.write_bytes(b"DIFF" * 100)
+    assert fm.get_cached_video_buffer(target) is None
 
 
 

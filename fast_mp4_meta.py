@@ -23,8 +23,8 @@ _RAM_CACHE_LOCK = threading.Lock()
 _RAM_CACHE_MAX_ENTRIES = 2
 _RAM_CACHE_MAX_BYTES = 25 * 1024 * 1024
 _RAM_CACHE_TTL_SECONDS = 30.0
-# canonical_path -> (st_size, st_mtime_ns, stored_mono, bytes_data)
-_RECENT_VIDEO_BYTES_CACHE: "OrderedDict[str, Tuple[int, int, float, bytes]]" = OrderedDict()
+# canonical_path -> (st_size, st_mtime_ns_or_None_if_pending, stored_mono, bytes_data)
+_RECENT_VIDEO_BYTES_CACHE: "OrderedDict[str, Tuple[int, Optional[int], float, bytes]]" = OrderedDict()
 
 
 def _canon_key(path: str | Path) -> str:
@@ -34,26 +34,59 @@ def _canon_key(path: str | Path) -> str:
         return str(path)
 
 
-def cache_recent_video_buffer(path: str | Path, data: bytes) -> None:
-    """Lưu tạm bytes MP4 vừa tạo vào RAM (tối đa 2 file, <=25MB, TTL 30s) để tránh đọc lại NTFS."""
+def cache_recent_video_buffer(path: str | Path, data: bytes, *, pending_write: bool = False) -> None:
+    """Lưu tạm bytes MP4 vừa tạo vào RAM (tối đa 2 file, <=25MB, TTL 30s) để tránh đọc lại NTFS/USB.
+
+    Khi ``pending_write=True`` (dùng với ``async_save=True``), lưu trước với ``mtime_ns=None``
+    để upload đọc thẳng từ RAM ngay cả khi thread ghi nền chưa tạo xong file đích; sau khi
+    ``os.replace()`` xong gọi ``confirm_cached_video_buffer_stat()`` để khóa ``mtime_ns``.
+    """
     if not data or len(data) > _RAM_CACHE_MAX_BYTES:
         return
-    try:
-        st = os.stat(path)
-    except OSError:
-        return
-    if st.st_size != len(data):
-        return
+    st_mtime_ns: Optional[int] = None
+    if not pending_write:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return
+        if st.st_size != len(data):
+            return
+        st_mtime_ns = st.st_mtime_ns
+    else:
+        try:
+            st = os.stat(path)
+            if st.st_size == len(data):
+                st_mtime_ns = st.st_mtime_ns
+        except OSError:
+            st_mtime_ns = None
     key = _canon_key(path)
     with _RAM_CACHE_LOCK:
-        _RECENT_VIDEO_BYTES_CACHE[key] = (st.st_size, st.st_mtime_ns, time.monotonic(), data)
+        _RECENT_VIDEO_BYTES_CACHE[key] = (len(data), st_mtime_ns, time.monotonic(), data)
         _RECENT_VIDEO_BYTES_CACHE.move_to_end(key)
         while len(_RECENT_VIDEO_BYTES_CACHE) > _RAM_CACHE_MAX_ENTRIES:
             _RECENT_VIDEO_BYTES_CACHE.popitem(last=False)
 
 
+def confirm_cached_video_buffer_stat(path: str | Path, expected_size: int) -> None:
+    """Cập nhật mtime_ns cho entry pending sau khi thread async_save ghi xong file ra đĩa."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    if st.st_size != expected_size:
+        return
+    key = _canon_key(path)
+    with _RAM_CACHE_LOCK:
+        entry = _RECENT_VIDEO_BYTES_CACHE.get(key)
+        if entry is None:
+            return
+        c_size, _c_mtime_ns, stored_mono, data = entry
+        if c_size == expected_size:
+            _RECENT_VIDEO_BYTES_CACHE[key] = (c_size, st.st_mtime_ns, stored_mono, data)
+
+
 def get_cached_video_buffer(path: str | Path, consume: bool = False) -> Optional[bytes]:
-    """Lấy bytes từ RAM cache nếu file trên đĩa khớp tuyệt đối (size, mtime_ns) và còn hạn."""
+    """Lấy bytes từ RAM cache nếu còn hạn và khớp tuyệt đối (size, mtime_ns) hoặc đang pending_write."""
     key = _canon_key(path)
     with _RAM_CACHE_LOCK:
         entry = _RECENT_VIDEO_BYTES_CACHE.get(key)
@@ -66,13 +99,24 @@ def get_cached_video_buffer(path: str | Path, consume: bool = False) -> Optional
     try:
         st = os.stat(path)
     except OSError:
+        if c_mtime_ns is None:
+            # async_save chưa ghi xong file đích -> vẫn phục vụ an toàn từ RAM
+            if consume:
+                with _RAM_CACHE_LOCK:
+                    _RECENT_VIDEO_BYTES_CACHE.pop(key, None)
+            return data
         with _RAM_CACHE_LOCK:
             _RECENT_VIDEO_BYTES_CACHE.pop(key, None)
         return None
-    if st.st_size != c_size or st.st_mtime_ns != c_mtime_ns:
+    if st.st_size != c_size or (c_mtime_ns is not None and st.st_mtime_ns != c_mtime_ns):
         with _RAM_CACHE_LOCK:
             _RECENT_VIDEO_BYTES_CACHE.pop(key, None)
         return None
+    if c_mtime_ns is None:
+        with _RAM_CACHE_LOCK:
+            cur = _RECENT_VIDEO_BYTES_CACHE.get(key)
+            if cur is not None and cur[0] == st.st_size and cur[1] is None:
+                _RECENT_VIDEO_BYTES_CACHE[key] = (cur[0], st.st_mtime_ns, cur[2], cur[3])
     if consume:
         with _RAM_CACHE_LOCK:
             _RECENT_VIDEO_BYTES_CACHE.pop(key, None)

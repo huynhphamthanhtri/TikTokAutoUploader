@@ -667,6 +667,7 @@ class PredictiveScheduler:
         detected_count = 0
         now_iso = self.clock().isoformat()
         use_activities = bool(prefer_activities or source in ("API_HOT_POLL", "API_PREDICTIVE"))
+        _ep_tag = "uu"
 
         try:
             if self._use_mocked_google_client():
@@ -681,6 +682,7 @@ class PredictiveScheduler:
                     _call_pred,
                     action_desc=f"predictive_poll {channel_id}",
                 )
+                _ep_tag = "uu_mock"
             elif use_activities:
                 with self._lock:
                     seq = self._poll_seq_by_channel.get(channel_id, 0) + 1
@@ -693,24 +695,28 @@ class PredictiveScheduler:
                         max_results=max_results,
                         action_desc=f"interleaved_playlist {channel_id}",
                     )
+                    _ep_tag = "uu"
                 else:
                     resp = self._fetch_activities_rest(
                         channel_id=channel_id,
                         max_results=max_results,
                         action_desc=f"hot_activities {channel_id}",
                     )
+                    _ep_tag = "act"
                     if not (resp.get("items") or []):
                         resp = self._fetch_playlist_items_rest(
                             uploads_id=uploads_id,
                             max_results=max_results,
                             action_desc=f"fallback_playlist {channel_id}",
                         )
+                        _ep_tag = "fb_uu"
             else:
                 resp = self._fetch_playlist_items_rest(
                     uploads_id=uploads_id,
                     max_results=max_results,
                     action_desc=f"predictive_poll {channel_id}",
                 )
+                _ep_tag = "uu"
 
             self._record_poll_health(is_error=False)
             items = resp.get("items", [])
@@ -724,10 +730,16 @@ class PredictiveScheduler:
                     enqueued = self.on_video_detected(channel_id, vid, pub, now_iso, source)
                     if enqueued:
                         detected_count += 1
+                        _ep_msg = f"[{source}] HIT {vid}@{channel_id} ep={_ep_tag}"
+                        logger.info(_ep_msg)
+                        if hasattr(self, "log_fn") and callable(self.log_fn):
+                            try:
+                                self.log_fn(_ep_msg)
+                            except Exception:
+                                pass
                         self._update_channel_learned_schedule(channel_id, pub)
                         if self.record_detection(channel_id, vid, current):
                             break
-                        logger.info(f"[{source}] Phát hiện video mới {vid} kênh {channel_id}")
 
         except Exception as e:
             self._record_poll_health(is_error=True)

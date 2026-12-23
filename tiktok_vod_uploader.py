@@ -1288,9 +1288,10 @@ class TikTokVodUploader:
             raise VodUploadError(f"1-Shot Step 3+4 thất bại: {exc}") from exc
         parsed = self._parse_commit_response(resp, fallback_vid=apply_data.get("vid") or "")
         vm = parsed.get("video_meta") or {}
+        _h_short = str(apply_data.get("upload_host") or "").split("-", 1)[0]
         self._log(
             f"Bước 3+4 (1-Shot): Upload & ghép mảnh hoàn tất "
-            f"(Vid: {parsed.get('vid', '')}, {vm.get('Width', 0)}x{vm.get('Height', 0)}, {vm.get('Duration', 0)}s)"
+            f"(Vid: {parsed.get('vid', '')}, {vm.get('Width', 0)}x{vm.get('Height', 0)}, {vm.get('Duration', 0)}s | host={_h_short})"
         )
         return parsed
 
@@ -1403,7 +1404,8 @@ class TikTokVodUploader:
     def upload_video(self, video_path: str | Path) -> VodUploadResult:
         t_vod0 = time.perf_counter()
         vpath = Path(video_path)
-        total_size = vpath.stat().st_size if vpath.is_file() else 0
+        cached_bytes_early = get_cached_video_buffer(vpath, consume=False)
+        total_size = len(cached_bytes_early) if cached_bytes_early else (vpath.stat().st_size if vpath.is_file() else 0)
         timings: Dict[str, Any] = {"size_bytes": total_size}
         px_key = format_proxy_url(self.proxy_cfg) or "direct"
         # 1. Chờ/dùng cặp phiên Apply + STS Auth đã pre-fetch song song trước khi rơi vào cold Step 1
@@ -1488,6 +1490,10 @@ class TikTokVodUploader:
                 timings["oneshot_ms"] = oneshot_ms
                 timings["upload_host"] = win_host
                 timings["vod_total_ms"] = round((time.perf_counter() - t_vod0) * 1000.0, 1)
+                _buf_lbl = "RAM" if timings.get("buffer_cache_hit") else "DISK"
+                self._log(
+                    f"  -> 1-Shot chi tiết: {oneshot_ms:.0f}ms | host={win_host} | buf={_buf_lbl}"
+                )
 
                 return VodUploadResult(
                     vid=commit_data.get("vid") or apply_data["vid"],

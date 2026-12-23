@@ -22,7 +22,7 @@ class VideoStateStore:
         conn = sqlite3.connect(str(self.path), timeout=15)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     @contextmanager

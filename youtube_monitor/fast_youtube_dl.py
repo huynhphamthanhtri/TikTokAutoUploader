@@ -37,6 +37,7 @@ from urllib3.poolmanager import PoolManager as _Urllib3PoolManager
 
 from fast_mp4_meta import (
     cache_recent_video_buffer,
+    confirm_cached_video_buffer_stat,
     get_fast_mp4_metadata,
     get_fast_mp4_metadata_from_bytes,
 )
@@ -74,7 +75,7 @@ WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.85 # Revert từ 0.60s (v1.5.25 gây bão 
 WORKSTEAL_MAX_HEDGED_BLOCKS = 3         # Revert cứng 3 vé cứu/stream (v1.5.25 động 5..8 tự bóp băng thông)
 R0_HEDGE_DELAY_SECONDS = 0.35           # Cứu sớm r0 (467-894ms trên live) mà vẫn giữ an toàn pre-resolve 302
 ORIGIN_REPROBE_AFTER_SECONDS = 0.90     # Khi r0=302 sang edge xa còn >2 block sau 0.9s, probe lại URL gốc 1KB
-EXTRACT_HEDGE_DELAY_SECONDS = 0.22      # Hedge sớm /youtubei/v1/player khi call đầu quá 220ms (0 quota API v3)
+EXTRACT_HEDGE_DELAY_SECONDS = 0.15      # Hedge sớm /youtubei/v1/player khi call đầu quá 150ms (0 quota API v3)
 
 
 def _max_hedged_blocks(total_blocks: int) -> int:
@@ -92,7 +93,7 @@ _AAC_MF_LOCK = threading.Lock()
 _LAST_GGC_HOST: str = ""
 _LAST_YT_IP_FAMILY: str = ""
 _LAST_PLAYER_PREWARM_MONO: float = 0.0
-_PLAYER_PREWARM_INTERVAL_SECONDS: float = 15.0
+_PLAYER_PREWARM_INTERVAL_SECONDS: float = 8.0
 _PLAYER_PREWARM_LOCK = threading.Lock()
 _IPV6_PROBE_LOCK = threading.Lock()
 _IPV6_PROBE_TS: float = 0.0
@@ -454,30 +455,54 @@ def _fetch_dual_innertube_players(
             and hedge_delay > 0
         )
         ext_hedged = 0
+        ext_winner = 1
+        ext_c1_ms = 0.0
+        ext_c2_ms = 0.0
         if can_hedge_ext:
+            t_c1_start = time.perf_counter()
             ex = ThreadPoolExecutor(max_workers=2)
             try:
                 f1 = ex.submit(_safe_call, _innertube_ios_producer_player)
                 done1, _ = wait({f1}, timeout=hedge_delay, return_when=FIRST_COMPLETED)
                 if done1:
                     prd = f1.result()
+                    ext_c1_ms = round((time.perf_counter() - t_c1_start) * 1000.0, 1)
                 else:
                     ext_hedged = 1
+                    t_c2_start = time.perf_counter()
                     f2 = ex.submit(_safe_call, _innertube_ios_producer_player)
                     done2, _ = wait({f1, f2}, return_when=FIRST_COMPLETED)
                     first_f = next(iter(done2))
                     other_f = f2 if first_f is f1 else f1
+                    now_win = time.perf_counter()
+                    if first_f is f1:
+                        ext_winner = 1
+                        ext_c1_ms = round((now_win - t_c1_start) * 1000.0, 1)
+                    else:
+                        ext_winner = 2
+                        ext_c2_ms = round((now_win - t_c2_start) * 1000.0, 1)
                     prd = first_f.result()
                     if not _is_ok_player(prd):
                         alt = other_f.result()
                         if _is_ok_player(alt) or (prd is None and alt is not None):
                             prd = alt
+                            ext_winner = 2 if other_f is f2 else 1
+                        now_alt = time.perf_counter()
+                        if other_f is f1:
+                            ext_c1_ms = round((now_alt - t_c1_start) * 1000.0, 1)
+                        else:
+                            ext_c2_ms = round((now_alt - t_c2_start) * 1000.0, 1)
             finally:
                 ex.shutdown(wait=False)
         else:
+            t_c1_start = time.perf_counter()
             prd = _safe_call(_innertube_ios_producer_player)
+            ext_c1_ms = round((time.perf_counter() - t_c1_start) * 1000.0, 1)
         if extract_stats_out is not None:
             extract_stats_out["extract_hedged"] = ext_hedged
+            extract_stats_out["extract_winner"] = ext_winner
+            extract_stats_out["extract_c1_ms"] = ext_c1_ms
+            extract_stats_out["extract_c2_ms"] = ext_c2_ms
         if _is_ok_player(prd):
             return None, prd
         # Fallback hiếm khi IOS_PRODUCER lỗi playability
@@ -1184,10 +1209,11 @@ def fast_download_and_prepare(
             final_path = str(dest_dir / f"{video_id}.mp4")
 
         import shutil
-        cache_recent_video_buffer(final_path, out_bytes)
         async_save = os.environ.get("FASTDL_ASYNC_SAVE", "1") != "0"
-        if async_save and not is_under_short:
-            # Mặc định lưu file ra đĩa nền (API upload đọc thẳng từ RAM buffer -> cắt ~200-280ms handoff trên ổ chậm/USB)
+        use_async_save = bool(async_save and not is_under_short)
+        cache_recent_video_buffer(final_path, out_bytes, pending_write=use_async_save)
+        if use_async_save:
+            # Mặc định lưu file ra đĩa nền (API upload đọc thẳng từ RAM buffer -> cắt ~200-350ms handoff trên ổ USB/HDD)
             _dst_final = str(final_path)
             _save_bytes = out_bytes
 
@@ -1196,9 +1222,11 @@ def fast_download_and_prepare(
                 try:
                     Path(tmp_dst).write_bytes(_save_bytes)
                     os.replace(tmp_dst, _dst_final)
+                    confirm_cached_video_buffer_stat(_dst_final, len(_save_bytes))
                 except Exception:
                     try:
                         Path(_dst_final).write_bytes(_save_bytes)
+                        confirm_cached_video_buffer_stat(_dst_final, len(_save_bytes))
                     except Exception:
                         pass
                     finally:
@@ -1211,11 +1239,15 @@ def fast_download_and_prepare(
             threading.Thread(target=_persist_bg, name=f"fastdl-save-{video_id}", daemon=True).start()
         else:
             shutil.move(str(out_stage), str(final_path))
+            cache_recent_video_buffer(final_path, out_bytes, pending_write=False)
 
     t_done = time.perf_counter()
     timings = {
         "extract_ms": round((t_ext - t0) * 1000.0, 1),
         "extract_hedged": int(ext_stats.get("extract_hedged") or 0),
+        "extract_winner": int(ext_stats.get("extract_winner") or 1),
+        "extract_c1_ms": float(ext_stats.get("extract_c1_ms") or 0.0),
+        "extract_c2_ms": float(ext_stats.get("extract_c2_ms") or 0.0),
         "dl_and_audio_slowmo_ms": round((t_dl_and_aud - t_ext) * 1000.0, 1),
         "video_dl_ms": float(v_dl_stats.get("wall_ms") or 0.0),
         "audio_ff_overlapped_ms": round(audio_ff_ms, 1),
@@ -1241,8 +1273,13 @@ def fast_download_and_prepare(
     }
     v_client_lbl = "IOS" if v_ua == IOS_UA else "IOS_PRODUCER"
     _sz_final = len(out_bytes) if (async_save and not is_under_short) else os.path.getsize(final_path)
+    _ext_tag = (
+        f"h{timings['extract_hedged']}(w{timings['extract_winner']})"
+        if timings["extract_hedged"]
+        else f"h{timings['extract_hedged']}"
+    )
     summary_msg = (
-        f"[FastDL] {video_id} OK: ext={timings['extract_ms']:.0f}ms/h{timings['extract_hedged']} "
+        f"[FastDL] {video_id} OK: ext={timings['extract_ms']:.0f}ms/{_ext_tag} "
         f"dl+aud={timings['dl_and_audio_slowmo_ms']:.0f}ms vid_dl={timings['video_dl_ms']:.0f}ms aud={timings['audio_dl_ms']:.0f}ms "
         f"r0={timings['v_r0_ms']:.0f}ms/{timings['v_r0_code']}/h{timings['v_r0_h']} "
         f"a_r0={timings['a_r0_ms']:.0f}ms/{timings['a_r0_code']}/h{timings['a_r0_h']} "

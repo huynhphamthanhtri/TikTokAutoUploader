@@ -481,7 +481,7 @@ class DeliveryRegistry:
                         rec.error_detail = None
                         self._records[did] = rec
                         self._path_index[c] = did
-                        self.save()
+                        self.save(async_write=True)
                         return True, rec, "reclaimed"
                 if rec is not None:
                     backfilled = self._backfill_youtube_identity_unlocked(rec, profile_name, channel_id, youtube_video_id)
@@ -515,7 +515,7 @@ class DeliveryRegistry:
                     rec.error_detail = None
                     self._records[did] = rec
                     self._path_index[c] = did
-                    self.save()
+                    self.save(async_write=True)
                     return True, rec, "claimed"
             rec = DeliveryRecord(
                 delivery_id=did,
