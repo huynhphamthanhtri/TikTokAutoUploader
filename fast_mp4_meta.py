@@ -52,13 +52,9 @@ def cache_recent_video_buffer(path: str | Path, data: bytes, *, pending_write: b
         if st.st_size != len(data):
             return
         st_mtime_ns = st.st_mtime_ns
-    else:
-        try:
-            st = os.stat(path)
-            if st.st_size == len(data):
-                st_mtime_ns = st.st_mtime_ns
-        except OSError:
-            st_mtime_ns = None
+    # Khi pending_write=True: luôn giữ st_mtime_ns=None cho tới khi
+    # confirm_cached_video_buffer_stat() chạy SAU os.replace(), tránh khóa nhầm
+    # mtime_ns của file cũ trùng tên/trùng dung lượng trên đĩa.
     key = _canon_key(path)
     with _RAM_CACHE_LOCK:
         _RECENT_VIDEO_BYTES_CACHE[key] = (len(data), st_mtime_ns, time.monotonic(), data)
@@ -112,11 +108,6 @@ def get_cached_video_buffer(path: str | Path, consume: bool = False) -> Optional
         with _RAM_CACHE_LOCK:
             _RECENT_VIDEO_BYTES_CACHE.pop(key, None)
         return None
-    if c_mtime_ns is None:
-        with _RAM_CACHE_LOCK:
-            cur = _RECENT_VIDEO_BYTES_CACHE.get(key)
-            if cur is not None and cur[0] == st.st_size and cur[1] is None:
-                _RECENT_VIDEO_BYTES_CACHE[key] = (cur[0], st.st_mtime_ns, cur[2], cur[3])
     if consume:
         with _RAM_CACHE_LOCK:
             _RECENT_VIDEO_BYTES_CACHE.pop(key, None)

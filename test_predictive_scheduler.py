@@ -537,6 +537,210 @@ class TestPredictiveScheduler(unittest.TestCase):
         self.assertTrue(any("WindowHealth:" in msg and "req=12/" in msg and "max_gap=" in msg and "err=0/60s" in msg for msg in cm_info.output), cm_info.output)
         self.assertTrue(any("WindowHealth:" in msg and "req=12/" in msg for msg in emitted), emitted)
 
+    def test_api_hot_poll_continues_after_detection_in_active_window(self):
+        """Tái hiện bug P0 Máy 1 (20:48:35 req=0/30s): API_HOT_POLL phải quét tiếp dù cửa sổ lịch đã completed."""
+        from datetime import datetime, timezone
+        from youtube_monitor.predictive_scheduler import PredictiveScheduler
+
+        now_dt = datetime(2026, 12, 23, 13, 48, 24, tzinfo=timezone.utc)  # 20:48 ICT
+        cid = "UCaaFDideMQlPqtZized4kIQ"
+        meta = {
+            "active": True,
+            "hot_poll": True,
+            "timezone": "Asia/Ho_Chi_Minh",
+            "last_known_video_id": "OLDVID00001",
+            "seen": set(),
+            "manual_windows": [
+                {
+                    "id": "w_2045",
+                    "start_time": "20:40",
+                    "end_time": "21:10",
+                    "days": [0, 1, 2, 3, 4, 5, 6],
+                    "enabled": True,
+                    "source": "MANUAL",
+                    "locked": True,
+                }
+            ],
+        }
+
+        class _Store:
+            def all_items(self):
+                return {cid: meta}
+
+            def get_meta(self, c):
+                return meta if c == cid else {}
+
+            def update_meta(self, c, **kw):
+                if c == cid:
+                    meta.update(kw)
+
+        feed = {"items": [{"contentDetails": {"videoId": "E2JEVo13S_Q", "videoPublishedAt": "2026-12-23T13:48:23Z"}}]}
+        seen_vids = []
+
+        class _KM:
+            def get_active_keys(self):
+                return ["FAKE_KEY"]
+
+            def get_keys(self):
+                return ["FAKE_KEY"]
+
+            def execute_with_pool(self, fn, action_desc=""):
+                return feed
+
+        def _on_det(c, v, p, d, src):
+            seen_vids.append((v, src))
+            meta["seen"].add(v)
+            return True
+
+        sched = PredictiveScheduler(
+            channels_store=_Store(),
+            key_manager=_KM(),
+            on_video_detected=_on_det,
+            settings_provider=lambda: {"poll_interval_seconds": 0.5, "stop_after_detection": True},
+            clock=lambda: now_dt,
+        )
+        sched._use_mocked_google_client = lambda: False
+        sched._fetch_activities_rest = lambda **kw: feed
+        sched._fetch_playlist_items_rest = lambda **kw: feed
+        sched._has_usable_api_key = lambda: True
+
+        # Video #1 completes the active window
+        self.assertEqual(sched.poll_channel_via_api(cid, source="API_HOT_POLL"), 1)
+        self.assertTrue(sched._window_completed(cid))
+
+        # Video #2 arrives while window is marked completed:
+        # - API_PREDICTIVE MUST respect stop_after_detection and skip
+        feed = {"items": [{"contentDetails": {"videoId": "5phxlwqo1Mg", "videoPublishedAt": "2026-12-23T13:48:59Z"}}]}
+        self.assertEqual(sched.poll_channel_via_api(cid, source="API_PREDICTIVE"), 0)
+        # - API_HOT_POLL MUST keep polling and catch video #2 & video #3!
+        self.assertEqual(sched.poll_channel_via_api(cid, source="API_HOT_POLL"), 1)
+        feed = {"items": [{"contentDetails": {"videoId": "jj-AXaIHdws", "videoPublishedAt": "2026-12-23T13:50:22Z"}}]}
+        self.assertEqual(sched.poll_channel_via_api(cid, source="API_HOT_POLL"), 1)
+        self.assertEqual(seen_vids, [
+            ("E2JEVo13S_Q", "API_HOT_POLL"),
+            ("5phxlwqo1Mg", "API_HOT_POLL"),
+            ("jj-AXaIHdws", "API_HOT_POLL"),
+        ])
+
+        # Burst of 2 new videos in ONE API_HOT_POLL response -> both caught immediately (no break!)
+        feed = {
+            "items": [
+                {"contentDetails": {"videoId": "BURST_NEW_2", "videoPublishedAt": "2026-12-23T13:51:01Z"}},
+                {"contentDetails": {"videoId": "BURST_OLD_1", "videoPublishedAt": "2026-12-23T13:51:00Z"}},
+            ]
+        }
+        self.assertEqual(sched.poll_channel_via_api(cid, source="API_HOT_POLL"), 2)
+        self.assertEqual([v for v, _ in seen_vids[-2:]], ["BURST_OLD_1", "BURST_NEW_2"])
+
+    def test_api_hot_poll_run_loop_keeps_polling_after_window_completed(self):
+        """Integration test trên run_loop() thật: hot_poll=True vẫn gọi API sau khi bắt video #1 trong cửa sổ lịch."""
+        import threading
+        import time
+        from datetime import datetime, timezone
+        from youtube_monitor.predictive_scheduler import PredictiveScheduler
+
+        now_dt = datetime(2026, 12, 23, 13, 48, 24, tzinfo=timezone.utc)
+        cid = "UCaaFDideMQlPqtZized4kIQ"
+        meta = {
+            "active": True,
+            "hot_poll": True,
+            "timezone": "Asia/Ho_Chi_Minh",
+            "last_known_video_id": "OLDVID00000",
+            "seen": set(),
+            "manual_windows": [
+                {
+                    "id": "w_2045",
+                    "start_time": "20:40",
+                    "end_time": "21:10",
+                    "days": [0, 1, 2, 3, 4, 5, 6],
+                    "enabled": True,
+                    "source": "MANUAL",
+                    "locked": True,
+                }
+            ],
+        }
+
+        class _Store:
+            def all_items(self):
+                return {cid: meta}
+
+            def get_meta(self, c):
+                return meta if c == cid else {}
+
+            def update_meta(self, c, **kw):
+                if c == cid:
+                    meta.update(kw)
+
+        class _KM:
+            def get_active_keys(self):
+                return ["FAKE_KEY"]
+
+            def get_keys(self):
+                return ["FAKE_KEY"]
+
+            def get_all_status(self):
+                return [{"status": "ACTIVE"}]
+
+        state = {"stage": 0, "poll_calls": 0}
+        stages = [
+            "E2JEVo13S_Q",
+            "5phxlwqo1Mg",
+            "jj-AXaIHdws",
+        ]
+        detected = []
+        done_ev = threading.Event()
+        stop_ev = threading.Event()
+
+        def _fake_fetch(**_kw):
+            state["poll_calls"] += 1
+            idx = min(state["stage"], len(stages) - 1)
+            vid = stages[idx]
+            return {"items": [{"contentDetails": {"videoId": vid, "videoPublishedAt": "2026-12-23T13:48:23Z"}}]}
+
+        def _on_det(c, v, p, d, src):
+            detected.append((v, src))
+            meta["seen"].add(v)
+            state["stage"] += 1
+            if len(detected) >= 3:
+                done_ev.set()
+            return True
+
+        sched = PredictiveScheduler(
+            channels_store=_Store(),
+            key_manager=_KM(),
+            on_video_detected=_on_det,
+            stop_event=stop_ev,
+            settings_provider=lambda: {
+                "poll_interval_seconds": 0.1,
+                "hot_poll_interval_seconds": 0.1,
+                "stop_after_detection": True,
+            },
+            clock=lambda: now_dt,
+        )
+        sched._use_mocked_google_client = lambda: False
+        sched._fetch_activities_rest = _fake_fetch
+        sched._fetch_playlist_items_rest = _fake_fetch
+        sched._has_usable_api_key = lambda: True
+        sched.ping_all_active_hubs_async = lambda: False
+        sched._last_safety_net_at = time.time() + 3600.0
+
+        t = threading.Thread(target=sched.run_loop, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(done_ev.wait(timeout=3.0), f"poll_calls={state['poll_calls']} detected={detected}")
+        finally:
+            stop_ev.set()
+            sched._wake_event.set()
+            t.join(timeout=2.0)
+
+        self.assertTrue(sched._window_completed(cid))
+        self.assertGreaterEqual(state["poll_calls"], 3)
+        self.assertEqual(detected, [
+            ("E2JEVo13S_Q", "API_HOT_POLL"),
+            ("5phxlwqo1Mg", "API_HOT_POLL"),
+            ("jj-AXaIHdws", "API_HOT_POLL"),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

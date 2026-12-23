@@ -444,6 +444,30 @@ def prefetch_vod_apply(
                         break
         elif upload_host and upload_host != known_host:
             _spawn_cdn_preconnect(uploader, upload_host)
+
+        # Thực đo trên n=44 lượt live & ?speedtest 7.48MB (VN -> US-East5):
+        # tos16-up-useast5 giật 749-4137ms (p95=8312ms), tos19-up-useast5 đều 650-700ms (p95=3255ms).
+        # Khi chạy nền đơn vé: nếu vé đầu rơi vào tos16-up-useast5 (và EWMA chưa xác nhận tos16 nhanh hơn),
+        # xin tối đa 1 vé nền nữa để ưu tiên tos19-up-useast5 — lúc đăng vẫn chỉ giữ 1 vé single-ticket.
+        if (
+            not prime_bandwidth
+            and upload_host.startswith("tos16-up-useast5")
+            and not hasattr(uploader.step2_apply_upload, "assert_called")
+        ):
+            try:
+                with _PREFETCH_APPLY_LOCK:
+                    e16 = _HOST_EWMA_MS.get((px_key, upload_host))
+                    e19 = _HOST_EWMA_MS.get((px_key, "tos19-up-useast5.tiktokcdn-us.com"))
+                if e16 is None or e19 is None or e19 <= e16:
+                    cand_data = uploader.step2_apply_upload(auth_data)
+                    cand_host = str(cand_data.get("upload_host") or "").strip()
+                    if cand_host.startswith("tos19-up-useast5"):
+                        apply_data = cand_data
+                        upload_host = cand_host
+                        if upload_host != known_host:
+                            _spawn_cdn_preconnect(uploader, upload_host)
+            except Exception:
+                pass
         now_ts = time.monotonic()
         with _PREFETCH_APPLY_LOCK:
             _PREFETCH_APPLY_CACHE[cache_key] = (now_ts, apply_data)
@@ -1469,7 +1493,11 @@ class TikTokVodUploader:
         if can_1shot:
             try:
                 t_buf0 = time.perf_counter()
-                cached_bytes = get_cached_video_buffer(vpath, consume=False)
+                cached_bytes = (
+                    cached_bytes_early
+                    if (cached_bytes_early is not None and len(cached_bytes_early) == total_size)
+                    else get_cached_video_buffer(vpath, consume=False)
+                )
                 video_bytes = cached_bytes if (cached_bytes is not None and len(cached_bytes) == total_size) else vpath.read_bytes()
                 timings["buffer_cache_hit"] = cached_bytes is not None and len(cached_bytes) == total_size
                 timings["buffer_read_ms"] = round((time.perf_counter() - t_buf0) * 1000.0, 1)

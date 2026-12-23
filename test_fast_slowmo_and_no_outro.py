@@ -1589,11 +1589,11 @@ def test_abc_optimizations_dynamic_hedge_eu_cwnd_and_quality_options(tmp_path, m
     from youtube_monitor import core as yt_core
     from youtube_monitor import fast_youtube_dl as fdl
 
-    # 1. v1.5.27 FastDL settings: mid-hedge 0.85s, hard cap 3, extract hedge 0.15s, player prewarm 8s, origin reprobe 0.90s
+    # 1. v1.5.28 FastDL settings: mid-hedge 0.85s, hard cap 3, extract hedge 0.15s, player prewarm 8s, origin reprobe disabled (0.0)
     assert fdl.WORKSTEAL_MID_HEDGE_DELAY_SECONDS == 0.85
     assert fdl.EXTRACT_HEDGE_DELAY_SECONDS == 0.15
     assert fdl._PLAYER_PREWARM_INTERVAL_SECONDS == 8.0
-    assert fdl.ORIGIN_REPROBE_AFTER_SECONDS == 0.90
+    assert fdl.ORIGIN_REPROBE_AFTER_SECONDS == 0.0
     assert fdl._max_hedged_blocks(4) == 3
     assert fdl._max_hedged_blocks(7) == 3
     assert fdl._max_hedged_blocks(8) == 3
@@ -2293,6 +2293,191 @@ def test_v1527_ram_cache_pending_write_and_confirm_prevents_miss(tmp_path, monke
     # 4. Nếu file khác dung lượng ghi đè lên đường dẫn đó -> invalidate an toàn (không trả nhầm bytes cũ)
     target.write_bytes(b"DIFF" * 100)
     assert fm.get_cached_video_buffer(target) is None
+
+
+def test_v1528_pending_write_ignores_same_size_stale_file_mtime(tmp_path):
+    """Cùng tên + cùng dung lượng (re-test video giống hệt): pending_write=True không được khóa mtime file cũ."""
+    import os
+    import fast_mp4_meta as fm
+
+    fm._RECENT_VIDEO_BYTES_CACHE.clear()
+    target = tmp_path / "same_name.mp4"
+    old_data = b"OLD_" * 2000  # 8000 bytes
+    new_data = b"NEW_" * 2000  # 8000 bytes (trùng kích thước!)
+    target.write_bytes(old_data)
+    old_st = target.stat()
+
+    # Cache bản mới trước khi thread nền os.replace() xong
+    fm.cache_recent_video_buffer(target, new_data, pending_write=True)
+    # Call #1 trước khi replace -> phải trả new_data
+    assert fm.get_cached_video_buffer(target) == new_data
+
+    # Mô phỏng thread nền os.replace() xong với mtime_ns mới trước khi gọi confirm
+    target.write_bytes(new_data)
+    os.utime(target, ns=(old_st.st_atime_ns, old_st.st_mtime_ns + 5_000_000))
+    # Call #2 trước confirm -> VẪN PHẢI hit RAM (không miss do mtime cũ!)
+    assert fm.get_cached_video_buffer(target) == new_data
+
+    # Sau confirm -> khóa đúng mtime_ns mới và vẫn hit
+    fm.confirm_cached_video_buffer_stat(target, len(new_data))
+    assert fm.get_cached_video_buffer(target) == new_data
+    # Nếu file đổi mtime sau khi đã confirm -> invalidate an toàn
+    os.utime(target, ns=(old_st.st_atime_ns, old_st.st_mtime_ns + 15_000_000))
+    assert fm.get_cached_video_buffer(target) is None
+
+
+def test_v1528_prefetch_prefers_tos19_over_tos16_single_ticket(monkeypatch):
+    """Nếu vé đầu là tos16-up-useast5, nền thử xin thêm 1 vé ưu tiên tos19; tôn trọng EWMA và bỏ qua EU."""
+    import tiktok_vod_uploader as vod
+
+    vod._PREFETCH_APPLY_CACHE.clear()
+    vod._PREFETCH_BACKUP_CACHE.clear()
+    vod._HOST_EWMA_MS.clear()
+    monkeypatch.setattr(
+        vod.TikTokVodUploader,
+        "get_or_refresh_upload_auth",
+        lambda self, force_refresh=False: ({"user_id": "u1"}, True),
+    )
+    monkeypatch.setattr(vod, "_spawn_cdn_preconnect", lambda *_a, **_kw: None)
+
+    # Case 1: tos16 -> tos19 => chọn tos19, không tạo backup ticket
+    seq = iter([
+        {"upload_host": "tos16-up-useast5.tiktokcdn-us.com", "vid": "v16", "store_uri": "u16"},
+        {"upload_host": "tos19-up-useast5.tiktokcdn-us.com", "vid": "v19", "store_uri": "u19"},
+    ])
+    calls = []
+    monkeypatch.setattr(vod.TikTokVodUploader, "step2_apply_upload", lambda self, _a: (calls.append(1) or next(seq)))
+    res = vod.prefetch_vod_apply({"sessionid": "s_tos19"}, proxy_cfg=None, prime_bandwidth=False)
+    assert res["upload_host"] == "tos19-up-useast5.tiktokcdn-us.com"
+    assert len(calls) == 2
+    assert len(vod._PREFETCH_BACKUP_CACHE) == 0
+
+    # Case 2: EWMA chứng minh tos16 nhanh hơn tos19 => giữ nguyên tos16 (1 call duy nhất)
+    vod._PREFETCH_APPLY_CACHE.clear()
+    vod._HOST_EWMA_MS[("direct", "tos16-up-useast5.tiktokcdn-us.com")] = 900.0
+    vod._HOST_EWMA_MS[("direct", "tos19-up-useast5.tiktokcdn-us.com")] = 1800.0
+    calls.clear()
+    monkeypatch.setattr(
+        vod.TikTokVodUploader,
+        "step2_apply_upload",
+        lambda self, _a: (calls.append(1) or {"upload_host": "tos16-up-useast5.tiktokcdn-us.com", "vid": "v16_fast", "store_uri": "u16"}),
+    )
+    res2 = vod.prefetch_vod_apply({"sessionid": "s_tos19_ewma"}, proxy_cfg=None, prime_bandwidth=False)
+    assert res2["upload_host"] == "tos16-up-useast5.tiktokcdn-us.com"
+    assert len(calls) == 1
+
+    # Case 3: Host EU (no1a) => không retry
+    vod._PREFETCH_APPLY_CACHE.clear()
+    vod._HOST_EWMA_MS.clear()
+    calls.clear()
+    monkeypatch.setattr(
+        vod.TikTokVodUploader,
+        "step2_apply_upload",
+        lambda self, _a: (calls.append(1) or {"upload_host": "tos-no1a-up.tiktokcdn-eu.com", "vid": "v_eu", "store_uri": "u_eu"}),
+    )
+    res3 = vod.prefetch_vod_apply({"sessionid": "s_eu"}, proxy_cfg=None, prime_bandwidth=False)
+    assert res3["upload_host"] == "tos-no1a-up.tiktokcdn-eu.com"
+    assert len(calls) == 1
+    vod._HOST_EWMA_MS.clear()
+
+
+def test_v1528_worksteal_block_size_1mb_single_wave():
+    """Đảm bảo block size mặc định là 1MB để 480p (~7.5MB) và audio 140 (~0.97MB) chạy 1 đợt trên cold 302."""
+    assert fast_youtube_dl.WORKSTEAL_BLOCK_BYTES == 1024 * 1024
+    assert fast_youtube_dl.WORKSTEAL_MAX_HEDGED_BLOCKS == 3
+    assert fast_youtube_dl.WORKSTEAL_MID_HEDGE_DELAY_SECONDS == 0.85
+
+
+def test_v1528_h2_hedge_uses_independent_tcp_session(monkeypatch):
+    """Vé hedge trên HTTP/2 phải đi qua _get_yt_h2_hedge_session() để phá TCP head-of-line blocking."""
+    import time
+
+    primary_calls = []
+    hedge_calls = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self.status_code = 200
+            self.headers = {}
+            self.content = body
+
+        def raise_for_status(self):
+            return None
+
+    class _PrimaryH2:
+        is_h2 = True
+
+        def get(self, url, **_kw):
+            primary_calls.append(url)
+            if "range=0-" in url:
+                return _FakeResp(b"A" * 1024)
+            # Giả lập block 1 bị kẹt trên socket TCP chính
+            time.sleep(1.2)
+            return _FakeResp(b"B" * 1024)
+
+    class _HedgeH2:
+        is_h2 = True
+
+        def get(self, url, **_kw):
+            hedge_calls.append(url)
+            return _FakeResp(b"B" * 1024)
+
+    monkeypatch.setattr(fast_youtube_dl, "_get_yt_h2_hedge_session", lambda: _HedgeH2())
+    monkeypatch.setattr(fast_youtube_dl, "WORKSTEAL_HEDGE_DELAY_SECONDS", 0.08)
+    data = fast_youtube_dl._download_stream_worksteal_hedged(
+        _PrimaryH2(),
+        "https://example.invalid/videoplayback?id=1",
+        2048,
+        "UA",
+        block_size=1024,
+        max_workers=2,
+        timeout=5.0,
+    )
+    assert data == (b"A" * 1024) + (b"B" * 1024)
+    assert len(primary_calls) == 2
+    assert len(hedge_calls) == 1
+    assert "range=1024-2047" in hedge_calls[0]
+
+
+def test_v1528_extract_hedge_uses_independent_h2_socket(monkeypatch):
+    """Vé hedge extract (f2) trên HTTP/2 phải chạy qua _get_yt_h2_hedge_session() để không xếp hàng chung f1."""
+    import time
+
+    seen = []
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"playabilityStatus": {"status": "OK"}, "streamingData": {"adaptiveFormats": []}}
+
+    class _PrimaryH2:
+        is_h2 = True
+
+        def post(self, _url, **_kw):
+            seen.append("primary")
+            time.sleep(0.8)
+            return _FakeResp()
+
+    class _HedgeH2:
+        is_h2 = True
+
+        def post(self, _url, **_kw):
+            seen.append("hedge")
+            return _FakeResp()
+
+    monkeypatch.setattr(fast_youtube_dl, "_get_yt_h2_hedge_session", lambda: _HedgeH2())
+    monkeypatch.setattr(fast_youtube_dl, "EXTRACT_HEDGE_DELAY_SECONDS", 0.05)
+    ext_stats = {}
+    _ios, prd = fast_youtube_dl._fetch_dual_innertube_players(
+        _PrimaryH2(), "VID_EXT_H2", timeout=4.0, include_ios=False, extract_stats_out=ext_stats
+    )
+    assert prd is not None and prd["playabilityStatus"]["status"] == "OK"
+    assert seen == ["primary", "hedge"]
+    assert ext_stats["extract_hedged"] == 1
+    assert ext_stats["extract_winner"] == 2
+    assert ext_stats["extract_c2_ms"] < 300.0
 
 
 

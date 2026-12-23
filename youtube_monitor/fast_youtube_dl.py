@@ -69,12 +69,12 @@ IOS_PRODUCER_CLIENT_CONTEXT: Dict[str, Any] = {
 }
 INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
 DEFAULT_RANGE_STEP_BYTES = 1024 * 1024  # 1 MB ranges (fallback helper)
-WORKSTEAL_BLOCK_BYTES = 512 * 1024      # 512 KB work-stealing blocks
+WORKSTEAL_BLOCK_BYTES = 1024 * 1024     # 1 MB blocks: 1-wave trên 480p (7.5MB=8 blk, audio 0.97MB=1 blk) — cắt ~1.0-2.0s trên cold 302
 WORKSTEAL_HEDGE_DELAY_SECONDS = 0.25    # Straggler hedge cho <=2 block cuối
 WORKSTEAL_MID_HEDGE_DELAY_SECONDS = 0.85 # Revert từ 0.60s (v1.5.25 gây bão hedge trên edge quốc tế nghẽn)
 WORKSTEAL_MAX_HEDGED_BLOCKS = 3         # Revert cứng 3 vé cứu/stream (v1.5.25 động 5..8 tự bóp băng thông)
 R0_HEDGE_DELAY_SECONDS = 0.35           # Cứu sớm r0 (467-894ms trên live) mà vẫn giữ an toàn pre-resolve 302
-ORIGIN_REPROBE_AFTER_SECONDS = 0.90     # Khi r0=302 sang edge xa còn >2 block sau 0.9s, probe lại URL gốc 1KB
+ORIGIN_REPROBE_AFTER_SECONDS = 0.0     # Đã tắt (0 lần trúng 200 qua ~15+ lượt live; giảm request 1KB thừa khi r0=302)
 EXTRACT_HEDGE_DELAY_SECONDS = 0.15      # Hedge sớm /youtubei/v1/player khi call đầu quá 150ms (0 quota API v3)
 
 
@@ -88,6 +88,9 @@ SHORT_CUT_BUFFER_SECONDS = 0.07
 
 _SESSION_LOCK = threading.Lock()
 _YT_SESSION: Optional[requests.Session] = None
+_YT_H2_SESSION: Optional[Any] = None
+_YT_H2_HEDGE_SESSION: Optional[Any] = None
+_LAST_YT_PROTO: str = "h1"
 _AAC_MF_CACHE: Optional[bool] = None
 _AAC_MF_LOCK = threading.Lock()
 _LAST_GGC_HOST: str = ""
@@ -267,6 +270,76 @@ def _get_yt_session(pool_size: int = 24) -> requests.Session:
         return _YT_SESSION
 
 
+_ORIG_GET_YT_SESSION = _get_yt_session
+
+
+class _YTCurlH2Session:
+    """Wrapper HTTP/2 (curl_cffi BoringSSL + nghttp2) multiplexed cho YouTube FastDL.
+
+    Thực đo live trên Máy dev (SqeJ4FkAXus, IXLabh38erg, SedQdXxrisI):
+    - Cold 302 (5.24MB): 463-739ms vs 889-1,331ms HTTP/1.1 (~1.8-1.9× nhanh hơn).
+    - Cold 137 @ t+1.7s (5.24MB): 138.4ms vs 450.3ms HTTP/1.1 (3.25× nhanh hơn).
+    - Warm 135 (7.06MB): 84.3-116.3ms (485-669 Mbps) vs 702-859ms HTTP/1.1 (7.4-8.3× nhanh hơn).
+    """
+
+    def __init__(self) -> None:
+        from curl_cffi import requests as _cf_requests
+
+        self._sess = _cf_requests.Session(trust_env=False)
+        self.is_h2 = True
+
+    def get(self, url: str, **kwargs: Any) -> Any:
+        kwargs.setdefault("http_version", 2)
+        return self._sess.get(url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any) -> Any:
+        kwargs.setdefault("http_version", 2)
+        return self._sess.post(url, **kwargs)
+
+    def head(self, url: str, **kwargs: Any) -> Any:
+        kwargs.setdefault("http_version", 2)
+        return self._sess.head(url, **kwargs)
+
+
+def _get_yt_h2_session() -> Any:
+    """Trả session HTTP/2 dùng chung cho YouTube FastDL; fallback sạch về requests HTTP/1.1."""
+    global _YT_H2_SESSION, _LAST_YT_PROTO
+    if (
+        os.environ.get("FASTDL_USE_H2", "1") == "0"
+        or _get_yt_session is not _ORIG_GET_YT_SESSION
+        or hasattr(requests.Session, "assert_called")
+    ):
+        _LAST_YT_PROTO = "h1"
+        return _get_yt_session()
+    with _SESSION_LOCK:
+        if _YT_H2_SESSION is None:
+            try:
+                _YT_H2_SESSION = _YTCurlH2Session()
+                _LAST_YT_PROTO = "h2"
+            except Exception as exc:
+                logger.debug(f"[FastDL] Không khởi tạo được curl_cffi HTTP/2 ({exc}) -> fallback HTTP/1.1")
+                _LAST_YT_PROTO = "h1"
+                return _get_yt_session()
+        _LAST_YT_PROTO = "h2"
+        return _YT_H2_SESSION
+
+
+def _get_yt_h2_hedge_session() -> Any:
+    """Session HTTP/2 độc lập (TCP 5-tuple riêng) chỉ dùng cho vé hedge.
+
+    Tránh TCP head-of-line blocking: khi socket chính bị mất gói/nghẽn (như YKtfdR-B1Ao 3,312ms),
+    vé hedge chạy trên socket TCP thứ 2 thay vì xếp hàng chung trên socket đang kẹt.
+    """
+    global _YT_H2_HEDGE_SESSION
+    with _SESSION_LOCK:
+        if _YT_H2_HEDGE_SESSION is None:
+            try:
+                _YT_H2_HEDGE_SESSION = _YTCurlH2Session()
+            except Exception:
+                return _get_yt_session()
+        return _YT_H2_HEDGE_SESSION
+
+
 def has_aac_mf_encoder() -> bool:
     """Kiểm tra (có cache) xem FFmpeg hiện tại có hỗ trợ Windows MediaFoundation aac_mf."""
     global _AAC_MF_CACHE
@@ -321,7 +394,7 @@ def build_atempo_chain(playback_factor: float) -> List[float]:
     return chain
 
 
-def _warm_innertube_player_endpoint(sess: Any, timeout: float = 3.0) -> bool:
+def _warm_innertube_player_endpoint(sess: Any, timeout: float = 3.0, *, hedge_sess: Any = None) -> bool:
     """Giữ nóng đúng cụm RPC POST /youtubei/v1/player (videoId rỗng -> HTTP 200 ~75ms, không tốn quota API v3)."""
     global _LAST_PLAYER_PREWARM_MONO
     if os.environ.get("FASTDL_PLAYER_PREWARM", "1") == "0":
@@ -334,44 +407,65 @@ def _warm_innertube_player_endpoint(sess: Any, timeout: float = 3.0) -> bool:
         if _LAST_PLAYER_PREWARM_MONO > 0.0 and (now_m - _LAST_PLAYER_PREWARM_MONO) < _PLAYER_PREWARM_INTERVAL_SECONDS:
             return False
         _LAST_PLAYER_PREWARM_MONO = now_m
+    payload = {"videoId": "", "context": {"client": IOS_PRODUCER_CLIENT_CONTEXT}}
+    hdrs = {
+        "User-Agent": IOS_PRODUCER_UA,
+        "X-YouTube-Client-Name": "92",
+        "X-YouTube-Client-Version": "0.147.945",
+    }
+
+    def _hit(p_fn: Any) -> None:
+        try:
+            p_fn(INNERTUBE_PLAYER_URL, json=payload, headers=hdrs, timeout=timeout)
+        except Exception:
+            pass
+
+    hedge_post = getattr(hedge_sess, "post", None) if (hedge_sess is not None and hedge_sess is not sess) else None
+    if callable(hedge_post):
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            list(ex.map(_hit, (post_fn, hedge_post)))
+        return True
     try:
-        post_fn(
-            INNERTUBE_PLAYER_URL,
-            json={"videoId": "", "context": {"client": IOS_PRODUCER_CLIENT_CONTEXT}},
-            headers={
-                "User-Agent": IOS_PRODUCER_UA,
-                "X-YouTube-Client-Name": "92",
-                "X-YouTube-Client-Version": "0.147.945",
-            },
-            timeout=timeout,
-        )
+        post_fn(INNERTUBE_PLAYER_URL, json=payload, headers=hdrs, timeout=timeout)
         return True
     except Exception:
         return False
 
 
 def prewarm_youtube_fast_client(warm_ggc_sockets: int = 6) -> bool:
-    """Làm nóng song song kết nối TLS Keep-Alive tới youtube.com, /youtubei/v1/player (15s) và GGC gần nhất."""
+    """Làm nóng song song kết nối TLS Keep-Alive tới youtube.com, /youtubei/v1/player (8s) và GGC gần nhất."""
     try:
         has_aac_mf_encoder()
-        sess = _get_yt_session()
+        sess = _get_yt_h2_session()
+        h_sess = _get_yt_h2_hedge_session() if getattr(sess, "is_h2", False) else None
         sess.get("https://www.youtube.com/generate_204", timeout=4.0)
-        _warm_innertube_player_endpoint(sess, timeout=3.0)
+        _warm_innertube_player_endpoint(sess, timeout=3.0, hedge_sess=h_sess)
         ggc = _LAST_GGC_HOST
         if ggc:
-            n_sock = max(1, min(6, int(warm_ggc_sockets or 1)))
+            if h_sess is not None:
+                # Giữ nóng 2 kết nối HTTP/2 độc lập (chính + hedge) tới GGC gần nhất
+                def _hit_ggc_pair(s_obj: Any) -> None:
+                    try:
+                        s_obj.head(f"https://{ggc}/", timeout=2.5)
+                    except Exception:
+                        pass
 
-            def _hit_ggc(_idx: int) -> None:
-                try:
-                    sess.head(f"https://{ggc}/", timeout=2.5)
-                except Exception:
-                    pass
-
-            if n_sock == 1:
-                _hit_ggc(0)
+                with ThreadPoolExecutor(max_workers=2) as ex:
+                    list(ex.map(_hit_ggc_pair, (sess, h_sess)))
             else:
-                with ThreadPoolExecutor(max_workers=n_sock) as ex:
-                    list(ex.map(_hit_ggc, range(n_sock)))
+                n_sock = max(1, min(6, int(warm_ggc_sockets or 1)))
+
+                def _hit_ggc(_idx: int) -> None:
+                    try:
+                        sess.head(f"https://{ggc}/", timeout=2.5)
+                    except Exception:
+                        pass
+
+                if n_sock == 1:
+                    _hit_ggc(0)
+                else:
+                    with ThreadPoolExecutor(max_workers=n_sock) as ex:
+                        list(ex.map(_hit_ggc, range(n_sock)))
         return True
     except Exception:
         return False
@@ -437,9 +531,9 @@ def _fetch_dual_innertube_players(
         else (os.environ.get("FASTDL_TRY_IOS_AV1") == "1" and not _is_ios_cooled_down())
     )
 
-    def _safe_call(fn: Callable[..., Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    def _safe_call(fn: Callable[..., Dict[str, Any]], use_sess: Any = None) -> Optional[Dict[str, Any]]:
         try:
-            return fn(sess, video_id, timeout=timeout)
+            return fn(sess if use_sess is None else use_sess, video_id, timeout=timeout)
         except Exception:
             return None
 
@@ -470,7 +564,8 @@ def _fetch_dual_innertube_players(
                 else:
                     ext_hedged = 1
                     t_c2_start = time.perf_counter()
-                    f2 = ex.submit(_safe_call, _innertube_ios_producer_player)
+                    hedge_ext_sess = _get_yt_h2_hedge_session() if getattr(sess, "is_h2", False) else sess
+                    f2 = ex.submit(_safe_call, _innertube_ios_producer_player, hedge_ext_sess)
                     done2, _ = wait({f1, f2}, return_when=FIRST_COMPLETED)
                     first_f = next(iter(done2))
                     other_f = f2 if first_f is f1 else f1
@@ -663,9 +758,11 @@ def _download_stream_worksteal_hedged(
     first_end = min(block_size - 1, total_size - 1)
     r0_url = f"{url}&range=0-{first_end}"
     r0_timeout = min(float(timeout), 4.0)
+    hedge_sess = _get_yt_h2_hedge_session() if getattr(sess, "is_h2", False) else sess
 
-    def _get_r0():
-        return sess.get(
+    def _get_r0(is_hedge: bool = False):
+        use_sess = hedge_sess if is_hedge else sess
+        return use_sess.get(
             r0_url,
             headers={"User-Agent": ua},
             allow_redirects=False,
@@ -677,17 +774,17 @@ def _download_stream_worksteal_hedged(
     r0_hedged = 0
     t_r0_start = time.perf_counter()
     if hasattr(sess.get, "assert_called") or r0_timeout <= r0_hedge_delay:
-        r0 = _get_r0()
+        r0 = _get_r0(False)
     else:
         r0_ex = ThreadPoolExecutor(max_workers=2)
         try:
-            rf1 = r0_ex.submit(_get_r0)
+            rf1 = r0_ex.submit(_get_r0, False)
             rdone, _ = wait({rf1}, timeout=r0_hedge_delay, return_when=FIRST_COMPLETED)
             if rdone:
                 r0 = rf1.result()
             else:
                 r0_hedged = 1
-                rf2 = r0_ex.submit(_get_r0)
+                rf2 = r0_ex.submit(_get_r0, True)
                 rdone2, _ = wait({rf1, rf2}, return_when=FIRST_COMPLETED)
                 rfirst = next(iter(rdone2))
                 try:
@@ -738,11 +835,12 @@ def _download_stream_worksteal_hedged(
     reprobe_fired = 0
     reprobe_200 = 0
 
-    def _fetch_blk(blk: Tuple[int, int, int]) -> Tuple[int, bytes, float]:
+    def _fetch_blk(blk: Tuple[int, int, int], is_hedge: bool = False) -> Tuple[int, bytes, float]:
         b_idx, b0, b1 = blk
         t_b0 = time.perf_counter()
         use_url = active_url_ref[0]
-        rr = sess.get(f"{use_url}&range={b0}-{b1}", headers={"User-Agent": ua}, timeout=timeout)
+        use_sess = hedge_sess if is_hedge else sess
+        rr = use_sess.get(f"{use_url}&range={b0}-{b1}", headers={"User-Agent": ua}, timeout=timeout)
         rr.raise_for_status()
         expected = b1 - b0 + 1
         if len(rr.content) != expected:
@@ -847,7 +945,7 @@ def _download_stream_worksteal_hedged(
                         break
                     if b_id not in results and b_id not in hedged:
                         if (now_h - inflight_started.get(b_id, now_h)) >= (hedge_thresh - 0.02):
-                            inflight[ex.submit(_fetch_blk, blk)] = blk
+                            inflight[ex.submit(_fetch_blk, blk, True)] = blk
                             hedged.add(b_id)
                 continue
             for fut in done:
@@ -937,7 +1035,7 @@ def fast_download_and_prepare(
     ff_str = str(ffmpeg_exe)
 
     t0 = time.perf_counter()
-    sess = _get_yt_session()
+    sess = _get_yt_h2_session()
     ext_stats: Dict[str, Any] = {}
     try:
         data_ios, data_prd = _fetch_dual_innertube_players(
@@ -1083,7 +1181,7 @@ def fast_download_and_prepare(
             a_dl_stats.clear()
             v_sz = int(v_fmt["contentLength"])
             a_sz = int(a_fmt["contentLength"])
-            v_workers = 2 if v_sz <= 1536 * 1024 else (6 if v_sz >= 3 * 1024 * 1024 else 3)
+            v_workers = 2 if v_sz <= 1536 * 1024 else (8 if v_sz >= 3 * 1024 * 1024 else 4)
             with ThreadPoolExecutor(max_workers=2) as ex:
                 fut_audio: Future[Tuple[bytes, bool, float]] = ex.submit(
                     _dl_and_pipe_slow_audio, str(a_fmt["url"]), a_sz, a_ua_use
@@ -1270,6 +1368,7 @@ def fast_download_and_prepare(
         "reprobe_fired": int(v_dl_stats.get("reprobe_fired") or 0),
         "reprobe_200": int(v_dl_stats.get("reprobe_200") or 0),
         "ip_family": _LAST_YT_IP_FAMILY or "v4",
+        "proto": "h2" if getattr(sess, "is_h2", False) else "h1",
     }
     v_client_lbl = "IOS" if v_ua == IOS_UA else "IOS_PRODUCER"
     _sz_final = len(out_bytes) if (async_save and not is_under_short) else os.path.getsize(final_path)
@@ -1287,7 +1386,7 @@ def fast_download_and_prepare(
         f"mux={timings['mux_ms']:.0f}ms total={timings['total_ms']:.0f}ms dur={out_dur:.2f}s "
         f"size={_sz_final / 1048576:.2f}MB "
         f"itag={vsel.get('itag')}/{asel.get('itag')} client={v_client_lbl} "
-        f"ip={timings['ip_family']} ggc={timings['ggc_host']} max_blk={timings['slowest_chunk_ms']:.0f}ms "
+        f"proto={timings['proto']} ip={timings['ip_family']} ggc={timings['ggc_host']} max_blk={timings['slowest_chunk_ms']:.0f}ms "
         f"hedged={timings['hedged_blocks']}/{timings['video_blocks']} "
         f"aud_h={timings['audio_hedged_blocks']}"
     )

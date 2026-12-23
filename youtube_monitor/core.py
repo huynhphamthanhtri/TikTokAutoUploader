@@ -2415,7 +2415,7 @@ def _hot_prewarm_worker(run_gen):
     """Giữ nóng liên tục YouTube TLS/GGC (5s), TikTok CDN cwnd 1MB ?speedtest (20s), và STS/Apply/Proxy (60s)."""
     last_tiktok_warm = 0.0
     last_cwnd_warm = 0.0
-    log("[HotPrewarm] Started (YouTube GGC 5s + Player 15s + TikTok cwnd 20s + Apply/Proxy 60s)")
+    log("[HotPrewarm] Started (YouTube GGC 5s + Player 8s + TikTok cwnd 20s + Apply/Proxy 60s)")
     while not stop_event.is_set() and (run_gen is None or _get_monitor_gen() == run_gen):
         try:
             hot_profiles = []

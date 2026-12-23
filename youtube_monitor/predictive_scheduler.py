@@ -660,7 +660,7 @@ class PredictiveScheduler:
             self._log_no_key_throttled(source)
             return 0
         current = self.current_windows(channel_id)
-        if self._window_completed(channel_id):
+        if source != "API_HOT_POLL" and self._window_completed(channel_id):
             return 0
 
         uploads_id = meta.get("uploads_playlist_id") or _channel_to_uploads_playlist(channel_id)
@@ -738,7 +738,7 @@ class PredictiveScheduler:
                             except Exception:
                                 pass
                         self._update_channel_learned_schedule(channel_id, pub)
-                        if self.record_detection(channel_id, vid, current):
+                        if self.record_detection(channel_id, vid, current) and source != "API_HOT_POLL":
                             break
 
         except Exception as e:
