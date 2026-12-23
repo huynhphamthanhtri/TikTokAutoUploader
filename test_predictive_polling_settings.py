@@ -332,7 +332,7 @@ class TestPredictivePollingSettings(unittest.TestCase):
             root.withdraw()
             try:
                 view = ApiPollingView(root)
-                self.assertIn("1.200 lượt", view.estimate.get())
+                self.assertIn("2.400 lượt", view.estimate.get())
                 view.fields["poll_interval_seconds"].set("2")
                 self.assertIn("600 lượt", view.estimate.get())
                 view._save()

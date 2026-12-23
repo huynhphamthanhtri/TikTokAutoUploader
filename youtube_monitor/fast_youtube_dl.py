@@ -88,6 +88,9 @@ _AAC_MF_CACHE: Optional[bool] = None
 _AAC_MF_LOCK = threading.Lock()
 _LAST_GGC_HOST: str = ""
 _LAST_YT_IP_FAMILY: str = ""
+_LAST_PLAYER_PREWARM_MONO: float = 0.0
+_PLAYER_PREWARM_INTERVAL_SECONDS: float = 15.0
+_PLAYER_PREWARM_LOCK = threading.Lock()
 _IPV6_PROBE_LOCK = threading.Lock()
 _IPV6_PROBE_TS: float = 0.0
 _IPV6_PROBE_OK: Optional[bool] = None
@@ -314,12 +317,42 @@ def build_atempo_chain(playback_factor: float) -> List[float]:
     return chain
 
 
+def _warm_innertube_player_endpoint(sess: Any, timeout: float = 3.0) -> bool:
+    """Giữ nóng đúng cụm RPC POST /youtubei/v1/player (videoId rỗng -> HTTP 200 ~75ms, không tốn quota API v3)."""
+    global _LAST_PLAYER_PREWARM_MONO
+    if os.environ.get("FASTDL_PLAYER_PREWARM", "1") == "0":
+        return False
+    post_fn = getattr(sess, "post", None)
+    if not callable(post_fn):
+        return False
+    now_m = time.monotonic()
+    with _PLAYER_PREWARM_LOCK:
+        if _LAST_PLAYER_PREWARM_MONO > 0.0 and (now_m - _LAST_PLAYER_PREWARM_MONO) < _PLAYER_PREWARM_INTERVAL_SECONDS:
+            return False
+        _LAST_PLAYER_PREWARM_MONO = now_m
+    try:
+        post_fn(
+            INNERTUBE_PLAYER_URL,
+            json={"videoId": "", "context": {"client": IOS_PRODUCER_CLIENT_CONTEXT}},
+            headers={
+                "User-Agent": IOS_PRODUCER_UA,
+                "X-YouTube-Client-Name": "92",
+                "X-YouTube-Client-Version": "0.147.945",
+            },
+            timeout=timeout,
+        )
+        return True
+    except Exception:
+        return False
+
+
 def prewarm_youtube_fast_client(warm_ggc_sockets: int = 6) -> bool:
-    """Làm nóng song song kết nối TLS Keep-Alive tới youtube.com và GGC gần nhất (cắt 2.50s -> 0.62s)."""
+    """Làm nóng song song kết nối TLS Keep-Alive tới youtube.com, /youtubei/v1/player (15s) và GGC gần nhất."""
     try:
         has_aac_mf_encoder()
         sess = _get_yt_session()
         sess.get("https://www.youtube.com/generate_204", timeout=4.0)
+        _warm_innertube_player_endpoint(sess, timeout=3.0)
         ggc = _LAST_GGC_HOST
         if ggc:
             n_sock = max(1, min(6, int(warm_ggc_sockets or 1)))
@@ -575,6 +608,8 @@ def _download_stream_worksteal_hedged(
 
     # Tránh r0 (đặc biệt audio <1MB hoặc block 0) bị treo 7-8s khi 1 kết nối GGC stall
     r0_hedge_delay = 1.0
+    r0_hedged = 0
+    t_r0_start = time.perf_counter()
     if hasattr(sess.get, "assert_called") or r0_timeout <= r0_hedge_delay:
         r0 = _get_r0()
     else:
@@ -585,6 +620,7 @@ def _download_stream_worksteal_hedged(
             if rdone:
                 r0 = rf1.result()
             else:
+                r0_hedged = 1
                 rf2 = r0_ex.submit(_get_r0)
                 rdone2, _ = wait({rf1, rf2}, return_when=FIRST_COMPLETED)
                 rfirst = next(iter(rdone2))
@@ -595,6 +631,12 @@ def _download_stream_worksteal_hedged(
                     r0 = rother.result()
         finally:
             r0_ex.shutdown(wait=False)
+    r0_ms = round((time.perf_counter() - t_r0_start) * 1000.0, 1)
+    r0_code = int(getattr(r0, "status_code", 0) or 0)
+    if stats_out is not None:
+        stats_out["r0_ms"] = r0_ms
+        stats_out["r0_code"] = r0_code
+        stats_out["r0_hedged"] = r0_hedged
     if r0.status_code in (301, 302, 303, 307, 308) and r0.headers.get("Location"):
         real_url = _strip_range_query_param(r0.headers["Location"])
         results: Dict[int, bytes] = {}
@@ -1081,6 +1123,12 @@ def fast_download_and_prepare(
         "audio_dl_ms": float(a_dl_stats.get("wall_ms") or 0.0),
         "audio_max_blk_ms": float(a_dl_stats.get("slowest_chunk_ms") or 0.0),
         "audio_hedged_blocks": int(a_dl_stats.get("hedged_blocks") or 0),
+        "v_r0_ms": float(v_dl_stats.get("r0_ms") or 0.0),
+        "v_r0_code": int(v_dl_stats.get("r0_code") or 0),
+        "v_r0_h": int(v_dl_stats.get("r0_hedged") or 0),
+        "a_r0_ms": float(a_dl_stats.get("r0_ms") or 0.0),
+        "a_r0_code": int(a_dl_stats.get("r0_code") or 0),
+        "a_r0_h": int(a_dl_stats.get("r0_hedged") or 0),
         "ip_family": _LAST_YT_IP_FAMILY or "v4",
     }
     v_client_lbl = "IOS" if v_ua == IOS_UA else "IOS_PRODUCER"
@@ -1088,6 +1136,8 @@ def fast_download_and_prepare(
     summary_msg = (
         f"[FastDL] {video_id} OK: ext={timings['extract_ms']:.0f}ms "
         f"dl+aud={timings['dl_and_audio_slowmo_ms']:.0f}ms aud={timings['audio_dl_ms']:.0f}ms "
+        f"r0={timings['v_r0_ms']:.0f}ms/{timings['v_r0_code']}/h{timings['v_r0_h']} "
+        f"a_r0={timings['a_r0_ms']:.0f}ms/{timings['a_r0_code']}/h{timings['a_r0_h']} "
         f"mux={timings['mux_ms']:.0f}ms total={timings['total_ms']:.0f}ms dur={out_dur:.2f}s "
         f"size={_sz_final / 1048576:.2f}MB "
         f"itag={vsel.get('itag')}/{asel.get('itag')} client={v_client_lbl} "

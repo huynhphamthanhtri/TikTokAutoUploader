@@ -428,6 +428,29 @@ def set_predictive_polling(settings):
     return values
 
 
+def _migrate_predictive_poll_interval_once() -> bool:
+    """Migration 1 lần duy nhất (1B): tự hạ nhịp quét dự đoán từ 1.0s cũ xuống 0.5s tối ưu."""
+    with _config_json_lock:
+        cfg = get_config()
+        pred = dict(cfg.get("predictive_polling") or {})
+        if pred.get("migrated_05"):
+            return False
+        migrated = False
+        try:
+            cur_val = float(pred.get("poll_interval_seconds"))
+        except (TypeError, ValueError):
+            cur_val = 0.5
+        if cur_val == 1.0:
+            pred["poll_interval_seconds"] = 0.5
+            migrated = True
+        pred["migrated_05"] = True
+        cfg["predictive_polling"] = pred
+        _save_config(cfg)
+    if migrated:
+        log("[Config] Tự động nâng cấp nhịp quét dự đoán từ 1.0s → 0.5s (1 lần).")
+    return migrated
+
+
 def get_short_under_threshold_dir() -> Path:
     cfg = get_config()
     raw = cfg.get("short_under_threshold_dir")
@@ -2392,7 +2415,7 @@ def _hot_prewarm_worker(run_gen):
     """Giữ nóng liên tục YouTube TLS/GGC (5s), TikTok CDN cwnd 1MB ?speedtest (20s), và STS/Apply/Proxy (60s)."""
     last_tiktok_warm = 0.0
     last_cwnd_warm = 0.0
-    log("[HotPrewarm] Started (YouTube GGC 5s + TikTok cwnd 20s + Apply/Proxy 60s)")
+    log("[HotPrewarm] Started (YouTube GGC 5s + Player 15s + TikTok cwnd 20s + Apply/Proxy 60s)")
     while not stop_event.is_set() and (run_gen is None or _get_monitor_gen() == run_gen):
         try:
             hot_profiles = []
@@ -5085,6 +5108,10 @@ def start_monitor():
         _add_thread(t)
         t.start()
         _sync_api_key_manager_if_needed()
+        try:
+            _migrate_predictive_poll_interval_once()
+        except Exception as mig_err:
+            log(f"[Config] Bỏ qua migration nhịp quét: {mig_err}")
         global _predictive_scheduler, _predictive_scheduler_thread
         _predictive_scheduler = PredictiveScheduler(
             channels_store=channels_store,

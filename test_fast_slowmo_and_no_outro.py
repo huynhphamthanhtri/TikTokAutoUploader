@@ -1024,7 +1024,7 @@ def test_wave1_xray_telemetry_ewma_and_ggc_prewarm(tmp_path, monkeypatch):
 def test_wave2_hedge_115_and_prefer_360p_env(monkeypatch):
     from youtube_monitor import fast_youtube_dl
 
-    assert tiktok_vod_uploader.MERGED_HEDGED_TICKET_DELAY_SECONDS == 1.15
+    assert tiktok_vod_uploader.MERGED_HEDGED_TICKET_DELAY_SECONDS == 1.80
     fmts = [
         {"itag": 136, "url": "https://x/136", "contentLength": str(18 * 1024 * 1024)},
         {"itag": 135, "url": "https://x/135", "contentLength": str(9 * 1024 * 1024)},
@@ -1222,13 +1222,13 @@ def test_part_a_toggle_hot_poll_wakes_scheduler_and_persists(monkeypatch):
 
 def test_part_b_dynamic_merged_hedge_delay_by_file_size():
     mb = 1024 * 1024
-    assert tiktok_vod_uploader._merged_hedge_delay_seconds(3 * mb) == 1.15
-    assert tiktok_vod_uploader._merged_hedge_delay_seconds(6 * mb) == 1.15
-    assert tiktok_vod_uploader._merged_hedge_delay_seconds(int(7.5 * mb)) == 1.27
-    assert tiktok_vod_uploader._merged_hedge_delay_seconds(int(9.6 * mb)) == 1.44
-    assert tiktok_vod_uploader._merged_hedge_delay_seconds(int(10.7 * mb)) == 1.53
-    assert tiktok_vod_uploader._merged_hedge_delay_seconds(16 * mb) == 1.95
-    assert tiktok_vod_uploader._merged_hedge_delay_seconds(25 * mb) == 2.0
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(3 * mb) == 1.80
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(6 * mb) == 1.80
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(int(7.5 * mb)) == 1.92
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(int(9.6 * mb)) == 2.09
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(int(10.7 * mb)) == 2.18
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(16 * mb) == 2.6
+    assert tiktok_vod_uploader._merged_hedge_delay_seconds(25 * mb) == 2.6
 
 
 def test_part_c_weak_proxy_write_timeout_fast_fail_and_abort(tmp_path, monkeypatch):
@@ -1886,6 +1886,76 @@ def test_v1521_cloudflare_dns_keepalive_429_and_doh_aaaa(monkeypatch):
     assert yt_core._start_ngrok(5000) is False
     assert yt_core._last_tunnel_was_rate_limited is True
     assert yt_core._tunnel_429_streak == 1
+
+
+def test_v1522_player_prewarm_r0_telemetry_and_one_time_poll_migration(tmp_path, monkeypatch):
+    from youtube_monitor import core as yt_core
+    from youtube_monitor import fast_youtube_dl
+
+    # 1. Player endpoint prewarm throttled to 15s, respects env toggle, safe on FakeSess without .post()
+    monkeypatch.setenv("FASTDL_PLAYER_PREWARM", "1")
+    fast_youtube_dl._LAST_PLAYER_PREWARM_MONO = 0.0
+    posts = []
+
+    class PostSess:
+        def post(self, url, json=None, headers=None, timeout=None):
+            posts.append((url, json))
+
+    assert fast_youtube_dl._warm_innertube_player_endpoint(PostSess()) is True
+    assert fast_youtube_dl._warm_innertube_player_endpoint(PostSess()) is False  # throttled inside 15s!
+    assert len(posts) == 1
+    assert posts[0][0] == fast_youtube_dl.INNERTUBE_PLAYER_URL
+    assert posts[0][1]["videoId"] == ""
+
+    class NoPostSess:
+        pass
+
+    fast_youtube_dl._LAST_PLAYER_PREWARM_MONO = 0.0
+    assert fast_youtube_dl._warm_innertube_player_endpoint(NoPostSess()) is False
+
+    monkeypatch.setenv("FASTDL_PLAYER_PREWARM", "0")
+    fast_youtube_dl._LAST_PLAYER_PREWARM_MONO = 0.0
+    assert fast_youtube_dl._warm_innertube_player_endpoint(PostSess()) is False
+
+    # 2. r0 telemetry (r0_ms, r0_code, r0_hedged) recorded into stats_out
+    class FakeR0Resp:
+        def __init__(self, code=200, loc=None, data=b""):
+            self.status_code = code
+            self.headers = {"Location": loc} if loc else {}
+            self.content = data
+
+        def raise_for_status(self):
+            pass
+
+    class FakeR0Sess:
+        def get(self, url, headers=None, allow_redirects=True, timeout=None):
+            if allow_redirects is False:
+                return FakeR0Resp(code=302, loc="https://rr1.example.googlevideo.com/vp?id=1")
+            rng = url.split("&range=")[1].split("&")[0]
+            a, b = map(int, rng.split("-"))
+            return FakeR0Resp(code=200, data=b"Z" * (b - a + 1))
+
+    st = {}
+    out = fast_youtube_dl._download_stream_worksteal_hedged(
+        FakeR0Sess(), "https://orig.example/vp?id=1", 64 * 1024, "UA", block_size=64 * 1024, max_workers=2, timeout=5.0, stats_out=st
+    )
+    assert len(out) == 64 * 1024
+    assert st["r0_code"] == 302
+    assert st["r0_hedged"] == 0
+    assert st["r0_ms"] >= 0.0
+
+    # 3. One-time 1B migration: 1.0 -> 0.5 once; if user later sets 1.0 again, MUST stay 1.0!
+    cfg_file = tmp_path / "yt_cfg.json"
+    cfg_file.write_text('{"predictive_polling": {"poll_interval_seconds": 1.0}}', encoding="utf-8")
+    monkeypatch.setattr(yt_core, "CONFIG_JSON", cfg_file)
+    monkeypatch.setattr(yt_core, "log", lambda _m: None)
+    assert yt_core._migrate_predictive_poll_interval_once() is True
+    assert yt_core.get_config()["predictive_polling"]["poll_interval_seconds"] == 0.5
+    assert yt_core.get_config()["predictive_polling"]["migrated_05"] is True
+
+    yt_core.set_predictive_polling({"poll_interval_seconds": 1.0})
+    assert yt_core._migrate_predictive_poll_interval_once() is False
+    assert yt_core.get_config()["predictive_polling"]["poll_interval_seconds"] == 1.0
 
 
 

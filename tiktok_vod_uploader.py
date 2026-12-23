@@ -46,7 +46,7 @@ MERGED_SINGLE_SHOT_MAX_BYTES = 16 * 1024 * 1024  # <= 16 MB: gộp Bước 3+4 t
 PROXY_SINGLE_STREAM_MAX_BYTES = 25 * 1024 * 1024  # <= 25 MB qua proxy: giữ 1 stream Keep-Alive tránh nghẽn băng thông
 PROXY_EU_MULTICHUNK_MIN_BYTES = 8 * 1024 * 1024   # EU >= 8 MB: 2 stream song song (5-8 MB giữ 1-Shot để tránh Step 4 +1.1s)
 PROXY_EU_MULTICHUNK_WORKERS = 2
-MERGED_HEDGED_TICKET_DELAY_SECONDS = 1.15       # Ngưỡng cơ sở cho file <= 6 MB (động tăng +0.08s/MB tối đa 2.0s)
+MERGED_HEDGED_TICKET_DELAY_SECONDS = 1.80       # Ngưỡng cơ sở cho file <= 6 MB (động tăng +0.08s/MB tối đa 2.6s)
 MERGED_SINGLE_SHOT_TIMEOUT_SECONDS = 25.0       # Giảm chờ treo 1-Shot trên proxy yếu (45s -> 25s)
 SHORT_MULTI_CHUNK_WORKERS = 3                   # 8 - 16 MB (720p60): 3 stream + Early Straggler Hedged Retry
 MULTI_CHUNK_WORKERS = 4                         # > 16 MB direct: tối đa 4 stream song song
@@ -56,15 +56,15 @@ PROXY_MULTI_CHUNK_WORKERS = 2                   # > 25 MB qua proxy: giới hạ
 def _merged_hedge_delay_seconds(total_size: int) -> float:
     """Tính ngưỡng chờ bắn vé dự phòng 1-Shot theo dung lượng file.
 
-    - <= 6 MB: 1.15s
-    - > 6 MB: cộng +0.08s/MB (trần 2.0s) để tránh bắn vé dự phòng thừa trên file 9–16 MB.
+    - <= 6 MB: 1.80s
+    - > 6 MB: cộng +0.08s/MB (trần 2.6s) để tránh bắn vé dự phòng sớm gây tốn uplink.
     """
     if total_size <= 0:
         return MERGED_HEDGED_TICKET_DELAY_SECONDS
     size_mb = total_size / (1024 * 1024)
     if size_mb <= 6.0:
         return MERGED_HEDGED_TICKET_DELAY_SECONDS
-    return round(min(2.0, MERGED_HEDGED_TICKET_DELAY_SECONDS + (size_mb - 6.0) * 0.08), 2)
+    return round(min(2.6, MERGED_HEDGED_TICKET_DELAY_SECONDS + (size_mb - 6.0) * 0.08), 2)
 
 
 def _is_eu_upload_host(host: str) -> bool:
