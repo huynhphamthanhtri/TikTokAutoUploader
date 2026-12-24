@@ -1,3 +1,8 @@
+# Phiên bản 1.5.30
+
+## Cải thiện
+- Cải thiện độ ổn định tải lên API qua proxy và cơ chế dò host tự động.
+
 # Phiên bản 1.5.29
 
 ## Cải thiện

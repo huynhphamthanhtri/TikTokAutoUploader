@@ -54,8 +54,10 @@ PROXY_MULTI_CHUNK_WORKERS = 2                   # > 25 MB qua proxy: giới hạ
 
 
 def _merged_oneshot_timeout_seconds(total_size: int) -> float:
-    """Timeout động read/write cho 1-Shot (connect giữ 10s).
+    """Timeout động connect/write/read cho 1-Shot.
 
+    urllib3 dùng phần tử connect làm socket timeout cho cả pha sendall(body),
+    nên phải truyền giá trị động cho cả (write, read) để proxy yếu không bị cắt ở 10s.
     - <= 4 MB: 45s
     - > 4 MB: max(45s, min(120s, size_mb * 5.0 + 25.0)) (vd 8MB -> 65s, 12MB -> 85s, 16MB -> 105s)
     Proxy mạnh trả về ngay sau 1.0–1.5s nên không bị chậm thêm 1ms nào.
@@ -117,6 +119,7 @@ _PRIMED_HOST_TS: Dict[str, float] = {}
 
 HOST_SPEED_CACHE_TTL_SECONDS = 12 * 3600.0
 HOST_PROBE_COOLDOWN_SECONDS = 12 * 3600.0
+HOST_PROBE_PARTIAL_RETRY_SECONDS = 20 * 60.0  # Chỉ đo được 1/2 host -> thử đo bù sau 20 phút thay vì khóa 12h
 HOST_PROBE_PAYLOAD_BYTES = 1024 * 1024  # 1 MB x 2 keep-alive (r1 warm-up, r2 đo)
 HOST_PREFERRED_MIN_DIFF_MS = 50.0
 HOST_PREFERRED_MAX_RATIO = 0.92
@@ -369,6 +372,21 @@ def _preferred_host_for_region(proxy_url: str, current_host: str) -> Optional[st
     return None
 
 
+def _record_probe_completion(
+    probe_key: Tuple[str, str],
+    measured_count: int,
+    now_ep: Optional[float] = None,
+) -> None:
+    """Khóa cooldown 12h khi đo đủ cả cặp 2/2 host; nếu mới được 1/2 thì chỉ tạm nghỉ 20 phút để đo bù."""
+    if measured_count <= 0:
+        return
+    ts = time.time() if now_ep is None else float(now_ep)
+    if measured_count >= 2:
+        _HOST_PROBE_AT[probe_key] = ts
+    else:
+        _HOST_PROBE_AT[probe_key] = ts - (HOST_PROBE_COOLDOWN_SECONDS - HOST_PROBE_PARTIAL_RETRY_SECONDS)
+
+
 def _spawn_region_host_probe(uploader: "TikTokVodUploader", upload_host: str) -> None:
     """Đo nền nhẹ (1MB x 2 keep-alive) cho cặp host 16/19 của (proxy, region) khi chưa có số liệu tươi."""
     if os.environ.get("VOD_HOST_PROBE_DISABLED") == "1":
@@ -415,9 +433,9 @@ def _spawn_region_host_probe(uploader: "TikTokVodUploader", upload_host: str) ->
                     continue
                 try:
                     # r1 làm nóng TCP cwnd / TLS (tránh Fastly cold-start lệch số), r2 lấy số đo thật
-                    pool.post(url, data=dummy, headers=headers, timeout=(4.0, 12.0))
+                    pool.post(url, data=dummy, headers=headers, timeout=(12.0, 15.0))
                     t0 = time.perf_counter()
-                    r2 = pool.post(url, data=dummy, headers=headers, timeout=(4.0, 12.0))
+                    r2 = pool.post(url, data=dummy, headers=headers, timeout=(12.0, 15.0))
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     if 200 <= int(getattr(r2, "status_code", 0)) < 300 and dt_ms > 0:
                         measured[target_h] = dt_ms
@@ -426,14 +444,15 @@ def _spawn_region_host_probe(uploader: "TikTokVodUploader", upload_host: str) ->
                     pass
             with _PREFETCH_APPLY_LOCK:
                 if measured:
-                    _HOST_PROBE_AT[probe_key] = time.time()
+                    _record_probe_completion(probe_key, len(measured))
                     _save_host_speed_cache_locked()
             if measured:
+                suffix = "" if len(measured) >= 2 else " (partial 1/2)"
                 summary = " | ".join(f"{_short_upload_host_label(h)}={ms:.0f}ms" for h, ms in measured.items())
-                logger.info(f"[VOD][HostProbe] {px_id}/{region}: {summary}")
+                logger.info(f"[VOD][HostProbe] {px_id}/{region}: {summary}{suffix}")
                 try:
                     from log_engine import write_debug_log
-                    write_debug_log(f"[VOD][HostProbe] {px_id}/{region}: {summary}", source="APP")
+                    write_debug_log(f"[VOD][HostProbe] {px_id}/{region}: {summary}{suffix}", source="APP")
                 except Exception:
                     pass
         finally:
@@ -1626,9 +1645,11 @@ class TikTokVodUploader:
             else:
                 sess = _get_direct_http_pool()
 
-        oneshot_read_timeout = _merged_oneshot_timeout_seconds(len(video_bytes))
+        oneshot_timeout = _merged_oneshot_timeout_seconds(len(video_bytes))
         try:
-            resp = sess.post(url, data=mp_body, headers=headers, timeout=(10.0, oneshot_read_timeout))
+            # urllib3 dùng phần tử đầu (connect) làm write timeout cho sendall(body).
+            # Truyền oneshot_timeout cho cả 2 phần để proxy yếu không bị cắt oan ở 10.0s.
+            resp = sess.post(url, data=mp_body, headers=headers, timeout=(oneshot_timeout, oneshot_timeout))
         except Exception as exc:
             raise VodUploadError(f"1-Shot Step 3+4 thất bại: {exc}") from exc
         parsed = self._parse_commit_response(resp, fallback_vid=apply_data.get("vid") or "")

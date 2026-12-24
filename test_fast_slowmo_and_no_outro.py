@@ -2610,6 +2610,88 @@ def test_fastdl_ip_family_auto_when_h2():
     assert '"ip_family": "auto" if getattr(sess, "is_h2", False) else (_LAST_YT_IP_FAMILY or "v4")' in src
 
 
+def test_oneshot_write_timeout_uses_dynamic_budget_not_10s(monkeypatch):
+    """Regression: BKT NHẬT 10/14 died at exact 10.005s because urllib3 uses connect timeout for sendall."""
+    seen_timeouts = []
+
+    class _FakeResp:
+        status_code = 200
+        text = '{"code": 0, "message": "ok", "data": {"vid": "v10", "request_id": "r10", "video_meta": {"Width": 480, "Height": 854, "Duration": 79.8}}}'
+
+        def json(self):
+            return {
+                "code": 2000,
+                "data": {
+                    "vid": "v10",
+                    "request_id": "r10",
+                    "video_meta": {"Width": 480, "Height": 854, "Duration": 79.8},
+                },
+            }
+
+    class _FakeSess:
+        def post(self, _url, data=None, headers=None, timeout=None):
+            seen_timeouts.append(timeout)
+            return _FakeResp()
+
+    up = tiktok_vod_uploader.TikTokVodUploader(
+        session_cookies={"sessionid": "s"},
+        proxy_cfg={"use_proxy": True, "proxy_string": "1.2.3.4:8080", "proxy_type": "http"},
+    )
+    monkeypatch.setattr(
+        up,
+        "_parse_commit_response",
+        lambda _resp, fallback_vid="": {
+            "vid": fallback_vid or "v10",
+            "request_id": "r10",
+            "video_meta": {"Width": 480, "Height": 854, "Duration": 79.8},
+        },
+    )
+    payload_10mb = b"\x00" * (10 * 1024 * 1024)
+    expected_t = tiktok_vod_uploader._merged_oneshot_timeout_seconds(len(payload_10mb))
+    assert expected_t >= 70.0
+    up.step34_merged_single_shot(
+        {
+            "upload_host": "tos-no1a16-up.tiktokcdn-eu.com",
+            "store_uri": "tos-no1a-v-0068/abc",
+            "store_auth": "auth_tok",
+            "vid": "v10",
+        },
+        payload_10mb,
+        {
+            "access_key_id": "ak",
+            "secret_access_key": "sk",
+            "session_token": "st",
+            "store_region": "eu-ttp",
+            "user_id": "123",
+        },
+        session_override=_FakeSess(),
+    )
+    assert len(seen_timeouts) == 1
+    assert seen_timeouts[0] == (expected_t, expected_t)
+    assert seen_timeouts[0][0] >= 70.0
+
+
+def test_host_probe_partial_cooldown_is_20m_and_full_is_12h(monkeypatch):
+    """Regression: EU HostProbe measuring only 1/2 hosts must retry after 20m instead of locking 12h."""
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_PROBE_AT", {})
+    t0 = 1_800_000_000.0
+    k_partial = ("px_eu_1", "no1a")
+    k_full = ("px_eu_2", "no1a")
+
+    tiktok_vod_uploader._record_probe_completion(k_partial, 1, now_ep=t0)
+    age_remaining_partial = (tiktok_vod_uploader._HOST_PROBE_AT[k_partial] + tiktok_vod_uploader.HOST_PROBE_COOLDOWN_SECONDS) - t0
+    assert abs(age_remaining_partial - tiktok_vod_uploader.HOST_PROBE_PARTIAL_RETRY_SECONDS) < 0.01
+
+    tiktok_vod_uploader._record_probe_completion(k_full, 2, now_ep=t0)
+    age_remaining_full = (tiktok_vod_uploader._HOST_PROBE_AT[k_full] + tiktok_vod_uploader.HOST_PROBE_COOLDOWN_SECONDS) - t0
+    assert abs(age_remaining_full - tiktok_vod_uploader.HOST_PROBE_COOLDOWN_SECONDS) < 0.01
+
+    k_none = ("px_eu_3", "no1a")
+    tiktok_vod_uploader._record_probe_completion(k_none, 0, now_ep=t0)
+    assert k_none not in tiktok_vod_uploader._HOST_PROBE_AT
+
+
+
 
 
 
