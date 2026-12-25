@@ -1023,7 +1023,9 @@ def fast_download_and_prepare(
     """Tải nhanh + xử lý Short Slow-Motion chồng lấp audio bằng Innertube IOS.
 
     Trả về:
-      - ``None`` nếu cần fallback sang ``yt-dlp`` (Innertube lỗi, không có direct H.264+AAC, live...).
+      - ``None`` nếu môi trường không đủ điều kiện dùng FastDL (thiếu FFmpeg, live stream).
+      - ``{"aborted": True, "failure_class": "fastdl_aborted", "reason": ...}`` nếu FastDL lỗi/timeout
+        để core hủy phiên đăng ngay (không fallback yt-dlp, không retry).
       - ``{"skipped": True, "reason": ...}`` nếu vượt giới hạn thời lượng kênh.
       - ``{"ok": True, "final_path": ..., "title": ..., "duration": ..., "is_under_short": ..., "timings_ms": ...}``
         khi hoàn tất và đã lưu thẳng vào đường dẫn đích.
@@ -1042,8 +1044,8 @@ def fast_download_and_prepare(
             sess, video_id, timeout=5.5, extract_stats_out=ext_stats
         )
     except Exception as exc:
-        _log(f"[FastDL] {video_id}: Innertube lỗi ({exc}) -> fallback yt-dlp")
-        return None
+        _log(f"[FastDL] {video_id}: Innertube lỗi ({exc}) -> hủy phiên đăng (không fallback yt-dlp)")
+        return {"aborted": True, "failure_class": "fastdl_aborted", "reason": f"Innertube lỗi: {exc}"}
     t_ext = time.perf_counter()
 
     ios_ok = isinstance(data_ios, dict) and str((data_ios.get("playabilityStatus") or {}).get("status") or "") == "OK"
@@ -1051,8 +1053,8 @@ def fast_download_and_prepare(
     if not ios_ok and not prd_ok:
         st_ios = str(((data_ios or {}).get("playabilityStatus") or {}).get("status") or "ERR")
         st_prd = str(((data_prd or {}).get("playabilityStatus") or {}).get("status") or "NONE")
-        _log(f"[FastDL] {video_id}: playability ios={st_ios} prd={st_prd} -> fallback yt-dlp")
-        return None
+        _log(f"[FastDL] {video_id}: playability ios={st_ios} prd={st_prd} -> hủy phiên đăng (không fallback yt-dlp)")
+        return {"aborted": True, "failure_class": "fastdl_aborted", "reason": f"playability ios={st_ios} prd={st_prd}"}
 
     primary_data = data_prd if prd_ok else data_ios
     assert primary_data is not None
@@ -1093,8 +1095,8 @@ def fast_download_and_prepare(
         v_ua, a_ua = IOS_UA, IOS_UA
 
     if vsel is None or asel is None:
-        _log(f"[FastDL] {video_id}: không có cặp stream MP4+AAC trực tiếp -> fallback yt-dlp")
-        return None
+        _log(f"[FastDL] {video_id}: không có cặp stream MP4+AAC trực tiếp -> hủy phiên đăng (không fallback yt-dlp)")
+        return {"aborted": True, "failure_class": "fastdl_aborted", "reason": "không có cặp stream MP4+AAC trực tiếp"}
 
     if on_metadata_ready is not None:
         try:
@@ -1205,11 +1207,11 @@ def fast_download_and_prepare(
                     v_ua, a_ua = IOS_PRODUCER_UA, IOS_PRODUCER_UA
                     vb, ab_data, audio_slowed, audio_ff_ms = _fetch_pair(vsel, asel, v_ua, a_ua)
                 except Exception as exc2:
-                    _log(f"[FastDL] {video_id}: tải stream fallback lỗi ({exc2}) -> fallback yt-dlp")
-                    return None
+                    _log(f"[FastDL] {video_id}: tải stream fallback lỗi ({exc2}) -> hủy phiên đăng (không fallback yt-dlp)")
+                    return {"aborted": True, "failure_class": "fastdl_aborted", "reason": f"tải stream fallback lỗi: {exc2}"}
             else:
-                _log(f"[FastDL] {video_id}: tải stream lỗi ({exc}) -> fallback yt-dlp")
-                return None
+                _log(f"[FastDL] {video_id}: tải stream lỗi ({exc}) -> hủy phiên đăng (không fallback yt-dlp)")
+                return {"aborted": True, "failure_class": "fastdl_aborted", "reason": f"tải stream lỗi: {exc}"}
         t_dl_and_aud = time.perf_counter()
 
         t_io0 = time.perf_counter()
@@ -1283,8 +1285,8 @@ def fast_download_and_prepare(
                 timeout=90.0,
             )
         if rc != 0 or not out_stage.exists() or out_stage.stat().st_size < 1024:
-            _log(f"[FastDL] {video_id}: mux lỗi ({rc}: {err[:120]}) -> fallback yt-dlp")
-            return None
+            _log(f"[FastDL] {video_id}: mux lỗi ({rc}: {err[:120]}) -> hủy phiên đăng (không fallback yt-dlp)")
+            return {"aborted": True, "failure_class": "fastdl_aborted", "reason": f"mux lỗi ({rc}): {err[:120]}"}
         t_mux1 = time.perf_counter()
 
         t_io1 = time.perf_counter()
@@ -1293,8 +1295,8 @@ def fast_download_and_prepare(
             out_meta = get_fast_mp4_metadata_from_bytes(out_bytes)
             out_dur = float(out_meta.get("duration") or 0)
             if out_dur < float(short_target_duration) - 0.5:
-                _log(f"[FastDL] {video_id}: thời lượng sau slow-mo không đạt ({out_dur:.2f}s) -> fallback yt-dlp")
-                return None
+                _log(f"[FastDL] {video_id}: thời lượng sau slow-mo không đạt ({out_dur:.2f}s) -> hủy phiên đăng (không fallback yt-dlp)")
+                return {"aborted": True, "failure_class": "fastdl_aborted", "reason": f"thời lượng sau slow-mo không đạt ({out_dur:.2f}s)"}
         else:
             out_dur = real_dur
         t_io2 = time.perf_counter()

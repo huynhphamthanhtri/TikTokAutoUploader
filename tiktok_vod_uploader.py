@@ -93,6 +93,8 @@ def _is_write_timeout_error(err: Any) -> bool:
 DEFAULT_BYPASS_HOSTS_PATTERN = "*-up*.tiktokcdn*"
 STS_AUTH_CACHE_TTL_SECONDS = 600.0    # 10 phút
 APPLY_PREFETCH_TTL_SECONDS = 120.0    # 2 phút cho StoreUri đã khởi tạo sẵn
+APPLY_PREFETCH_KEEP_PREFERRED_SECONDS = 90.0  # Giữ vé host thắng còn tươi, tránh refresh nền đè bằng host thua
+HOST_SELECT_MAX_RETRIES = 3           # Tối đa 3 lần xin lại vé nền khi rơi vào host thua (hạ xác suất hụt 25% -> 6.25%)
 HOST_BANDWIDTH_PRIME_TTL_SECONDS = 90.0  # Làm nóng cwnd 3 socket mỗi 90s
 DIRECT_SO_SNDBUF_BYTES = 4 * 1024 * 1024 # 4 MB TCP send buffer cho direct CDN pool
 RAM_READ_MAX_BYTES = 32 * 1024 * 1024    # <= 32 MB: đọc thẳng 1 lần vào RAM thay vì seek mỗi luồng
@@ -780,7 +782,7 @@ def prefetch_vod_apply(
 
         # Chọn host tự thích nghi theo (proxy_key, region) — hỗ trợ đủ useast5, useast8, no1a (EU).
         # Khi chạy nền đơn vé: nếu vé đầu rơi vào host thua (theo EWMA/probe của đúng tuyến đó, hoặc prior mặc định),
-        # xin tối đa 1 vé nền nữa để ưu tiên host thắng — lúc đăng vẫn chỉ giữ 1 vé single-ticket.
+        # xin lại tối đa HOST_SELECT_MAX_RETRIES (3) vé nền để ưu tiên host thắng — lúc đăng vẫn chỉ giữ 1 vé single-ticket.
         if upload_host and not prime_bandwidth:
             _spawn_region_host_probe(uploader, upload_host)
         pref_host = (
@@ -789,32 +791,66 @@ def prefetch_vod_apply(
             else None
         )
         if pref_host:
-            try:
-                cand_data = uploader.step2_apply_upload(auth_data)
-                cand_host = str(cand_data.get("upload_host") or "").strip()
-                if cand_host.lower() == pref_host.lower():
-                    _old_h = upload_host
-                    apply_data = cand_data
-                    upload_host = cand_host
-                    try:
-                        from log_engine import write_debug_log
-                        write_debug_log(
-                            f"[VOD][HostSelect] {_proxy_cache_id(px_key)}: {_short_upload_host_label(_old_h)} -> {_short_upload_host_label(upload_host)}",
-                            source="APP",
-                        )
-                    except Exception:
-                        pass
-                    if upload_host != known_host:
-                        _spawn_cdn_preconnect(uploader, upload_host)
-            except Exception:
-                pass
+            _matched_pref = False
+            _retries_used = 0
+            for _retry_i in range(1, HOST_SELECT_MAX_RETRIES + 1):
+                _retries_used = _retry_i
+                try:
+                    cand_data = uploader.step2_apply_upload(auth_data)
+                    cand_host = str(cand_data.get("upload_host") or "").strip()
+                    if cand_host.lower() == pref_host.lower():
+                        _old_h = upload_host
+                        apply_data = cand_data
+                        upload_host = cand_host
+                        _matched_pref = True
+                        try:
+                            from log_engine import write_debug_log
+                            write_debug_log(
+                                f"[VOD][HostSelect] {_proxy_cache_id(px_key)}: {_short_upload_host_label(_old_h)} -> {_short_upload_host_label(upload_host)} (r{_retry_i})",
+                                source="APP",
+                            )
+                        except Exception:
+                            pass
+                        if upload_host != known_host:
+                            _spawn_cdn_preconnect(uploader, upload_host)
+                        break
+                except Exception:
+                    break
+            if not _matched_pref:
+                try:
+                    from log_engine import write_debug_log
+                    write_debug_log(
+                        f"[VOD][HostSelectMiss] {_proxy_cache_id(px_key)}: thử {_retries_used}/{HOST_SELECT_MAX_RETRIES} vẫn chưa ra {_short_upload_host_label(pref_host)} (hiện {_short_upload_host_label(upload_host)})",
+                        source="APP",
+                    )
+                except Exception:
+                    pass
+        keep_existing = False
         now_ts = time.monotonic()
         with _PREFETCH_APPLY_LOCK:
-            _PREFETCH_APPLY_CACHE[cache_key] = (now_ts, apply_data)
-            if backup_apply_data is not None:
-                _PREFETCH_BACKUP_CACHE[cache_key] = (now_ts, backup_apply_data)
-            else:
-                _PREFETCH_BACKUP_CACHE.pop(cache_key, None)
+            if (not force_refresh_auth) and pref_host and upload_host.lower() != pref_host.lower():
+                prev = _PREFETCH_APPLY_CACHE.get(cache_key)
+                if prev and isinstance(prev[1], dict):
+                    prev_age = now_ts - prev[0]
+                    prev_host = str(prev[1].get("upload_host") or "").strip()
+                    if prev_age < APPLY_PREFETCH_KEEP_PREFERRED_SECONDS and prev_host.lower() == pref_host.lower():
+                        apply_data = prev[1]
+                        keep_existing = True
+            if not keep_existing:
+                _PREFETCH_APPLY_CACHE[cache_key] = (now_ts, apply_data)
+                if backup_apply_data is not None:
+                    _PREFETCH_BACKUP_CACHE[cache_key] = (now_ts, backup_apply_data)
+                else:
+                    _PREFETCH_BACKUP_CACHE.pop(cache_key, None)
+        if keep_existing:
+            try:
+                from log_engine import write_debug_log
+                write_debug_log(
+                    f"[VOD][HostKeep] {_proxy_cache_id(px_key)}: giữ {_short_upload_host_label(pref_host)} thay vì đè {_short_upload_host_label(upload_host)}",
+                    source="APP",
+                )
+            except Exception:
+                pass
         return apply_data
     finally:
         with _PREFETCH_APPLY_LOCK:

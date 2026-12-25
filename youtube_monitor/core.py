@@ -2411,11 +2411,38 @@ def _dispatch_hot_download_direct(channel_id, video_id, published_iso, detected_
     ).start()
 
 
+TICKET_PREWARM_INTERVAL_SECONDS = 60.0  # < APPLY_PREFETCH_TTL_SECONDS (120s) để giữ vé Step 2 nóng 24/7
+
+
+def _collect_warm_ticket_profiles() -> List[str]:
+    """Trả về mọi profile đang nhận video (chưa dừng/chưa đạt trần ngày) có ít nhất 1 kênh active."""
+    with _profile_accepting_callback_lock:
+        accept_cb = _profile_accepting_callback
+    result: List[str] = []
+    seen = set()
+    for _cid, meta in channels_store.all_items().items():
+        if not meta.get("active", True):
+            continue
+        pname = str(meta.get("profile_name") or "").strip()
+        if not pname or pname in seen:
+            continue
+        seen.add(pname)
+        if accept_cb is not None:
+            try:
+                allowed, _reason = accept_cb(pname)
+                if not allowed:
+                    continue
+            except Exception:
+                continue
+        result.append(pname)
+    return result
+
+
 def _hot_prewarm_worker(run_gen):
-    """Giữ nóng liên tục YouTube TLS/GGC (5s), TikTok CDN cwnd 1MB ?speedtest (20s), và STS/Apply/Proxy (60s)."""
+    """Giữ nóng YouTube TLS/GGC (5s), TikTok cwnd 1MB (20s) cho kênh nóng, và vé Step 2 ApplyUploadInner 24/7 (60s) cho mọi profile đang nhận video."""
     last_tiktok_warm = 0.0
     last_cwnd_warm = 0.0
-    log("[HotPrewarm] Started (YouTube GGC 5s + Player 8s + TikTok cwnd 20s + Apply/Proxy 60s)")
+    log("[HotPrewarm] Started (YouTube GGC 5s + Player 8s + TikTok cwnd 20s + Apply24h/Proxy 60s)")
     while not stop_event.is_set() and (run_gen is None or _get_monitor_gen() == run_gen):
         try:
             hot_profiles = []
@@ -2433,63 +2460,69 @@ def _hot_prewarm_worker(run_gen):
                     pname = str(meta.get("profile_name") or "").strip()
                     if pname and pname not in hot_profiles:
                         hot_profiles.append(pname)
-            if hot_profiles:
+            ticket_profiles = _collect_warm_ticket_profiles()
+            if hot_profiles or ticket_profiles:
                 with _ACTIVE_FASTDL_LOCK:
                     _busy = (_ACTIVE_FASTDL_COUNT > 0) or (
                         _LAST_FASTDL_END_MONO > 0.0 and (time.monotonic() - _LAST_FASTDL_END_MONO) < 2.0
                     )
                 if not _busy:
-                    fast_youtube_dl.prewarm_youtube_fast_client(warm_ggc_sockets=6)
                     now_m = time.monotonic()
-                    if now_m - last_cwnd_warm >= 20.0:
-                        last_cwnd_warm = now_m
-                        try:
-                            import tiktok_vod_uploader as _vod_mod
-                            with _vod_mod._SESSION_POOL_LOCK:
-                                pools = list(_vod_mod._PROXY_HTTP1_POOL.items())
-                            with _vod_mod._PREFETCH_APPLY_LOCK:
-                                last_hosts = dict(getattr(_vod_mod, "_LAST_UPLOAD_HOST_BY_PROXY", {}) or {})
-                                cached_hosts = []
-                                for _ck, (_cts, _cdata) in (getattr(_vod_mod, "_PREFETCH_APPLY_CACHE", {}) or {}).items():
-                                    _h = str((_cdata or {}).get("upload_host") or "").strip()
-                                    if _h and _h not in cached_hosts:
-                                        cached_hosts.append(_h)
-                            default_hosts = ["tos16-up-useast5.tiktokcdn-us.com", "tos19-up-useast5.tiktokcdn-us.com"]
-                            for _px_url, _pool in pools:
-                                if _pool is None:
-                                    continue
-                                target_hosts = []
-                                lh = str(last_hosts.get(_px_url) or "").strip()
-                                if lh:
-                                    target_hosts.append(lh)
-                                for ch_host in cached_hosts:
-                                    if ch_host not in target_hosts:
-                                        target_hosts.append(ch_host)
-                                if not target_hosts:
-                                    target_hosts = list(default_hosts)
-                                _vod_mod._prime_cdn_speedtest(
-                                    _pool,
-                                    target_hosts[:4],
-                                    1024 * 1024,
-                                )
-                            # Giữ nóng TLS + edge backend API Step 5 (_PROXY_SESSION_POOL -> /api/v1/...) mỗi 20s
-                            with _vod_mod._SESSION_POOL_LOCK:
-                                tls_sessions = list(getattr(_vod_mod, "_PROXY_SESSION_POOL", {}).values())
-                            for _tsess in tls_sessions:
-                                if _tsess is None:
-                                    continue
-                                try:
-                                    _tsess.get(
-                                        "https://www.tiktok.com/api/v1/video/upload/auth/?aid=1988",
-                                        timeout=(3.5, 4.5),
+                    if hot_profiles:
+                        fast_youtube_dl.prewarm_youtube_fast_client(warm_ggc_sockets=6)
+                        if now_m - last_cwnd_warm >= 20.0:
+                            last_cwnd_warm = now_m
+                            try:
+                                import tiktok_vod_uploader as _vod_mod
+                                with _vod_mod._SESSION_POOL_LOCK:
+                                    pools = list(_vod_mod._PROXY_HTTP1_POOL.items())
+                                with _vod_mod._PREFETCH_APPLY_LOCK:
+                                    last_hosts = dict(getattr(_vod_mod, "_LAST_UPLOAD_HOST_BY_PROXY", {}) or {})
+                                    cached_hosts = []
+                                    for _ck, (_cts, _cdata) in (getattr(_vod_mod, "_PREFETCH_APPLY_CACHE", {}) or {}).items():
+                                        _h = str((_cdata or {}).get("upload_host") or "").strip()
+                                        if _h and _h not in cached_hosts:
+                                            cached_hosts.append(_h)
+                                default_hosts = ["tos16-up-useast5.tiktokcdn-us.com", "tos19-up-useast5.tiktokcdn-us.com"]
+                                for _px_url, _pool in pools:
+                                    if _pool is None:
+                                        continue
+                                    target_hosts = []
+                                    lh = str(last_hosts.get(_px_url) or "").strip()
+                                    if lh:
+                                        target_hosts.append(lh)
+                                    for ch_host in cached_hosts:
+                                        if ch_host not in target_hosts:
+                                            target_hosts.append(ch_host)
+                                    if not target_hosts:
+                                        target_hosts = list(default_hosts)
+                                    _vod_mod._prime_cdn_speedtest(
+                                        _pool,
+                                        target_hosts[:4],
+                                        1024 * 1024,
                                     )
-                                except Exception:
-                                    pass
-                        except Exception:
-                            pass
-                    if now_m - last_tiktok_warm >= 60.0:
+                                # Giữ nóng TLS + edge backend API Step 5 (_PROXY_SESSION_POOL -> /api/v1/...) mỗi 20s
+                                with _vod_mod._SESSION_POOL_LOCK:
+                                    tls_sessions = list(getattr(_vod_mod, "_PROXY_SESSION_POOL", {}).values())
+                                for _tsess in tls_sessions:
+                                    if _tsess is None:
+                                        continue
+                                    try:
+                                        _tsess.get(
+                                            "https://www.tiktok.com/api/v1/video/upload/auth/?aid=1988",
+                                            timeout=(3.5, 4.5),
+                                        )
+                                    except Exception:
+                                        pass
+                            except Exception:
+                                pass
+                    if now_m - last_tiktok_warm >= TICKET_PREWARM_INTERVAL_SECONDS:
                         last_tiktok_warm = now_m
-                        for pname in hot_profiles:
+                        warm_targets = list(hot_profiles)
+                        for pname in ticket_profiles:
+                            if pname not in warm_targets:
+                                warm_targets.append(pname)
+                        for pname in warm_targets:
                             _safe_trigger_prewarm_profile(pname)
         except Exception as err:
             log(f"[HotPrewarm] Lỗi nhẹ: {err}")
@@ -3546,6 +3579,7 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
         log(f"[DL] Bỏ qua {video_id}: đang tải")
         return DownloadOutcome(ok=False, retryable=False, permanent=False, failure_class="busy", detail="đang tải")
     _permanent = False
+    _permanent_error: Optional[Tuple[str, str]] = None
     try:
         meta = channels_store.get_meta(channel_id) or {}
         out_folder = target_folder or meta.get("folder") or str(DOWNLOADS_DIR / channel_id)
@@ -3632,8 +3666,8 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
                         on_metadata_ready=_on_meta_early,
                     )
             except Exception as fast_err:
-                log(f"[FastDL] {video_id}: ngoại lệ ({fast_err}) -> fallback yt-dlp")
-                fast_res = None
+                log(f"[FastDL] {video_id}: ngoại lệ ({fast_err}) -> hủy phiên đăng (không fallback yt-dlp)")
+                fast_res = {"aborted": True, "failure_class": "fastdl_aborted", "reason": f"ngoại lệ: {fast_err}"}
             finally:
                 with _ACTIVE_FASTDL_LOCK:
                     _ACTIVE_FASTDL_COUNT = max(0, _ACTIVE_FASTDL_COUNT - 1)
@@ -3642,8 +3676,18 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
             if isinstance(fast_res, dict) and fast_res.get("skipped"):
                 skip_reason = str(fast_res.get("reason") or "skipped")
                 _permanent = True
+                _permanent_error = ("skipped", skip_reason)
                 append_activity("youtube_download", video_name=video_id, video_url=url, profile=activity_profile, status="skipped", detail=skip_reason)
                 return DownloadOutcome(ok=False, retryable=False, permanent=True, failure_class="skipped", attempts_used=1, detail=skip_reason)
+
+            if isinstance(fast_res, dict) and fast_res.get("aborted"):
+                abort_reason = str(fast_res.get("reason") or "fastdl_aborted")
+                abort_cls = str(fast_res.get("failure_class") or "fastdl_aborted")
+                _permanent = True
+                _permanent_error = (abort_cls, abort_reason)
+                log(f"[FastDL] {video_id}: HỦY PHIÊN ĐĂNG ({abort_reason}) — không fallback yt-dlp, không retry.")
+                append_activity("youtube_download", video_name=video_id, video_url=url, profile=activity_profile, status="skipped", detail=f"aborted: {abort_reason}")
+                return DownloadOutcome(ok=False, retryable=False, permanent=True, failure_class=abort_cls, attempts_used=1, detail=abort_reason)
 
             if isinstance(fast_res, dict) and fast_res.get("ok"):
                 final_path = fast_res["final_path"]
@@ -3987,7 +4031,16 @@ def _download_one_result(channel_id, video_id, published_iso=None, detected_iso=
         if _permanent:
             channels_store.mark_seen_only(channel_id, video_id)
             try:
-                _get_video_state_store().transition(channel_id, video_id, "SKIPPED_PERMANENT")
+                if _permanent_error is not None:
+                    _get_video_state_store().transition(
+                        channel_id,
+                        video_id,
+                        "SKIPPED_PERMANENT",
+                        last_error_class=_permanent_error[0],
+                        last_error_detail=_permanent_error[1],
+                    )
+                else:
+                    _get_video_state_store().transition(channel_id, video_id, "SKIPPED_PERMANENT")
             except Exception:
                 pass
             _remove_pending(channel_id, video_id)

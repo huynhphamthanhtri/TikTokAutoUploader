@@ -59,60 +59,55 @@ def test_slowdown_never_calls_outro_for_58_to_60s_shorts(tmp_path, monkeypatch):
         assert its_val > 1.0
 
 
-def test_fast_download_returns_none_and_core_falls_back_to_ytdlp(tmp_path, monkeypatch):
-    """When Innertube returns non-OK playability, fast_download_and_prepare returns None."""
+def test_fast_download_aborts_without_ytdlp_fallback(tmp_path, monkeypatch):
+    """When Innertube returns non-OK playability, FastDL aborts permanently with no yt-dlp fallback or retry."""
     monkeypatch.setattr(fast_youtube_dl.ffmpeg_helper, "find_ffmpeg", lambda: Path("ffmpeg.exe"))
     monkeypatch.setattr(
         fast_youtube_dl,
-        "_innertube_ios_player",
-        lambda *_a, **_kw: {"playabilityStatus": {"status": "LOGIN_REQUIRED"}},
+        "_fetch_dual_innertube_players",
+        lambda *_a, **_kw: ({"playabilityStatus": {"status": "LOGIN_REQUIRED"}}, None),
     )
     res = fast_youtube_dl.fast_download_and_prepare("abc12345678", tmp_path)
-    assert res is None
+    assert isinstance(res, dict)
+    assert res.get("aborted") is True
+    assert res.get("failure_class") == "fastdl_aborted"
 
-    # Verify _download_one_result falls back cleanly to yt-dlp when fast_download_and_prepare returns None
-    fake_out = tmp_path / "fallback.mp4"
-    fake_out.write_bytes(b"ok")
+    # Verify _download_one_result does NOT fall back to yt-dlp, does NOT emit upload intent, and marks seen/skipped
     ytdlp_called = []
+    emit_called = []
+    seen_called = []
+    transitions = []
+    pending_removed = []
+    retry_cleared = []
 
-    class FakeYdl:
-        def __init__(self, _opts):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_a):
-            return False
-
-        def extract_info(self, *_a, **_kw):
-            ytdlp_called.append(True)
-            return {"title": "FB", "duration": 70, "requested_downloads": [{"filepath": str(fake_out)}]}
-
-        def process_ie_result(self, info, download=True):
-            return info
-
-        def prepare_filename(self, _info):
-            return str(fake_out)
-
-    monkeypatch.setattr(yt_core, "_get_yt_dlp_class", lambda: FakeYdl)
     monkeypatch.setattr(yt_core, "get_config", lambda: {"concurrent_fragments": 4, "video_quality": "720p", "youtube_cookie_policy": "never"})
     monkeypatch.setattr(yt_core, "get_video_quality", lambda: "720p")
-    monkeypatch.setattr(yt_core, "_build_attempt_plan", lambda *_a, **_kw: [SimpleNamespace(name="direct", route="direct", proxy="", use_cookies=False, format_selector="b", player_client="", cookies_path="", account_id="", triggers=())])
     monkeypatch.setattr(yt_core, "append_csv_log", lambda *_a, **_kw: None)
     monkeypatch.setattr(yt_core, "append_activity", lambda *_a, **_kw: None)
     monkeypatch.setattr(yt_core, "remember_download", lambda *_a, **_kw: None)
-    monkeypatch.setattr(yt_core, "_safe_emit_video_ready", lambda *_a, **_kw: (False, "test"))
-    monkeypatch.setattr(yt_core, "channels_store", SimpleNamespace(get_meta=lambda _c: {"folder": str(tmp_path), "process_short": False}, mark_seen_only=lambda *_a: None))
-    monkeypatch.setattr(yt_core, "_get_video_state_store", lambda: SimpleNamespace(transition=lambda *_a, **_kw: None))
-    monkeypatch.setattr(yt_core, "_probe_media", lambda _p: {"container": "mp4", "vcodec": "h264", "acodec": "aac", "duration": 70.0})
-    monkeypatch.setattr(yt_core, "_choose_final_path_unlocked", lambda d, _t, v, e: str(Path(d) / f"{v}{e}"))
+    monkeypatch.setattr(yt_core, "_safe_emit_video_ready", lambda *_a, **_kw: (emit_called.append(True) or (False, "test")))
+    monkeypatch.setattr(yt_core, "channels_store", SimpleNamespace(
+        get_meta=lambda _c: {"folder": str(tmp_path), "process_short": False, "profile_name": "P1"},
+        mark_seen_only=lambda c, v: seen_called.append((c, v)),
+    ))
+    monkeypatch.setattr(yt_core, "_get_video_state_store", lambda: SimpleNamespace(
+        transition=lambda c, v, s, **kw: transitions.append((c, v, s, kw)),
+    ))
+    monkeypatch.setattr(yt_core, "_remove_pending", lambda c, v: pending_removed.append((c, v)))
+    monkeypatch.setattr(yt_core, "_clear_retry", lambda c, v: retry_cleared.append((c, v)))
+    monkeypatch.setattr(yt_core, "_execute_ytdlp_extract_and_dl", lambda *_a, **_kw: ytdlp_called.append(True))
 
-    # Bypass _run_ytdlp_download mock check by calling fake YoutubeDL directly
-    monkeypatch.setattr(yt_core, "_execute_ytdlp_extract_and_dl", lambda _ydl, _vid, _url: (ytdlp_called.append(True) or {"title": "FB", "duration": 70}, str(fake_out), ""))
     outcome = yt_core._download_one_result("UC1", "abc12345678", target_folder=str(tmp_path), process_short=False)
-    assert outcome.ok is True
-    assert len(ytdlp_called) >= 1
+    assert outcome.ok is False
+    assert outcome.permanent is True
+    assert outcome.retryable is False
+    assert outcome.failure_class == "fastdl_aborted"
+    assert ytdlp_called == []
+    assert emit_called == []
+    assert seen_called == [("UC1", "abc12345678")]
+    assert pending_removed == [("UC1", "abc12345678")]
+    assert retry_cleared == [("UC1", "abc12345678")]
+    assert any(t[2] == "SKIPPED_PERMANENT" and t[3].get("last_error_class") == "fastdl_aborted" for t in transitions)
 
 
 def test_direct_upload_presign_hit_and_vid_mismatch_fallback(tmp_path, monkeypatch):
@@ -2689,6 +2684,322 @@ def test_host_probe_partial_cooldown_is_20m_and_full_is_12h(monkeypatch):
     k_none = ("px_eu_3", "no1a")
     tiktok_vod_uploader._record_probe_completion(k_none, 0, now_ep=t0)
     assert k_none not in tiktok_vod_uploader._HOST_PROBE_AT
+
+
+def test_fastdl_curl28_timeout_aborts_session_permanently(tmp_path, monkeypatch):
+    """Regression (_g_bGBWG7dM): curl (28) 8000ms block timeout must abort FastDL permanently without yt-dlp or retry."""
+    err_msg = "Failed to perform, curl: (28) Operation timed out after 8000 milliseconds with 966656 out of 1048576 bytes received."
+    fake_player = {
+        "playabilityStatus": {"status": "OK"},
+        "videoDetails": {"title": "Test Timeout Video", "lengthSeconds": "54"},
+        "streamingData": {
+            "adaptiveFormats": [
+                {
+                    "itag": 135,
+                    "mimeType": 'video/mp4; codecs="avc1.4d401e"',
+                    "width": 480,
+                    "height": 854,
+                    "contentLength": "3000000",
+                    "approxDurationMs": "54400",
+                    "url": "https://example.invalid/v",
+                },
+                {
+                    "itag": 140,
+                    "mimeType": 'audio/mp4; codecs="mp4a.40.2"',
+                    "contentLength": "900000",
+                    "approxDurationMs": "54400",
+                    "url": "https://example.invalid/a",
+                },
+            ]
+        },
+    }
+    logs = []
+    monkeypatch.setattr(fast_youtube_dl.ffmpeg_helper, "find_ffmpeg", lambda: Path("ffmpeg.exe"))
+    monkeypatch.setattr(
+        fast_youtube_dl,
+        "_fetch_dual_innertube_players",
+        lambda *_a, **_kw: (None, fake_player),
+    )
+
+    def _raise_timeout(*_a, **_kw):
+        raise RuntimeError(err_msg)
+
+    monkeypatch.setattr(fast_youtube_dl, "_download_stream_worksteal_hedged", _raise_timeout)
+
+    res = fast_youtube_dl.fast_download_and_prepare("_g_bGBWG7dM", tmp_path, log_fn=logs.append)
+    assert isinstance(res, dict)
+    assert res.get("aborted") is True
+    assert res.get("failure_class") == "fastdl_aborted"
+    assert "curl: (28)" in res.get("reason", "")
+    assert any("hủy phiên đăng" in line for line in logs)
+    assert not any("-> fallback yt-dlp" in line for line in logs)
+
+    # Full core handoff check: no yt-dlp fallback, no upload intent, marked seen & SKIPPED_PERMANENT
+    ytdlp_called = []
+    emit_called = []
+    seen_called = []
+    transitions = []
+    pending_removed = []
+    retry_cleared = []
+
+    monkeypatch.setattr(yt_core, "get_config", lambda: {"concurrent_fragments": 4, "video_quality": "480p", "youtube_cookie_policy": "never"})
+    monkeypatch.setattr(yt_core, "get_video_quality", lambda: "480p")
+    monkeypatch.setattr(yt_core, "append_csv_log", lambda *_a, **_kw: None)
+    monkeypatch.setattr(yt_core, "append_activity", lambda *_a, **_kw: None)
+    monkeypatch.setattr(yt_core, "_safe_emit_video_ready", lambda *_a, **_kw: (emit_called.append(True) or (False, "test")))
+    monkeypatch.setattr(yt_core, "channels_store", SimpleNamespace(
+        get_meta=lambda _c: {"folder": str(tmp_path), "process_short": True, "profile_name": "AUTO 17"},
+        mark_seen_only=lambda c, v: seen_called.append((c, v)),
+    ))
+    monkeypatch.setattr(yt_core, "_get_video_state_store", lambda: SimpleNamespace(
+        transition=lambda c, v, s, **kw: transitions.append((c, v, s, kw)),
+    ))
+    monkeypatch.setattr(yt_core, "_remove_pending", lambda c, v: pending_removed.append((c, v)))
+    monkeypatch.setattr(yt_core, "_clear_retry", lambda c, v: retry_cleared.append((c, v)))
+    monkeypatch.setattr(yt_core, "_execute_ytdlp_extract_and_dl", lambda *_a, **_kw: ytdlp_called.append(True))
+
+    outcome = yt_core._download_one_result("UChLDrcDOQ_Glt1o0tS0k05A", "_g_bGBWG7dM", target_folder=str(tmp_path))
+    assert outcome.ok is False
+    assert outcome.permanent is True
+    assert outcome.retryable is False
+    assert outcome.failure_class == "fastdl_aborted"
+    assert "curl: (28)" in outcome.detail
+    assert ytdlp_called == []
+    assert emit_called == []
+    assert seen_called == [("UChLDrcDOQ_Glt1o0tS0k05A", "_g_bGBWG7dM")]
+    assert pending_removed == [("UChLDrcDOQ_Glt1o0tS0k05A", "_g_bGBWG7dM")]
+    assert retry_cleared == [("UChLDrcDOQ_Glt1o0tS0k05A", "_g_bGBWG7dM")]
+    assert any(t[2] == "SKIPPED_PERMANENT" and "curl: (28)" in str(t[3].get("last_error_detail", "")) for t in transitions)
+
+
+def test_fastdl_unexpected_exception_aborts_without_ytdlp(tmp_path, monkeypatch):
+    """If fast_download_and_prepare raises unexpectedly, core aborts permanently without yt-dlp fallback."""
+    ytdlp_called = []
+    emit_called = []
+    seen_called = []
+    monkeypatch.setattr(
+        fast_youtube_dl,
+        "fast_download_and_prepare",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom fastdl")),
+    )
+    monkeypatch.setattr(yt_core, "get_config", lambda: {"concurrent_fragments": 4, "video_quality": "480p", "youtube_cookie_policy": "never"})
+    monkeypatch.setattr(yt_core, "get_video_quality", lambda: "480p")
+    monkeypatch.setattr(yt_core, "append_csv_log", lambda *_a, **_kw: None)
+    monkeypatch.setattr(yt_core, "append_activity", lambda *_a, **_kw: None)
+    monkeypatch.setattr(yt_core, "_safe_emit_video_ready", lambda *_a, **_kw: (emit_called.append(True) or (False, "test")))
+    monkeypatch.setattr(yt_core, "channels_store", SimpleNamespace(
+        get_meta=lambda _c: {"folder": str(tmp_path), "process_short": True, "profile_name": "AUTO 17"},
+        mark_seen_only=lambda c, v: seen_called.append((c, v)),
+    ))
+    monkeypatch.setattr(yt_core, "_get_video_state_store", lambda: SimpleNamespace(transition=lambda *_a, **_kw: None))
+    monkeypatch.setattr(yt_core, "_remove_pending", lambda *_a: None)
+    monkeypatch.setattr(yt_core, "_clear_retry", lambda *_a: None)
+    monkeypatch.setattr(yt_core, "_execute_ytdlp_extract_and_dl", lambda *_a, **_kw: ytdlp_called.append(True))
+
+    outcome = yt_core._download_one_result("UChLDrcDOQ_Glt1o0tS0k05A", "boomvid1234", target_folder=str(tmp_path))
+    assert outcome.ok is False
+    assert outcome.permanent is True
+    assert outcome.retryable is False
+    assert outcome.failure_class == "fastdl_aborted"
+    assert "boom fastdl" in outcome.detail
+    assert ytdlp_called == []
+    assert emit_called == []
+    assert seen_called == [("UChLDrcDOQ_Glt1o0tS0k05A", "boomvid1234")]
+
+
+def test_collect_warm_ticket_profiles_filters_inactive_and_unaccepting(monkeypatch):
+    """24/7 Step 2 warm must include non-hot active profiles and skip stopped/capped/inactive ones."""
+    items = {
+        "UC_A": {"active": True, "profile_name": "P_RUN_COLD"},
+        "UC_B": {"active": True, "profile_name": "P_RUN_COLD"},  # duplicate profile
+        "UC_C": {"active": True, "profile_name": "P_CAPPED"},
+        "UC_D": {"active": True, "profile_name": "P_STOPPED"},
+        "UC_E": {"active": False, "profile_name": "P_INACTIVE_CH"},
+        "UC_F": {"active": True, "profile_name": ""},
+    }
+    monkeypatch.setattr(yt_core, "channels_store", SimpleNamespace(all_items=lambda: items))
+    accept_map = {
+        "P_RUN_COLD": (True, "ok"),
+        "P_CAPPED": (False, "daily_limit_reached (3/3)"),
+        "P_STOPPED": (False, "profile_not_running"),
+    }
+    monkeypatch.setattr(yt_core, "_profile_accepting_callback", lambda p: accept_map[p])
+
+    res = yt_core._collect_warm_ticket_profiles()
+    assert res == ["P_RUN_COLD"]
+
+
+def test_hot_prewarm_worker_warms_non_hot_tickets_without_hot_yt_probe(monkeypatch):
+    """When only non-hot active profiles exist, worker warms Step 2 ticket every 60s without hammering YouTube GGC."""
+    import threading
+    items = {
+        "UC_COLD": {"active": True, "profile_name": "P_COLD"},
+        "UC_CAPPED": {"active": True, "profile_name": "P_CAPPED"},
+    }
+    warmed = []
+    yt_warm_called = []
+
+    class _OneShotEvent:
+        def __init__(self):
+            self._set = False
+
+        def is_set(self):
+            return self._set
+
+        def wait(self, _timeout):
+            self._set = True
+            return True
+
+    monkeypatch.setattr(yt_core, "stop_event", _OneShotEvent())
+    monkeypatch.setattr(yt_core, "_predictive_scheduler", None)
+    monkeypatch.setattr(yt_core, "_is_hot_channel", lambda _cid: False)
+    monkeypatch.setattr(yt_core, "channels_store", SimpleNamespace(all_items=lambda: items))
+    monkeypatch.setattr(
+        yt_core,
+        "_profile_accepting_callback",
+        lambda p: (True, "ok") if p == "P_COLD" else (False, "daily_limit_reached"),
+    )
+    monkeypatch.setattr(yt_core, "_safe_trigger_prewarm_profile", lambda p: warmed.append(p))
+    monkeypatch.setattr(fast_youtube_dl, "prewarm_youtube_fast_client", lambda **_kw: yt_warm_called.append(True))
+    monkeypatch.setattr(yt_core, "_ACTIVE_FASTDL_COUNT", 0)
+    monkeypatch.setattr(yt_core, "_LAST_FASTDL_END_MONO", 0.0)
+    monkeypatch.setattr(yt_core, "_ACTIVE_FASTDL_LOCK", threading.Lock())
+    monkeypatch.setattr(yt_core, "log", lambda _m: None)
+
+    assert yt_core.TICKET_PREWARM_INTERVAL_SECONDS < tiktok_vod_uploader.APPLY_PREFETCH_TTL_SECONDS
+    yt_core._hot_prewarm_worker(None)
+
+    assert warmed == ["P_COLD"]
+    assert yt_warm_called == []
+
+
+def test_prefetch_keeps_fresh_preferred_host_against_slower_overwrite(monkeypatch):
+    """Regression (cwcMJG2wYUo): fresh tos19 ticket must not be overwritten by slower tos16 refresh."""
+    import time as _time
+
+    cookies = {"sessionid": "test_sid_keep"}
+    proxy_cfg = {"host": "127.0.0.1", "port": 8080}
+    ck = tiktok_vod_uploader._build_sts_cache_key(cookies, proxy_cfg)
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_BACKUP_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_INFLIGHT", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_spawn_cdn_preconnect", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tiktok_vod_uploader, "_spawn_region_host_probe", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        tiktok_vod_uploader,
+        "_preferred_host_for_region",
+        lambda _px, h: "tos19-up-useast5.tiktokcdn-us.com" if "tos16" in str(h) else None,
+    )
+
+    class _FakeUploader:
+        def __init__(self, **_kw):
+            pass
+
+        def get_or_refresh_upload_auth(self, force_refresh=False):
+            return {"access_key_id": "ak"}, False
+
+        def step2_apply_upload(self, _auth):
+            return {"vid": "vid_slow_16", "upload_host": "tos16-up-useast5.tiktokcdn-us.com"}
+
+    monkeypatch.setattr(tiktok_vod_uploader, "TikTokVodUploader", _FakeUploader)
+
+    t_orig = _time.monotonic() - 5.0
+    orig_ticket = {"vid": "vid_fast_19", "upload_host": "tos19-up-useast5.tiktokcdn-us.com"}
+    tiktok_vod_uploader._PREFETCH_APPLY_CACHE[ck] = (t_orig, orig_ticket)
+
+    res = tiktok_vod_uploader.prefetch_vod_apply(cookies, proxy_cfg=proxy_cfg, force_refresh_auth=False)
+    assert res["vid"] == "vid_fast_19"
+    assert tiktok_vod_uploader._PREFETCH_APPLY_CACHE[ck][1]["vid"] == "vid_fast_19"
+    assert tiktok_vod_uploader._PREFETCH_APPLY_CACHE[ck][0] == t_orig  # timestamp must NOT be extended
+
+    # When existing ticket is old (>= APPLY_PREFETCH_KEEP_PREFERRED_SECONDS), allow overwrite to avoid expiry
+    t_old = _time.monotonic() - (tiktok_vod_uploader.APPLY_PREFETCH_KEEP_PREFERRED_SECONDS + 2.0)
+    tiktok_vod_uploader._PREFETCH_APPLY_CACHE[ck] = (t_old, orig_ticket)
+    res2 = tiktok_vod_uploader.prefetch_vod_apply(cookies, proxy_cfg=proxy_cfg, force_refresh_auth=False)
+    assert res2["vid"] == "vid_slow_16"
+    assert tiktok_vod_uploader._PREFETCH_APPLY_CACHE[ck][1]["vid"] == "vid_slow_16"
+
+    # When force_refresh_auth=True, always overwrite even if fresh
+    t_fresh = _time.monotonic() - 2.0
+    tiktok_vod_uploader._PREFETCH_APPLY_CACHE[ck] = (t_fresh, orig_ticket)
+    res3 = tiktok_vod_uploader.prefetch_vod_apply(cookies, proxy_cfg=proxy_cfg, force_refresh_auth=True)
+    assert res3["vid"] == "vid_slow_16"
+    assert tiktok_vod_uploader._PREFETCH_APPLY_CACHE[ck][1]["vid"] == "vid_slow_16"
+
+    # Regression (Ay5vWgiNAeM): when HostSelect retry succeeds and lands on pref_host, accept the FRESH pref_host ticket
+    calls = {"n": 0}
+
+    class _SwapSuccessUploader:
+        def __init__(self, **_kw):
+            pass
+
+        def get_or_refresh_upload_auth(self, force_refresh=False):
+            return {"access_key_id": "ak"}, False
+
+        def step2_apply_upload(self, _auth):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"vid": "vid_slow_16", "upload_host": "tos16-up-useast5.tiktokcdn-us.com"}
+            return {"vid": "vid_fresh_19", "upload_host": "tos19-up-useast5.tiktokcdn-us.com"}
+
+    monkeypatch.setattr(tiktok_vod_uploader, "TikTokVodUploader", _SwapSuccessUploader)
+    t_prev19 = _time.monotonic() - 10.0
+    tiktok_vod_uploader._PREFETCH_APPLY_CACHE[ck] = (t_prev19, orig_ticket)
+    res4 = tiktok_vod_uploader.prefetch_vod_apply(cookies, proxy_cfg=proxy_cfg, force_refresh_auth=False)
+    assert res4["vid"] == "vid_fresh_19"
+    assert tiktok_vod_uploader._PREFETCH_APPLY_CACHE[ck][1]["vid"] == "vid_fresh_19"
+    assert tiktok_vod_uploader._PREFETCH_APPLY_CACHE[ck][0] > t_prev19
+
+
+def test_prefetch_host_select_retries_up_to_3_times_for_preferred_host(monkeypatch):
+    """Regression (gOlqss_0V9M): retry up to 3 times when initial + retry tickets land on slower host."""
+    cookies = {"sessionid": "test_sid_retry3"}
+    proxy_cfg = {"host": "127.0.0.1", "port": 8081}
+    ck = tiktok_vod_uploader._build_sts_cache_key(cookies, proxy_cfg)
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_BACKUP_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_INFLIGHT", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_spawn_cdn_preconnect", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tiktok_vod_uploader, "_spawn_region_host_probe", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        tiktok_vod_uploader,
+        "_preferred_host_for_region",
+        lambda _px, h: "tos19-up-useast5.tiktokcdn-us.com" if "tos16" in str(h) else None,
+    )
+
+    seq = [
+        {"vid": "v1", "upload_host": "tos16-up-useast5.tiktokcdn-us.com"},
+        {"vid": "v2", "upload_host": "tos16-up-useast5.tiktokcdn-us.com"},
+        {"vid": "v3", "upload_host": "tos16-up-useast5.tiktokcdn-us.com"},
+        {"vid": "v4", "upload_host": "tos19-up-useast5.tiktokcdn-us.com"},
+    ]
+    calls = {"n": 0}
+
+    class _RetryUploader:
+        def __init__(self, **_kw):
+            pass
+
+        def get_or_refresh_upload_auth(self, force_refresh=False):
+            return {"access_key_id": "ak"}, False
+
+        def step2_apply_upload(self, _auth):
+            item = seq[calls["n"]]
+            calls["n"] += 1
+            return item
+
+    monkeypatch.setattr(tiktok_vod_uploader, "TikTokVodUploader", _RetryUploader)
+    res = tiktok_vod_uploader.prefetch_vod_apply(cookies, proxy_cfg=proxy_cfg, force_refresh_auth=False)
+    assert res["vid"] == "v4"
+    assert calls["n"] == 4  # initial + 3 retries -> caught tos19 on retry #3
+    assert tiktok_vod_uploader._PREFETCH_APPLY_CACHE[ck][1]["vid"] == "v4"
+
+    # Also verify cap: never exceeds 1 initial + HOST_SELECT_MAX_RETRIES (4 total calls)
+    calls["n"] = 0
+    seq[:] = [{"vid": f"s{i}", "upload_host": "tos16-up-useast5.tiktokcdn-us.com"} for i in range(10)]
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
+    res2 = tiktok_vod_uploader.prefetch_vod_apply(cookies, proxy_cfg=proxy_cfg, force_refresh_auth=False)
+    assert calls["n"] == 1 + tiktok_vod_uploader.HOST_SELECT_MAX_RETRIES
+    assert res2["vid"] == "s0"
 
 
 

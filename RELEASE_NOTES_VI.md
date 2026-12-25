@@ -1,3 +1,8 @@
+# Phiên bản 1.5.31
+
+## Cải thiện
+- Tối ưu ổn định tải/đăng API, giữ phiên upload sẵn sàng và cải thiện chọn host tự động.
+
 # Phiên bản 1.5.30
 
 ## Cải thiện
