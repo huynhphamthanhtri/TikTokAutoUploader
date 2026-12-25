@@ -327,6 +327,195 @@ class TestKeyManager(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("500", msg)
 
+    def test_pacific_midnight_reset_winter_summer_dst_and_fallback(self):
+        from datetime import datetime, timezone, timedelta
+        import youtube_monitor.key_manager as km
+
+        vn = timezone(timedelta(hours=7))
+
+        # 1. Winter PST (UTC-8 -> 00:00 PT = 15:00 VN)
+        morning_vn = datetime(2026, 12, 25, 10, 0, tzinfo=vn).timestamp()
+        evening_vn = datetime(2026, 12, 25, 20, 37, tzinfo=vn).timestamp()
+        self.assertEqual(
+            km._next_midnight_pacific(morning_vn),
+            datetime(2026, 12, 25, 15, 0, tzinfo=vn).timestamp(),
+        )
+        self.assertEqual(
+            km._next_midnight_pacific(evening_vn),
+            datetime(2026, 12, 26, 15, 0, tzinfo=vn).timestamp(),
+        )
+
+        # 2. Summer PDT (UTC-7 -> 00:00 PT = 14:00 VN)
+        summer_vn = datetime(2026, 7, 15, 10, 0, tzinfo=vn).timestamp()
+        self.assertEqual(
+            km._next_midnight_pacific(summer_vn),
+            datetime(2026, 7, 15, 14, 0, tzinfo=vn).timestamp(),
+        )
+
+        # 3. ZoneInfo vs pure-Python DST fallback match on DST switch dates
+        sample_instants = [
+            datetime(2026, 3, 8, 12, 0, tzinfo=timezone.utc).timestamp(),
+            datetime(2026, 3, 9, 12, 0, tzinfo=timezone.utc).timestamp(),
+            datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc).timestamp(),
+            datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc).timestamp(),
+            morning_vn,
+            summer_vn,
+        ]
+        for ts in sample_instants:
+            zi_bounds = km._pacific_midnight_bounds(ts)
+            with patch.object(km, "_pacific_tz", return_value=None):
+                fb_bounds = km._pacific_midnight_bounds(ts)
+            self.assertEqual(zi_bounds, fb_bounds)
+
+    def test_quota_recovery_boundary_and_legacy_v1532_records(self):
+        from datetime import datetime, timezone, timedelta
+
+        vn = timezone(timedelta(hours=7))
+        t_1000 = datetime(2026, 12, 25, 10, 0, tzinfo=vn).timestamp()
+        t_1459 = datetime(2026, 12, 25, 14, 59, tzinfo=vn).timestamp()
+        t_1501 = datetime(2026, 12, 25, 15, 1, tzinfo=vn).timestamp()
+        t_1700 = datetime(2026, 12, 25, 17, 0, tzinfo=vn).timestamp()
+        t_2030 = datetime(2026, 12, 25, 20, 30, tzinfo=vn).timestamp()
+        t_2038 = datetime(2026, 12, 25, 20, 38, tzinfo=vn).timestamp()
+
+        # New record exhausted at 10:00 VN: still locked at 14:59 VN, recovers at 15:01 VN
+        info_new = ApiKeyInfo(
+            key="KEY_NEW",
+            status="QUOTA_EXCEEDED",
+            quota_exceeded_at=t_1000,
+            quota_resets_at=datetime(2026, 12, 25, 15, 0, tzinfo=vn).timestamp(),
+            last_error_message="[403 quotaExceeded]",
+        )
+        self.assertFalse(info_new.is_usable(t_1459))
+        self.assertTrue(info_new.is_usable(t_1501))
+        self.assertEqual(info_new.status, "ACTIVE")
+        self.assertEqual(info_new.quota_exceeded_at, 0.0)
+        self.assertEqual(info_new.quota_resets_at, 0.0)
+        self.assertEqual(info_new.last_error_message, "")
+
+        # Legacy v1.5.32 record locked at 10:00 VN with 00:00 UTC reset (26/12 07:00 VN) recovers by 20:38 VN
+        legacy_reset = datetime(2026, 12, 26, 0, 0, tzinfo=timezone.utc).timestamp()
+        info_legacy_old = ApiKeyInfo(
+            key="KEY_LEG_OLD",
+            status="QUOTA_EXCEEDED",
+            last_used_at=t_1000,
+            quota_resets_at=legacy_reset,
+            quota_exceeded_at=0.0,
+        )
+        self.assertTrue(info_legacy_old.is_usable(t_2038))
+        self.assertEqual(info_legacy_old.status, "ACTIVE")
+
+        # Legacy v1.5.32 record locked at 17:00 VN stays QUOTA_EXCEEDED & normalizes to 26/12 15:00 VN
+        info_legacy_new = ApiKeyInfo(
+            key="KEY_LEG_NEW",
+            status="QUOTA_EXCEEDED",
+            last_used_at=t_1700,
+            quota_resets_at=legacy_reset,
+            quota_exceeded_at=0.0,
+        )
+        self.assertFalse(info_legacy_new.is_usable(t_2030))
+        self.assertEqual(info_legacy_new.status, "QUOTA_EXCEEDED")
+        self.assertEqual(
+            info_legacy_new.quota_resets_at,
+            datetime(2026, 12, 26, 15, 0, tzinfo=vn).timestamp(),
+        )
+
+    def test_load_from_config_does_not_clobber_recently_verified_active_key(self):
+        mgr = ApiKeyManager(["KEY_RACE"])
+        mgr._keys_map["KEY_RACE"].status = "QUOTA_EXCEEDED"
+        mgr._keys_map["KEY_RACE"].quota_resets_at = time.time() + 36000
+
+        with patch("youtube_monitor.key_manager.build") as mock_b:
+            mock_yt = MagicMock()
+            mock_yt.channels().list().execute.return_value = {"items": [{"id": "UC_OK"}]}
+            mock_b.return_value = mock_yt
+            ok, _msg = mgr.test_key("KEY_RACE")
+            self.assertTrue(ok)
+
+        stale_disk_cfg = {
+            "api_keys": ["KEY_RACE"],
+            "api_keys_pool": [
+                {
+                    "key": "KEY_RACE",
+                    "status": "QUOTA_EXCEEDED",
+                    "quota_resets_at": time.time() + 36000,
+                    "last_error_message": "[403 quotaExceeded]",
+                }
+            ],
+        }
+        mgr.load_from_config(stale_disk_cfg)
+        self.assertEqual(mgr._keys_map["KEY_RACE"].status, "ACTIVE")
+
+    def test_exhausted_pool_auto_probe_canary_stop_and_full_recovery(self):
+        # 1. Does NOT run when any key is ACTIVE
+        mgr_active = ApiKeyManager(["K_ACT", "K_Q"])
+        mgr_active._keys_map["K_Q"].status = "QUOTA_EXCEEDED"
+        mgr_active._keys_map["K_Q"].quota_resets_at = time.time() + 36000
+        self.assertFalse(mgr_active.maybe_start_exhausted_pool_probe())
+
+        # 2. Does NOT run when only INVALID / DISABLED keys exist
+        mgr_bad = ApiKeyManager(["K_INV", "K_DIS"])
+        mgr_bad._keys_map["K_INV"].status = "INVALID"
+        mgr_bad._keys_map["K_DIS"].status = "DISABLED"
+        self.assertFalse(mgr_bad.maybe_start_exhausted_pool_probe())
+
+        # 3. Canary stop: 5 QUOTA_EXCEEDED keys, all 3 oldest canaries fail -> stops at 3 calls & honors cooldown
+        keys_5 = [f"K_Q{i}" for i in range(5)]
+        mgr_stop = ApiKeyManager(keys_5)
+        now = time.time()
+        for i, k in enumerate(keys_5):
+            mgr_stop._keys_map[k].status = "QUOTA_EXCEEDED"
+            mgr_stop._keys_map[k].quota_exceeded_at = now - (100 - i)
+            mgr_stop._keys_map[k].quota_resets_at = now + 36000
+
+        called_stop = []
+        cb_stop = MagicMock()
+
+        def fake_still_quota(k):
+            called_stop.append(k)
+            return False, "API Key hợp lệ nhưng đã hết quota ngày."
+
+        with patch.object(mgr_stop, "test_key", side_effect=fake_still_quota):
+            self.assertTrue(mgr_stop.maybe_start_exhausted_pool_probe(on_complete=cb_stop, cooldown_sec=600.0))
+            mgr_stop._auto_probe_thread.join(timeout=5)
+        self.assertEqual(called_stop, ["K_Q0", "K_Q1", "K_Q2"])
+        cb_stop.assert_not_called()
+        # Cooldown blocks immediate re-trigger
+        self.assertFalse(mgr_stop.maybe_start_exhausted_pool_probe(cooldown_sec=600.0))
+
+        # 4. Canary recovery: K_Q0 recovers -> probes remaining QUOTA_EXCEEDED keys (skips DISABLED) and invokes callback
+        mgr_rec = ApiKeyManager(keys_5 + ["K_DIS"])
+        mgr_rec._keys_map["K_DIS"].status = "DISABLED"
+        for i, k in enumerate(keys_5):
+            mgr_rec._keys_map[k].status = "QUOTA_EXCEEDED"
+            mgr_rec._keys_map[k].quota_exceeded_at = now - (100 - i)
+            mgr_rec._keys_map[k].quota_resets_at = now + 36000
+
+        called_rec = []
+        done_payload = []
+
+        def fake_recover(k):
+            called_rec.append(k)
+            if k in ("K_Q0", "K_Q3", "K_Q4"):
+                mgr_rec._keys_map[k].status = "ACTIVE"
+                mgr_rec._keys_map[k].quota_resets_at = 0.0
+                return True, "OK"
+            return False, "API Key hợp lệ nhưng đã hết quota ngày."
+
+        with patch.object(mgr_rec, "test_key", side_effect=fake_recover):
+            self.assertTrue(
+                mgr_rec.maybe_start_exhausted_pool_probe(
+                    on_complete=lambda rec, chk, tot: done_payload.append((rec, chk, tot)),
+                    force=True,
+                    max_workers=2,
+                )
+            )
+            mgr_rec._auto_probe_thread.join(timeout=5)
+
+        self.assertEqual(set(called_rec), set(keys_5))
+        self.assertNotIn("K_DIS", called_rec)
+        self.assertEqual(done_payload, [(3, 5, 5)])
+
 
 if __name__ == "__main__":
     unittest.main()

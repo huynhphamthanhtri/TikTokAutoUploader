@@ -125,6 +125,25 @@ _ACTIVE_UPLOAD_COUNT = 0
 _LAST_UPLOAD_END_MONO = 0.0
 
 
+class _UploadBusyGuard:
+    """Context manager giữ is_upload_busy()=True xuyên suốt VOD upload và Step 5 publish."""
+
+    def __enter__(self) -> None:
+        global _ACTIVE_UPLOAD_COUNT
+        with _ACTIVE_UPLOAD_LOCK:
+            _ACTIVE_UPLOAD_COUNT += 1
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        global _ACTIVE_UPLOAD_COUNT, _LAST_UPLOAD_END_MONO
+        with _ACTIVE_UPLOAD_LOCK:
+            _ACTIVE_UPLOAD_COUNT = max(0, _ACTIVE_UPLOAD_COUNT - 1)
+            _LAST_UPLOAD_END_MONO = time.monotonic()
+
+
+def upload_busy_guard() -> _UploadBusyGuard:
+    return _UploadBusyGuard()
+
+
 def is_upload_busy(cooldown_seconds: float = 2.0) -> bool:
     """True khi đang có lượt upload VOD chạy thật hoặc vừa kết thúc trong cooldown_seconds."""
     with _ACTIVE_UPLOAD_LOCK:
@@ -179,13 +198,16 @@ def _get_region_host_pair(host: str) -> Optional[Tuple[str, str, str]]:
 
 
 def _short_upload_host_label(host: str) -> str:
-    """Rút gọn tên host upload cho log (sửa lỗi tos-no1a19-up bị cắt thành 'tos')."""
+    """Rút gọn tên host upload cho log (sửa lỗi tos-no1a19-up & tos-quic-mad3a bị cắt thành 'tos')."""
     h = str(host or "").strip().lower()
     if not h:
         return ""
     if h.startswith("tos-no1a"):
         rest = h[len("tos-"):]
         return rest.split("-", 1)[0]
+    if h.startswith("tos-quic-"):
+        rest = h[len("tos-quic-"):]
+        return rest.split(".", 1)[0].split("-", 1)[0]
     return h.split("-", 1)[0]
 
 
@@ -440,7 +462,9 @@ def _spawn_region_host_probe(uploader: "TikTokVodUploader", upload_host: str) ->
             pool = _get_direct_http_pool() if use_direct else (_get_proxy_http1_pool(px_url) if px_url else _get_direct_http_pool())
             if pool is None:
                 return
-            dummy = b"\x00" * HOST_PROBE_PAYLOAD_BYTES
+            # Trên DIRECT EU (no1a), 1MB quá nhỏ dễ bị RTT đánh lừa (chọn nhầm no1a16 3.5s thay vì no1a19 ấm 1.5s) -> đo 3MB ở r2.
+            probe_bytes = (3 * 1024 * 1024) if (use_direct and region == "no1a") else HOST_PROBE_PAYLOAD_BYTES
+            dummy = b"\x00" * probe_bytes
             headers = {"content-crc32": "ignore", "content-type": "application/octet-stream"}
             measured: Dict[str, float] = {}
             for target_h in (h16, h19):
@@ -516,6 +540,13 @@ def _get_warm_hosts_for_proxy(proxy_url: Optional[str], *, direct_mode: bool = F
             w = _pick_region_winner_host("direct", sample_h)
             if w and w not in winners:
                 winners.append(w)
+            # Riêng DIRECT EU (no1a): no1a19 lạnh mất 9.7-11.1s nhưng ấm chỉ ~1.5s -> giữ nóng cả cặp khi Apply hay trả no1a19
+            if _reg == "no1a":
+                pair = _get_region_host_pair(sample_h)
+                if pair:
+                    for sib in (pair[2], pair[1]):
+                        if sib not in winners:
+                            winners.append(sib)
         for u in unknown:
             if u not in winners:
                 winners.append(u)
@@ -546,6 +577,7 @@ def _prime_cdn_speedtest(
     log_label: str = "",
     log_slow_ms: float = 0.0,
     skip_if_busy: bool = False,
+    duplicate_eu_sockets: bool = True,
 ) -> None:
     """Làm nóng TCP cwnd trên đúng host đích bằng endpoint ?speedtest (không tốn vé ApplyUploadInner)."""
     from concurrent.futures import ThreadPoolExecutor
@@ -604,12 +636,12 @@ def _prime_cdn_speedtest(
                 pass
 
     if hosts:
-        # EU 2-stream cần 2 socket TCP nóng sẵn trong pool để tránh socket thứ 2 bị slow-start
+        # EU 2-stream cần 2 socket TCP nóng sẵn trong pool ở INIT, nhưng vòng nền 20s bỏ nhân đôi để tránh bão trên máy 10+ profile EU
         expanded: List[str] = []
         for h in hosts:
             hs = str(h)
             expanded.append(hs)
-            if "no1a" in hs or "tiktokcdn-eu" in hs:
+            if duplicate_eu_sockets and ("no1a" in hs or "tiktokcdn-eu" in hs):
                 expanded.append(hs)
         try:
             with ThreadPoolExecutor(max_workers=min(6, len(expanded))) as ex:
@@ -677,16 +709,22 @@ def _spawn_cdn_preconnect(uploader: "TikTokVodUploader", upload_host: str) -> No
                 fut_heads = [ex.submit(_ping_one, t) for t in tasks]
                 fut_st = None
                 if should_init_warm:
-                    # Chỉ bơm 2x1MB đúng 1 lần đầu cho host thắng cùng region; các lần sau để vòng 20s lo (không lặp 1MB).
+                    # Chỉ bơm 2x1MB đúng 1 lần đầu; trên DIRECT EU (no1a) giữ cả no1a19 & no1a16 nóng tránh cú lạnh 9.7-11.1s.
+                    init_hosts = [winner_host]
+                    if use_direct and pair and pair[0] == "no1a":
+                        for sib in (pair[2], pair[1]):
+                            if sib not in init_hosts:
+                                init_hosts.append(sib)
                     fut_st = ex.submit(
                         _prime_cdn_speedtest,
                         pool,
-                        [winner_host],
+                        init_hosts,
                         1024 * 1024,
                         rounds=2,
                         log_label=("DIRECT-INIT" if use_direct else "PROXY-INIT"),
                         log_slow_ms=0.0,
                         skip_if_busy=True,
+                        duplicate_eu_sockets=(not use_direct),
                     )
                 for f in fut_heads:
                     f.result()

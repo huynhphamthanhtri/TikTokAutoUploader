@@ -1219,7 +1219,10 @@ api_key_manager = ApiKeyManager()
 
 def get_api_key():
     api_key_manager.load_from_config(get_config())
-    return api_key_manager.get_active_key() or ""
+    key = api_key_manager.get_active_key() or ""
+    if not key:
+        _trigger_exhausted_pool_probe_if_needed()
+    return key
 
 
 def get_youtube_client(api_key=None):
@@ -1279,6 +1282,18 @@ def _persist_pool_state_if_dirty():
         log(f"[API] Lỗi lưu pool state: {e}")
 
 
+def _trigger_exhausted_pool_probe_if_needed():
+    """Tự kiểm tra nhẹ các key QUOTA_EXCEEDED trên thread nền khi cả pool cạn sạch (tối đa 1 lần / 10 phút)."""
+    if stop_event.is_set():
+        return False
+
+    def _on_probe_done(recovered, checked, total):
+        _persist_pool_state_if_dirty()
+        log(f"[API] Auto-probe hồi phục {recovered}/{checked} key QUOTA_EXCEEDED (tổng {total} key tạm ngưng).")
+
+    return api_key_manager.maybe_start_exhausted_pool_probe(on_complete=_on_probe_done)
+
+
 def execute_api_request(
     request_builder,
     action_desc="API request",
@@ -1302,6 +1317,9 @@ def execute_api_request(
             max_network_retries=max_network_retries,
             deadline_seconds=deadline_seconds,
         )
+    except (ValueError, RuntimeError):
+        _trigger_exhausted_pool_probe_if_needed()
+        raise
     finally:
         _persist_pool_state_if_dirty()
 
@@ -1339,12 +1357,21 @@ def check_and_save_api_key(api_key):
 
 def add_api_key_to_pool(api_key):
     api_key = str(api_key or "").strip()
+    if not api_key:
+        return False, "Vui lòng nhập API Key."
+    with api_key_manager._lock:
+        cfg = get_config()
+        api_key_manager.load_from_config(cfg)
+        if api_key in api_key_manager.get_keys():
+            return False, "API Key này đã có sẵn trong pool."
     ok, msg = api_key_manager.test_key(api_key)
     if ok:
         with api_key_manager._lock:
             cfg = get_config()
             api_key_manager.load_from_config(cfg)
-            api_key_manager.add_key(api_key)
+            added = api_key_manager.add_key(api_key)
+            if not added:
+                return False, "API Key này đã có sẵn trong pool."
             api_key_manager.save_to_config(cfg)
             _save_config(cfg)
         log(f"[API] Đã thêm key ...{api_key[-4:]} vào pool.")
@@ -1475,22 +1502,84 @@ def get_api_keys_pool_status():
         return api_key_manager.get_all_status()
 
 
-def test_api_key_in_pool(api_key):
+def remove_api_keys_bulk_from_pool(keys_to_remove):
+    """Xóa hàng loạt các API Key khỏi pool trong 1 lần lock + 1 lần lưu config."""
+    targets = [str(k or "").strip() for k in (keys_to_remove or []) if str(k or "").strip()]
+    if not targets:
+        return 0
+    removed_count = 0
     with api_key_manager._lock:
-        get_api_keys_pool_status()
-        result = api_key_manager.test_key(api_key)
+        cfg = get_config()
+        api_key_manager.load_from_config(cfg)
+        for k in targets:
+            if api_key_manager.remove_key(k):
+                removed_count += 1
+        if removed_count > 0:
+            api_key_manager.save_to_config(cfg)
+            _save_config(cfg)
+            log(f"[API] Đã xóa hàng loạt {removed_count} key khỏi pool.")
+    return removed_count
+
+
+def get_api_pool_summary(items=None):
+    """Tóm tắt số lượng key theo trạng thái để hiển thị KPI / badge nhanh."""
+    if items is None:
+        items = get_api_keys_pool_status()
+    counts = {
+        "total": len(items),
+        "active": 0,
+        "quota_exceeded": 0,
+        "rate_limited": 0,
+        "invalid": 0,
+        "disabled": 0,
+        "other": 0,
+        "next_reset_at": 0.0,
+    }
+    resets = []
+    for item in items:
+        st = str(item.get("status") or "")
+        if st == "ACTIVE":
+            counts["active"] += 1
+        elif st == "QUOTA_EXCEEDED":
+            counts["quota_exceeded"] += 1
+            rt = float(item.get("quota_resets_at") or 0.0)
+            if rt > 0:
+                resets.append(rt)
+        elif st == "RATE_LIMITED":
+            counts["rate_limited"] += 1
+            rt = float(item.get("retry_after") or 0.0)
+            if rt > 0:
+                resets.append(rt)
+        elif st == "INVALID":
+            counts["invalid"] += 1
+        elif st == "DISABLED":
+            counts["disabled"] += 1
+        else:
+            counts["other"] += 1
+    if resets:
+        counts["next_reset_at"] = min(resets)
+    return counts
+
+
+def test_api_key_in_pool(api_key):
+    api_key = str(api_key or "").strip()
+    get_api_keys_pool_status()
+    result = api_key_manager.test_key(api_key)
+    with api_key_manager._lock:
         cfg = get_config()
         api_key_manager.save_to_config(cfg)
         _save_config(cfg)
-        return result
+    return result
 
 
-def test_all_api_keys_in_pool(progress_cb=None):
+def test_all_api_keys_in_pool(progress_cb=None, cancel_event=None, max_workers=4):
     """
-    Kiểm tra toàn bộ các API Key trong pool và cập nhật trạng thái vào config.
+    Kiểm tra toàn bộ các API Key trong pool (song song nhẹ, hỗ trợ hủy, không giữ lock qua mạng).
     progress_cb(current, total, key, status, message)
     Trả về dict thống kê tổng thể trạng thái của pool.
     """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     with api_key_manager._lock:
         cfg = get_config()
         api_key_manager.load_from_config(cfg)
@@ -1504,54 +1593,103 @@ def test_all_api_keys_in_pool(progress_cb=None):
             "quota_exceeded": 0,
             "rate_limited": 0,
             "invalid": 0,
+            "disabled": 0,
+            "network_error": 0,
             "error": 0,
+            "cancelled": False,
             "results": [],
         }
 
     results = []
-    active_count = 0
-    quota_count = 0
-    rate_count = 0
-    invalid_count = 0
-    error_count = 0
+    counts = {
+        "active": 0,
+        "quota_exceeded": 0,
+        "rate_limited": 0,
+        "invalid": 0,
+        "disabled": 0,
+        "network_error": 0,
+        "error": 0,
+    }
+    cancelled = False
 
-    for idx, key in enumerate(keys, 1):
+    def _probe_one(key):
+        if cancel_event is not None and cancel_event.is_set():
+            return key, False, "CANCELLED", "Đã hủy"
         ok, msg = api_key_manager.test_key(key)
         if ok:
-            status = "ACTIVE"
+            return key, True, "ACTIVE", msg
+        msg_low = str(msg or "").lower()
+        with api_key_manager._lock:
+            info = api_key_manager._keys_map.get(key)
+            cur_status = info.status if info else ""
+        if "lỗi mạng" in msg_low or "máy chủ google" in msg_low or "timeout" in msg_low:
+            status = "NETWORK_ERROR"
+        elif cur_status and cur_status != "ACTIVE":
+            status = cur_status
         else:
-            with api_key_manager._lock:
-                info = api_key_manager._keys_map.get(key)
-                status = info.status if (info and info.status != "ACTIVE") else "INVALID"
-        if status == "ACTIVE":
-            active_count += 1
-        elif status == "QUOTA_EXCEEDED":
-            quota_count += 1
-        elif status == "RATE_LIMITED":
-            rate_count += 1
-        elif status == "INVALID":
-            invalid_count += 1
-        else:
-            error_count += 1
+            status = "INVALID"
+        return key, False, status, msg
 
-        results.append({"key": key, "ok": ok, "status": status, "message": msg})
-        if progress_cb:
-            progress_cb(idx, total, key, status, msg)
+    workers = max(1, min(int(max_workers or 4), total))
+    done_idx = 0
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_probe_one, k) for k in keys]
+        for fut in as_completed(futs):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                for pending in futs:
+                    pending.cancel()
+                break
+            key, ok, status, msg = fut.result()
+            if status == "CANCELLED":
+                cancelled = True
+                continue
+            done_idx += 1
+            if status == "ACTIVE":
+                counts["active"] += 1
+            elif status == "QUOTA_EXCEEDED":
+                counts["quota_exceeded"] += 1
+            elif status == "RATE_LIMITED":
+                counts["rate_limited"] += 1
+            elif status == "INVALID":
+                counts["invalid"] += 1
+            elif status == "DISABLED":
+                counts["disabled"] += 1
+                counts["error"] += 1
+            elif status == "NETWORK_ERROR":
+                counts["network_error"] += 1
+                counts["error"] += 1
+            else:
+                counts["error"] += 1
+            results.append({"key": key, "ok": ok, "status": status, "message": msg})
+            if progress_cb:
+                progress_cb(done_idx, total, key, status, msg)
 
     with api_key_manager._lock:
         cfg = get_config()
         api_key_manager.save_to_config(cfg)
         _save_config(cfg)
+        if not cancelled:
+            api_key_manager._last_auto_probe_at = time.time()
 
-    log(f"[API] Đã kiểm tra tổng thể {total} key: {active_count} active, {quota_count} quota exceeded, {invalid_count} invalid, {rate_count} rate limited.")
+    log(
+        f"[API] Đã kiểm tra {'(đã hủy giữa chừng) ' if cancelled else ''}{done_idx}/{total} key: "
+        f"{counts['active']} active, {counts['quota_exceeded']} quota exceeded, "
+        f"{counts['rate_limited']} rate limited, {counts['invalid']} invalid, "
+        f"{counts['disabled']} disabled, {counts['network_error']} network error."
+    )
 
     return {
         "total": total,
-        "active": active_count,
-        "quota_exceeded": quota_count,
-        "rate_limited": rate_count,
-        "invalid": invalid_count,
-        "error": error_count,
+        "checked": done_idx,
+        "active": counts["active"],
+        "quota_exceeded": counts["quota_exceeded"],
+        "rate_limited": counts["rate_limited"],
+        "invalid": counts["invalid"],
+        "disabled": counts["disabled"],
+        "network_error": counts["network_error"],
+        "error": counts["error"],
+        "cancelled": cancelled,
         "results": results,
     }
 
@@ -2519,6 +2657,7 @@ def _hot_prewarm_worker(run_gen):
                                         log_label="BG-PROXY",
                                         log_slow_ms=1500.0,
                                         skip_if_busy=True,
+                                        duplicate_eu_sockets=False,
                                     )
                                 if _is_bypass_proxy_upload_enabled() and not (callable(_upload_busy_fn) and _upload_busy_fn()):
                                     direct_pool = _vod_mod._get_direct_http_pool()
@@ -2536,6 +2675,7 @@ def _hot_prewarm_worker(run_gen):
                                                 log_label="BG-DIRECT",
                                                 log_slow_ms=1500.0,
                                                 skip_if_busy=True,
+                                                duplicate_eu_sockets=False,
                                             )
                                 # Giữ nóng TLS + edge backend API Step 5 (_PROXY_SESSION_POOL -> /api/v1/...) mỗi 20s
                                 with _vod_mod._SESSION_POOL_LOCK:

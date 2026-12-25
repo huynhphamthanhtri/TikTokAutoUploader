@@ -819,7 +819,7 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
             card_cfg,
 
-            text="YouTube Data API v3 Key:",
+            text="Thêm nhanh 1 API Key vào Pool:",
 
             font=UIThemeTokens.FONT_SUBTITLE,
 
@@ -831,7 +831,7 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
         api_row = ctk.CTkFrame(card_cfg, fg_color="transparent")
 
-        api_row.pack(fill="x", padx=10, pady=(0, 6))
+        api_row.pack(fill="x", padx=10, pady=(0, 4))
 
 
 
@@ -892,6 +892,16 @@ class YouTubeMonitorView(ctk.CTkFrame):
             command=self._open_keys_dialog,
 
         ).pack(side="right")
+
+        self.api_pool_badge_var = ctk.StringVar(value="API Pool: —")
+        self.api_pool_badge_lbl = ctk.CTkLabel(
+            card_cfg,
+            textvariable=self.api_pool_badge_var,
+            font=("Arial", 11, "bold"),
+            text_color=UIThemeTokens.TEXT_MUTED,
+            anchor="w",
+        )
+        self.api_pool_badge_lbl.pack(fill="x", padx=10, pady=(0, 6))
 
 
 
@@ -1930,11 +1940,40 @@ class YouTubeMonitorView(ctk.CTkFrame):
 
             cookie_state = "Chưa cấu hình"
 
-        self.api_status_var.set(
-
-            ("API: OK" if status.get("api_key_set") else "API: Chưa nhập") + f" | Cookie: {cookie_state}"
-
-        )
+        pool_items = None
+        pool_getter = self.handlers.get("get_api_keys_pool")
+        if callable(pool_getter):
+            try:
+                pool_items = pool_getter() or []
+            except Exception:
+                pool_items = None
+        if isinstance(pool_items, list):
+            total_k = len(pool_items)
+            active_k = sum(1 for it in pool_items if it.get("status") == "ACTIVE")
+            quota_k = sum(1 for it in pool_items if it.get("status") == "QUOTA_EXCEEDED")
+            if total_k == 0:
+                pool_txt = "API: Chưa có key"
+                badge_col = "#b91c1c"
+            elif active_k > 0:
+                pool_txt = f"API: {active_k}/{total_k} sống"
+                badge_col = "#15803d"
+            elif quota_k > 0:
+                pool_txt = f"API: 0/{total_k} sống ({quota_k} hết quota)"
+                badge_col = "#c2410c"
+            else:
+                pool_txt = f"API: 0/{total_k} sống"
+                badge_col = "#b91c1c"
+            self.api_status_var.set(f"{pool_txt} | Cookie: {cookie_state}")
+            if hasattr(self, "api_pool_badge_var"):
+                self.api_pool_badge_var.set(f"● {pool_txt}")
+                self.api_pool_badge_lbl.configure(text_color=badge_col)
+        else:
+            self.api_status_var.set(
+                ("API: OK" if status.get("api_key_set") else "API: Chưa nhập") + f" | Cookie: {cookie_state}"
+            )
+            if hasattr(self, "api_pool_badge_var"):
+                self.api_pool_badge_var.set("API Pool: OK" if status.get("api_key_set") else "API Pool: Chưa nhập")
+                self.api_pool_badge_lbl.configure(text_color="#15803d" if status.get("api_key_set") else "#b91c1c")
 
 
 

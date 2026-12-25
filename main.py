@@ -9216,6 +9216,7 @@ def _warm_cdn_pools_for_mode(vod_mod, enabled: bool) -> None:
                 rounds=2,
                 log_label="DIRECT",
                 skip_if_busy=True,
+                duplicate_eu_sockets=False,
             )
         return
 

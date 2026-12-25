@@ -257,12 +257,16 @@ def run_direct_upload(
                     playlist_id=playlist_id,
                 )
 
+        from tiktok_vod_uploader import upload_busy_guard as _upload_busy_guard
+        _busy_guard = _upload_busy_guard()
+        _busy_guard.__enter__()
         t_vod0 = time.perf_counter()
         try:
             vod_res = vod_uploader.upload_video(video_path)
         except Exception:
             if presign_executor is not None:
                 presign_executor.shutdown(wait=False)
+            _busy_guard.__exit__(None, None, None)
             raise
         vod_wall_ms = round((time.perf_counter() - t_vod0) * 1000.0, 1)
 
@@ -270,6 +274,7 @@ def run_direct_upload(
         if stop_before_post:
             if presign_executor is not None:
                 presign_executor.shutdown(wait=False)
+            _busy_guard.__exit__(None, None, None)
             _log_status("Pre-Post dry-run hoàn tất: Video đã sẵn sàng trên VOD, KHÔNG bấm Post.")
             return UploadResult(
                 outcome="prepared",
@@ -294,44 +299,47 @@ def run_direct_upload(
         t_s50 = time.perf_counter()
         pub_res = None
         presign_hit = False
-        if presign_futures:
-            try:
-                matched_fut = presign_futures.get(vod_res.vid)
-                if matched_fut is not None:
-                    signed_req = matched_fut.result(timeout=5.0)
-                    actual_dur_ms = max(1000, int(float(final_meta.get("Duration") or 15.0) * 1000))
-                    if (
-                        signed_req.get("vid") == vod_res.vid
-                        and abs(actual_dur_ms - int(signed_req.get("duration_ms") or 0)) < 1500
-                    ):
-                        presign_hit = True
-                        pub_res = publish_client.execute_signed_post_request(signed_req)
-            except (TikTokAccountBlockedError, TikTokLoginRequiredError, TikTokPublishError):
-                raise
-            except Exception as presign_err:
-                logger.debug(f"Pre-sign Bước 5 fallback sang ký lại: {presign_err}")
-                presign_hit = False
-                pub_res = None
-            finally:
-                if presign_executor is not None:
-                    presign_executor.shutdown(wait=False)
+        try:
+            if presign_futures:
+                try:
+                    matched_fut = presign_futures.get(vod_res.vid)
+                    if matched_fut is not None:
+                        signed_req = matched_fut.result(timeout=5.0)
+                        actual_dur_ms = max(1000, int(float(final_meta.get("Duration") or 15.0) * 1000))
+                        if (
+                            signed_req.get("vid") == vod_res.vid
+                            and abs(actual_dur_ms - int(signed_req.get("duration_ms") or 0)) < 1500
+                        ):
+                            presign_hit = True
+                            pub_res = publish_client.execute_signed_post_request(signed_req)
+                except (TikTokAccountBlockedError, TikTokLoginRequiredError, TikTokPublishError):
+                    raise
+                except Exception as presign_err:
+                    logger.debug(f"Pre-sign Bước 5 fallback sang ký lại: {presign_err}")
+                    presign_hit = False
+                    pub_res = None
+                finally:
+                    if presign_executor is not None:
+                        presign_executor.shutdown(wait=False)
 
-        if pub_res is None:
-            pub_res = publish_client.publish_video(
-                vid=vod_res.vid,
-                video_meta=final_meta,
-                caption=caption,
-                visibility_type=visibility_type,
-                allow_comment=allow_comment,
-                allow_duet=allow_duet,
-                allow_stitch=allow_stitch,
-                allow_content_reuse=allow_content_reuse,
-                poster_delay_ms=poster_delay_ms,
-                playlist_id=playlist_id,
-                schedule_time=schedule_time,
-                server_time_ref=server_time_ref,
-                server_time_mono=server_time_mono,
-            )
+            if pub_res is None:
+                pub_res = publish_client.publish_video(
+                    vid=vod_res.vid,
+                    video_meta=final_meta,
+                    caption=caption,
+                    visibility_type=visibility_type,
+                    allow_comment=allow_comment,
+                    allow_duet=allow_duet,
+                    allow_stitch=allow_stitch,
+                    allow_content_reuse=allow_content_reuse,
+                    poster_delay_ms=poster_delay_ms,
+                    playlist_id=playlist_id,
+                    schedule_time=schedule_time,
+                    server_time_ref=server_time_ref,
+                    server_time_mono=server_time_mono,
+                )
+        finally:
+            _busy_guard.__exit__(None, None, None)
         step5_ms = round((time.perf_counter() - t_s50) * 1000.0, 1)
         xray_timings = dict(getattr(vod_res, "timings_ms", None) or {})
         xray_timings.update({

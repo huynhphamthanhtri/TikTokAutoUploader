@@ -12,9 +12,15 @@ import re
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except Exception:  # pragma: no cover
+    ZoneInfo = None  # type: ignore
+    ZoneInfoNotFoundError = Exception  # type: ignore
 
 build = None
 HttpError = None
@@ -63,18 +69,23 @@ def _classify_google_api_error(
         any(r in ("keyInvalid", "API_KEY_INVALID") for r in all_reasons)
         or any("api key not valid" in m.lower() or "key not valid" in m.lower() for m in all_messages)
     )
-    info.last_error_message = f"[{status_code} {primary_reason}] {sanitized_msg}"[:200]
+    err_summary = f"[{status_code} {primary_reason}] {sanitized_msg}"[:200]
 
     # 1. Hết Quota ngày
     if status_code == 403 and any(r in ("quotaExceeded", "dailyLimitExceeded") for r in all_reasons):
+        reset_ts = _next_midnight_pacific(now)
+        reset_local = datetime.fromtimestamp(reset_ts).strftime("%H:%M %d/%m")
+        info.last_error_message = err_summary
         info.status = "QUOTA_EXCEEDED"
-        info.quota_resets_at = _next_midnight_utc()
+        info.quota_exceeded_at = now
+        info.quota_resets_at = reset_ts
         info.retry_after = 0.0
-        logger.warning(f"[ApiKeyManager] Key ...{key[-6:]} hết quota ngày, tạm ngưng đến 00:00 UTC")
+        logger.warning(f"[ApiKeyManager] Key ...{key[-6:]} hết quota ngày, tạm ngưng đến 00:00 PT ({reset_local} giờ máy)")
         return "QUOTA_EXCEEDED"
 
     # 2. Rate Limit ngắn hạn
     if (status_code in (403, 429) and any(r in ("rateLimitExceeded", "userRateLimitExceeded") for r in all_reasons)) or status_code == 429:
+        info.last_error_message = err_summary
         info.status = "RATE_LIMITED"
         info.retry_after = now + 60.0  # cooldown 1 phút
         logger.warning(f"[ApiKeyManager] Key ...{key[-6:]} bị rate-limit, cooldown 60s")
@@ -82,8 +93,10 @@ def _classify_google_api_error(
 
     # 3. Key không hợp lệ (400 badRequest với API key not valid, 400 keyInvalid, hoặc 401)
     if (status_code == 400 and is_invalid_key) or status_code == 401:
+        info.last_error_message = err_summary
         info.status = "INVALID"
         info.quota_resets_at = 0.0
+        info.quota_exceeded_at = 0.0
         info.retry_after = 0.0
         logger.error(f"[ApiKeyManager] Key ...{key[-6:]} không hợp lệ hoặc đã bị vô hiệu hóa bởi Google ({status_code} {primary_reason})")
         return "INVALID"
@@ -93,22 +106,26 @@ def _classify_google_api_error(
         any(r in ("accessNotConfigured", "forbidden") for r in all_reasons)
         or any("permission denied on the service" in str(m).lower() for m in all_messages)
     ):
+        info.last_error_message = err_summary
         info.status = "DISABLED"
         info.quota_resets_at = 0.0
+        info.quota_exceeded_at = 0.0
         info.retry_after = 0.0
         logger.error(f"[ApiKeyManager] Project của key ...{key[-6:]} chưa bật hoặc bị từ chối YouTube Data API v3 ({primary_reason})")
         return "DISABLED"
 
     # 5. Server error từ Google (500, 502, 503, 504)
     if 500 <= status_code < 600:
+        info.last_error_message = err_summary
         logger.warning(f"[ApiKeyManager] Google 5xx ({status_code}) trên key ...{key[-6:]}, giữ key để retry")
         return "SERVER_ERROR"
 
-    # 6. Các lỗi client khác (400 tham số caller, 404 không tìm thấy)
+    # 6. Các lỗi client khác (400 tham số caller, 404 playlistNotFound...) — KHÔNG ghi lên cột lỗi của API Key
     if 400 <= status_code < 500:
         logger.warning(f"[ApiKeyManager] Lỗi client ({status_code} {primary_reason}) trên key ...{key[-6:]}: {sanitized_msg}")
         return "BAD_REQUEST"
 
+    info.last_error_message = err_summary
     return "NETWORK_ERROR"
 
 
@@ -168,8 +185,72 @@ def _parse_google_http_error(exc: Any) -> Tuple[int, str, List[str], List[str]]:
     return status_code, primary_reason, all_reasons, all_messages
 
 
+def _us_pacific_dst_bounds_utc(year: int) -> Tuple[datetime, datetime]:
+    """Trả về (dst_start_utc, dst_end_utc) theo luật DST Mỹ (2nd Sun Mar 02:00 PST, 1st Sun Nov 02:00 PDT)."""
+    march_1 = datetime(year, 3, 1, tzinfo=timezone.utc)
+    second_sun_mar = 1 + ((6 - march_1.weekday()) % 7) + 7
+    dst_start = datetime(year, 3, second_sun_mar, 10, 0, 0, tzinfo=timezone.utc)
+
+    nov_1 = datetime(year, 11, 1, tzinfo=timezone.utc)
+    first_sun_nov = 1 + ((6 - nov_1.weekday()) % 7)
+    dst_end = datetime(year, 11, first_sun_nov, 9, 0, 0, tzinfo=timezone.utc)
+    return dst_start, dst_end
+
+
+def _pacific_offset_hours(dt_utc: datetime) -> int:
+    dst_start, dst_end = _us_pacific_dst_bounds_utc(dt_utc.year)
+    return -7 if (dst_start <= dt_utc < dst_end) else -8
+
+
+def _pacific_midnight_utc_ts_fallback(local_date) -> float:
+    probe_utc = datetime(local_date.year, local_date.month, local_date.day, 8, 0, 0, tzinfo=timezone.utc)
+    offset_hours = _pacific_offset_hours(probe_utc)
+    midnight_utc = datetime(local_date.year, local_date.month, local_date.day, 0, 0, 0, tzinfo=timezone.utc) - timedelta(hours=offset_hours)
+    return midnight_utc.timestamp()
+
+
+def _pacific_tz():
+    if ZoneInfo is None:
+        return None
+    try:
+        return ZoneInfo("America/Los_Angeles")
+    except Exception:
+        return None
+
+
+def _pacific_midnight_bounds(now_ts: Optional[float] = None) -> Tuple[float, float]:
+    """Trả về (prev_midnight_pt, next_midnight_pt) theo timestamp UTC cho múi giờ America/Los_Angeles."""
+    ts = time.time() if now_ts is None else float(now_ts)
+    dt_utc = datetime.fromtimestamp(ts, tz=timezone.utc)
+    tz = _pacific_tz()
+    if tz is not None:
+        pt_now = dt_utc.astimezone(tz)
+        today = pt_now.date()
+        tomorrow = today + timedelta(days=1)
+        prev_ts = datetime(today.year, today.month, today.day, 0, 0, 0, tzinfo=tz).timestamp()
+        next_ts = datetime(tomorrow.year, tomorrow.month, tomorrow.day, 0, 0, 0, tzinfo=tz).timestamp()
+        return prev_ts, next_ts
+
+    # Fallback thuần Python (không cần tzdata)
+    offset_hours = _pacific_offset_hours(dt_utc)
+    pt_date = (dt_utc + timedelta(hours=offset_hours)).date()
+    return (
+        _pacific_midnight_utc_ts_fallback(pt_date),
+        _pacific_midnight_utc_ts_fallback(pt_date + timedelta(days=1)),
+    )
+
+
+def _prev_midnight_pacific(now_ts: Optional[float] = None) -> float:
+    return _pacific_midnight_bounds(now_ts)[0]
+
+
+def _next_midnight_pacific(now_ts: Optional[float] = None) -> float:
+    """Trả về timestamp của 00:00 Pacific Time (PT) tiếp theo — đúng giờ Google reset quota YouTube Data API v3."""
+    return _pacific_midnight_bounds(now_ts)[1]
+
+
 def _next_midnight_utc() -> float:
-    """Trả về timestamp của 00:00 UTC ngày tiếp theo (thời điểm Google reset quota)."""
+    """Giữ lại để tương thích ngược; logic reset quota hiện dùng _next_midnight_pacific()."""
     now = datetime.now(timezone.utc)
     tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     return tomorrow.timestamp()
@@ -182,24 +263,45 @@ class ApiKeyInfo:
     last_used_at: float = 0.0
     retry_after: float = 0.0
     quota_resets_at: float = 0.0
+    quota_exceeded_at: float = 0.0
     consecutive_errors: int = 0
     last_error_message: str = ""
 
+    def _recover_quota_to_active(self) -> bool:
+        self.status = "ACTIVE"
+        self.quota_resets_at = 0.0
+        self.quota_exceeded_at = 0.0
+        self.consecutive_errors = 0
+        self.last_error_message = ""
+        return True
+
     def is_usable(self, now: Optional[float] = None) -> bool:
-        if now is None:
-            now = time.time()
+        now_ts = time.time() if now is None else float(now)
         if self.status == "ACTIVE":
             return True
         if self.status == "QUOTA_EXCEEDED":
-            if self.quota_resets_at and now >= self.quota_resets_at:
-                self.status = "ACTIVE"
-                self.quota_resets_at = 0.0
-                self.consecutive_errors = 0
-                self.last_error_message = ""
-                return True
+            # 1. Đã tới hoặc vượt qua quota_resets_at đã lưu
+            if self.quota_resets_at and now_ts >= self.quota_resets_at:
+                return self._recover_quota_to_active()
+
+            prev_pt, next_pt = _pacific_midnight_bounds(now_ts)
+            # 2. Record mới có quota_exceeded_at nằm trước mốc 00:00 PT gần nhất -> Google đã reset
+            if self.quota_exceeded_at > 0 and self.quota_exceeded_at < prev_pt:
+                return self._recover_quota_to_active()
+
+            # 3. Record cũ v1.5.32 lưu theo mốc 00:00 UTC (chưa có quota_exceeded_at)
+            if (
+                self.quota_exceeded_at == 0.0
+                and self.quota_resets_at > 0.0
+                and int(round(self.quota_resets_at)) % 86400 == 0
+            ):
+                if 0.0 < self.last_used_at < prev_pt and self.quota_resets_at <= prev_pt + 86400.0:
+                    return self._recover_quota_to_active()
+                if self.last_used_at >= prev_pt and self.quota_resets_at != next_pt:
+                    self.quota_resets_at = next_pt
             return False
         if self.status == "RATE_LIMITED":
-            if self.retry_after and now >= self.retry_after:
+            if self.retry_after and now_ts >= self.retry_after:
                 self.status = "ACTIVE"
                 self.retry_after = 0.0
                 self.consecutive_errors = 0
@@ -218,6 +320,7 @@ class ApiKeyInfo:
             last_used_at=float(data.get("last_used_at") or 0.0),
             retry_after=float(data.get("retry_after") or 0.0),
             quota_resets_at=float(data.get("quota_resets_at") or 0.0),
+            quota_exceeded_at=float(data.get("quota_exceeded_at") or 0.0),
             consecutive_errors=int(data.get("consecutive_errors") or 0),
             last_error_message=str(data.get("last_error_message") or ""),
         )
@@ -226,12 +329,20 @@ class ApiKeyInfo:
 class ApiKeyManager:
     """Quản lý thread-safe pool các API Key của YouTube."""
 
+    AUTO_PROBE_COOLDOWN_SEC: float = 600.0
+    AUTO_PROBE_CANARY_COUNT: int = 3
+    VERIFIED_ACTIVE_GUARD_SEC: float = 30.0
+
     def __init__(self, keys: Optional[List[str]] = None) -> None:
         self._lock = threading.RLock()
         self._keys_map: Dict[str, ApiKeyInfo] = {}
         self._rr_index: int = 0
         self._client_cache: Dict[str, Any] = {}
         self._thread_local = threading.local()
+        self._verified_active_at: Dict[str, float] = {}
+        self._last_auto_probe_at: float = 0.0
+        self._auto_probe_running: bool = False
+        self._auto_probe_thread: Optional[threading.Thread] = None
         if keys:
             for k in keys:
                 self.add_key(k)
@@ -263,6 +374,7 @@ class ApiKeyManager:
         key = str(key or "").strip()
         with self._lock:
             self._client_cache.pop(key, None)
+            self._verified_active_at.pop(key, None)
             self.invalidate_thread_client(key)
             if key in self._keys_map:
                 del self._keys_map[key]
@@ -278,7 +390,10 @@ class ApiKeyManager:
             now = time.time()
             res = []
             for info in self._keys_map.values():
-                info.is_usable(now)
+                prev_status = info.status
+                usable = info.is_usable(now)
+                if prev_status != "ACTIVE" and usable and info.status == "ACTIVE":
+                    self._verified_active_at[info.key] = now
                 res.append(info.to_dict())
             return res
 
@@ -294,7 +409,10 @@ class ApiKeyManager:
             for step in range(n):
                 idx = (self._rr_index + step) % n
                 candidate = keys_list[idx]
+                prev_status = candidate.status
                 if candidate.is_usable(now):
+                    if prev_status != "ACTIVE" and candidate.status == "ACTIVE":
+                        self._verified_active_at[candidate.key] = now
                     self._rr_index = (idx + 1) % n
                     candidate.last_used_at = now
                     return candidate.key
@@ -337,10 +455,9 @@ class ApiKeyManager:
             info = self._keys_map.get(key)
             if not info:
                 return "Key không tồn tại trong pool"
-            info.consecutive_errors += 1
             primary_reason, all_reasons, all_messages = _parse_google_error_json(str(response_text or ""))
             sanitized_msg = _redact_key(str(response_text or "")[:200], key)
-            return _classify_google_api_error(
+            err_type = _classify_google_api_error(
                 info=info,
                 key=key,
                 status_code=int(status_code or 0),
@@ -349,6 +466,9 @@ class ApiKeyManager:
                 all_messages=all_messages,
                 sanitized_msg=sanitized_msg,
             )
+            if err_type != "BAD_REQUEST":
+                info.consecutive_errors += 1
+            return err_type
 
     def handle_api_error(self, key: str, exc: Exception) -> str:
         """Phân tích lỗi từ Google API và cập nhật trạng thái của key."""
@@ -358,12 +478,10 @@ class ApiKeyManager:
             if not info:
                 return "Key không tồn tại trong pool"
 
-            info.consecutive_errors += 1
-
             if _is_google_http_error(exc):
                 status_code, primary_reason, all_reasons, all_messages = _parse_google_http_error(exc)
                 sanitized_msg = _redact_key(str(exc), key)
-                return _classify_google_api_error(
+                err_type = _classify_google_api_error(
                     info=info,
                     key=key,
                     status_code=status_code,
@@ -372,8 +490,12 @@ class ApiKeyManager:
                     all_messages=all_messages,
                     sanitized_msg=sanitized_msg,
                 )
+                if err_type != "BAD_REQUEST":
+                    info.consecutive_errors += 1
+                return err_type
 
             # Lỗi mạng / timeout / connection reset (socket exception thực tế)
+            info.consecutive_errors += 1
             self.invalidate_thread_client(key)
             info.last_error_message = _redact_key(str(exc), key)[:200]
             logger.warning(f"[ApiKeyManager] Lỗi mạng/socket trên key ...{key[-6:]}: {_redact_key(str(exc), key)}")
@@ -502,7 +624,7 @@ class ApiKeyManager:
         raise RuntimeError(f"Toàn bộ API key trong pool đều không thể hoàn thành {action_desc}")
 
     def test_key(self, api_key: str) -> Tuple[bool, str]:
-        """Kiểm tra tính hợp lệ của một key độc lập."""
+        """Kiểm tra tính hợp lệ của một key độc lập (không giữ _lock khi gọi mạng)."""
         key = str(api_key or "").strip()
         if not key:
             return False, "Key rỗng"
@@ -510,31 +632,59 @@ class ApiKeyManager:
             yt = _get_google_build()("youtube", "v3", developerKey=key, cache_discovery=False)
             yt.channels().list(part="id", id="UC_x5XG1OV2P6uZZ5FSM9Ttw").execute()
             with self._lock:
-                if key in self._keys_map:
-                    self._keys_map[key].status = "ACTIVE"
-                    self._keys_map[key].last_error_message = ""
-                    self._keys_map[key].consecutive_errors = 0
+                info = self._keys_map.get(key)
+                if info is not None:
+                    info.status = "ACTIVE"
+                    info.last_error_message = ""
+                    info.consecutive_errors = 0
+                    info.retry_after = 0.0
+                    info.quota_resets_at = 0.0
+                    info.quota_exceeded_at = 0.0
+                    self._verified_active_at[key] = time.time()
             return True, "API Key hợp lệ và hoạt động tốt."
         except Exception as e:
             if not _is_google_http_error(e):
-                return False, f"Lỗi kiểm tra key: {e}"
-            status_code, primary_reason, all_reasons, all_messages = _parse_google_http_error(e)
-            if status_code == 403 and any(r in ("quotaExceeded", "dailyLimitExceeded") for r in all_reasons):
+                safe_msg = _redact_key(str(e), key)[:180]
                 with self._lock:
-                    if key in self._keys_map:
-                        self._keys_map[key].status = "QUOTA_EXCEEDED"
-                        self._keys_map[key].quota_resets_at = _next_midnight_utc()
-                        self._keys_map[key].retry_after = 0.0
+                    info = self._keys_map.get(key)
+                    if info is not None:
+                        # Không ghi đè key đang ACTIVE thành INVALID khi lỗi mạng tạm thời
+                        info.last_error_message = f"[NETWORK] {safe_msg}"[:200]
+                return False, f"Lỗi mạng tạm thời khi kiểm tra key: {safe_msg}"
+            status_code, primary_reason, all_reasons, all_messages = _parse_google_http_error(e)
+            sanitized = _redact_key(str(e), key)
+            err_summary = f"[{status_code} {primary_reason}] {sanitized}"[:200]
+            if status_code == 403 and any(r in ("quotaExceeded", "dailyLimitExceeded") for r in all_reasons):
+                now = time.time()
+                with self._lock:
+                    info = self._keys_map.get(key)
+                    if info is not None:
+                        info.status = "QUOTA_EXCEEDED"
+                        info.quota_exceeded_at = now
+                        info.quota_resets_at = _next_midnight_pacific(now)
+                        info.retry_after = 0.0
+                        info.last_error_message = err_summary
                 return False, "API Key hợp lệ nhưng đã hết quota ngày."
+            if (status_code in (403, 429) and any(r in ("rateLimitExceeded", "userRateLimitExceeded") for r in all_reasons)) or status_code == 429:
+                with self._lock:
+                    info = self._keys_map.get(key)
+                    if info is not None:
+                        info.status = "RATE_LIMITED"
+                        info.retry_after = time.time() + 60.0
+                        info.last_error_message = err_summary
+                return False, "API Key tạm bị giới hạn tốc độ (429), cooldown 60 giây."
             if status_code == 403 and (
                 any(r in ("accessNotConfigured", "forbidden") for r in all_reasons)
                 or any("permission denied on the service" in str(m).lower() for m in all_messages)
             ):
                 with self._lock:
-                    if key in self._keys_map:
-                        self._keys_map[key].status = "DISABLED"
-                        self._keys_map[key].quota_resets_at = 0.0
-                        self._keys_map[key].retry_after = 0.0
+                    info = self._keys_map.get(key)
+                    if info is not None:
+                        info.status = "DISABLED"
+                        info.quota_resets_at = 0.0
+                        info.quota_exceeded_at = 0.0
+                        info.retry_after = 0.0
+                        info.last_error_message = err_summary
                 return False, "Chưa bật hoặc bị từ chối quyền YouTube Data API v3 trên Google Cloud Console."
             is_invalid = (
                 status_code == 401
@@ -543,14 +693,25 @@ class ApiKeyManager:
             )
             if (status_code in (400, 401)) and is_invalid:
                 with self._lock:
-                    if key in self._keys_map:
-                        self._keys_map[key].status = "INVALID"
-                        self._keys_map[key].quota_resets_at = 0.0
-                        self._keys_map[key].retry_after = 0.0
+                    info = self._keys_map.get(key)
+                    if info is not None:
+                        info.status = "INVALID"
+                        info.quota_resets_at = 0.0
+                        info.quota_exceeded_at = 0.0
+                        info.retry_after = 0.0
+                        info.last_error_message = err_summary
                 return False, "API Key không hợp lệ hoặc đã bị vô hiệu hóa bởi Google."
+            if 500 <= status_code < 600:
+                with self._lock:
+                    info = self._keys_map.get(key)
+                    if info is not None:
+                        info.last_error_message = err_summary
+                return False, f"Lỗi máy chủ Google ({status_code} {primary_reason}), giữ nguyên trạng thái key."
+            with self._lock:
+                info = self._keys_map.get(key)
+                if info is not None:
+                    info.last_error_message = err_summary
             return False, f"Lỗi Google API: {primary_reason} ({status_code})"
-        except Exception as e:
-            return False, f"Không kiểm tra được: {_redact_key(str(e), key)}"
 
     def load_from_config(self, cfg: Dict[str, Any]) -> None:
         """Nạp danh sách keys từ config với cơ chế Non-Destructive Merge (bảo tồn trạng thái runtime)."""
@@ -595,17 +756,124 @@ class ApiKeyManager:
                 else:
                     curr = self._keys_map[k]
                     # Nếu key trong bộ nhớ đang ACTIVE nhưng file config đã lưu trạng thái lỗi hợp lệ
+                    # (bỏ qua nếu key vừa được xác thực/hồi phục trong RAM gần đây để tránh race ghi đè ngược)
                     if curr.status == "ACTIVE" and k in meta_dict:
+                        now = time.time()
+                        verified_at = self._verified_active_at.get(k, 0.0)
+                        if verified_at > 0.0 and 0.0 <= (now - verified_at) < self.VERIFIED_ACTIVE_GUARD_SEC:
+                            continue
                         meta_info = ApiKeyInfo.from_dict(meta_dict[k])
                         if meta_info.status != "ACTIVE":
-                            now = time.time()
                             if not meta_info.is_usable(now):
                                 curr.status = meta_info.status
                                 curr.retry_after = meta_info.retry_after
                                 curr.quota_resets_at = meta_info.quota_resets_at
+                                curr.quota_exceeded_at = meta_info.quota_exceeded_at
                                 curr.last_error_message = meta_info.last_error_message
 
     def save_to_config(self, cfg: Dict[str, Any]) -> None:
         with self._lock:
             cfg["api_keys"] = [k for k in self._keys_map.keys()]
             cfg["api_keys_pool"] = [info.to_dict() for info in self._keys_map.values()]
+
+    def maybe_start_exhausted_pool_probe(
+        self,
+        on_complete: Optional[Callable[[int, int, int], None]] = None,
+        *,
+        cooldown_sec: Optional[float] = None,
+        canary_count: Optional[int] = None,
+        max_workers: int = 2,
+        force: bool = False,
+    ) -> bool:
+        """Khi cả pool cạn sạch (0 key khả dụng), tự probe nhẹ tối đa 3 canary QUOTA_EXCEEDED cũ nhất trên daemon thread.
+
+        Nếu ít nhất 1 canary sống lại -> kiểm tra tiếp các key QUOTA_EXCEEDED còn lại.
+        Không tự probe INVALID / DISABLED.
+        """
+        cd = self.AUTO_PROBE_COOLDOWN_SEC if cooldown_sec is None else float(cooldown_sec)
+        c_count = self.AUTO_PROBE_CANARY_COUNT if canary_count is None else max(1, int(canary_count))
+        with self._lock:
+            if self._auto_probe_running:
+                return False
+            now = time.time()
+            if not force and self._last_auto_probe_at > 0.0 and (now - self._last_auto_probe_at) < cd:
+                return False
+            if not self._keys_map:
+                return False
+            any_usable = False
+            for info in self._keys_map.values():
+                prev_status = info.status
+                if info.is_usable(now):
+                    if prev_status != "ACTIVE" and info.status == "ACTIVE":
+                        self._verified_active_at[info.key] = now
+                    any_usable = True
+            if any_usable:
+                return False
+            quota_items = [
+                (info.quota_exceeded_at or info.last_used_at or 0.0, k)
+                for k, info in self._keys_map.items()
+                if info.status == "QUOTA_EXCEEDED"
+            ]
+            if not quota_items:
+                return False
+            quota_items.sort(key=lambda pair: pair[0])
+            quota_keys = [k for _ts, k in quota_items]
+            self._auto_probe_running = True
+            self._last_auto_probe_at = now
+
+        def _probe_worker() -> None:
+            recovered = 0
+            checked = 0
+            any_changed = False
+            try:
+                canaries = quota_keys[:c_count]
+                rest = quota_keys[c_count:]
+                any_canary_active = False
+
+                for k in canaries:
+                    with self._lock:
+                        prev_st = self._keys_map[k].status if k in self._keys_map else ""
+                    ok, _msg = self.test_key(k)
+                    checked += 1
+                    with self._lock:
+                        new_st = self._keys_map[k].status if k in self._keys_map else ""
+                    if ok:
+                        recovered += 1
+                        any_canary_active = True
+                    if new_st != prev_st:
+                        any_changed = True
+
+                if any_canary_active and rest:
+                    workers = max(1, min(int(max_workers or 2), len(rest)))
+                    with ThreadPoolExecutor(max_workers=workers) as ex:
+                        prev_map = {}
+                        with self._lock:
+                            for k in rest:
+                                prev_map[k] = self._keys_map[k].status if k in self._keys_map else ""
+                        futs = {ex.submit(self.test_key, k): k for k in rest}
+                        for fut in as_completed(futs):
+                            k = futs[fut]
+                            checked += 1
+                            try:
+                                ok, _msg = fut.result()
+                            except Exception:
+                                ok = False
+                            with self._lock:
+                                new_st = self._keys_map[k].status if k in self._keys_map else ""
+                            if ok:
+                                recovered += 1
+                            if new_st != prev_map.get(k, ""):
+                                any_changed = True
+            finally:
+                with self._lock:
+                    self._auto_probe_running = False
+            if on_complete and (any_changed or recovered > 0):
+                try:
+                    on_complete(recovered, checked, len(quota_keys))
+                except Exception:
+                    pass
+
+        th = threading.Thread(target=_probe_worker, name="api-pool-auto-probe", daemon=True)
+        self._auto_probe_thread = th
+        th.start()
+        return True

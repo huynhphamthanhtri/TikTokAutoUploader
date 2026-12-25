@@ -3256,7 +3256,12 @@ def test_hot_prewarm_worker_warms_direct_pool_only_when_bypass_enabled(monkeypat
     assert primed[0][0] is fake_direct
     assert primed[0][2] == 1024 * 1024
     assert primed[0][1] == ["tos16-up-useast5.tiktokcdn-us.com"]
-    assert primed[0][3] == {"log_label": "BG-DIRECT", "log_slow_ms": 1500.0, "skip_if_busy": True}
+    assert primed[0][3] == {
+        "log_label": "BG-DIRECT",
+        "log_slow_ms": 1500.0,
+        "skip_if_busy": True,
+        "duplicate_eu_sockets": False,
+    }
 
     # Confirm main.py registers the callback
     main_src = Path("main.py").read_text(encoding="utf-8")
@@ -3419,7 +3424,12 @@ def test_warm_hosts_locked_to_region_winner_and_skips_when_upload_busy(monkeypat
     assert tiktok_vod_uploader._get_warm_hosts_for_proxy(eu_px, direct_mode=False) == ["tos-no1a16-up.tiktokcdn-eu.com"]
     assert tiktok_vod_uploader._get_warm_hosts_for_proxy(unknown_px, direct_mode=False) == []
     direct_hosts = tiktok_vod_uploader._get_warm_hosts_for_proxy(None, direct_mode=True)
-    assert set(direct_hosts) == {"tos16-up-useast5.tiktokcdn-us.com", "tos-no1a16-up.tiktokcdn-eu.com"}
+    assert set(direct_hosts) == {
+        "tos16-up-useast5.tiktokcdn-us.com",
+        "tos-no1a16-up.tiktokcdn-eu.com",
+        "tos-no1a19-up.tiktokcdn-eu.com",
+    }
+    assert tiktok_vod_uploader._short_upload_host_label("tos-quic-mad3a.tiktokcdn-eu.com") == "mad3a"
 
     posts = []
     monkeypatch.setattr(tiktok_vod_uploader, "is_upload_busy", lambda cooldown_seconds=2.0: True)
@@ -3480,10 +3490,49 @@ def test_warm_cdn_pools_for_mode_warms_direct_and_proxy(monkeypatch):
     assert len(calls) == 2
     assert calls[0][0] is direct_pool
     assert calls[0][1] == ["tos16-up-useast5.tiktokcdn-us.com"]
-    assert calls[0][2] == 1024 * 1024 and calls[0][3] == {"rounds": 2, "log_label": "DIRECT", "skip_if_busy": True}
+    assert calls[0][2] == 1024 * 1024 and calls[0][3] == {
+        "rounds": 2,
+        "log_label": "DIRECT",
+        "skip_if_busy": True,
+        "duplicate_eu_sockets": False,
+    }
     assert calls[1][0] is proxy_pool
     assert calls[1][1] == ["tos19-up-useast5.tiktokcdn-us.com"]
     assert calls[1][2] == 1024 * 1024 and calls[1][3] == {"rounds": 2, "log_label": "PROXY", "skip_if_busy": True}
+
+
+def test_duplicate_eu_sockets_flag_and_nested_upload_busy_guard():
+    """BG warm must disable EU double-socket expansion; upload_busy_guard keeps busy=True until outer exit."""
+    seen_dup = []
+    seen_single = []
+
+    class _Resp:
+        status_code = 200
+
+    class _Pool:
+        def __init__(self, target):
+            self._target = target
+
+        def post(self, url, **kw):
+            self._target.append(url)
+            return _Resp()
+
+    tiktok_vod_uploader._prime_cdn_speedtest(
+        _Pool(seen_dup), ["tos-no1a19-up.tiktokcdn-eu.com"], 512, duplicate_eu_sockets=True
+    )
+    tiktok_vod_uploader._prime_cdn_speedtest(
+        _Pool(seen_single), ["tos-no1a19-up.tiktokcdn-eu.com"], 512, duplicate_eu_sockets=False
+    )
+    assert len(seen_dup) == 2
+    assert len(seen_single) == 1
+
+    with tiktok_vod_uploader.upload_busy_guard():
+        assert tiktok_vod_uploader.is_upload_busy(cooldown_seconds=0.0) is True
+        with tiktok_vod_uploader.upload_busy_guard():
+            assert tiktok_vod_uploader.is_upload_busy(cooldown_seconds=0.0) is True
+        # Inner VOD upload finished, outer Step 5 still running -> must stay busy!
+        assert tiktok_vod_uploader.is_upload_busy(cooldown_seconds=0.0) is True
+    assert tiktok_vod_uploader.is_upload_busy(cooldown_seconds=0.0) is False
 
 
 
