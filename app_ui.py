@@ -294,6 +294,22 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     settings_frame = ctk.CTkFrame(sidebar, fg_color="transparent")
     settings_frame.pack(side="bottom", fill="x", padx=10, pady=12)
 
+    bypass_var = state.get("bypass_proxy_upload_var")
+    if bypass_var is not None:
+        switch_bypass = ctk.CTkSwitch(
+            settings_frame,
+            text="Bypass Proxy upload",
+            variable=bypass_var,
+            onvalue=True,
+            offvalue=False,
+            font=UIThemeTokens.FONT_BADGE,
+            text_color=UIThemeTokens.TEXT_SIDEBAR,
+            progress_color="#f59e0b",
+            command=handlers.get("toggle_bypass_proxy_upload", lambda: None),
+        )
+        switch_bypass.pack(fill="x", padx=4, pady=(0, 8))
+        widgets["switch_bypass_proxy_upload"] = switch_bypass
+
     overflow_actions = [
         ("Cập nhật phần mềm", handlers["check_update"]),
         ("License Bản Quyền", handlers["change_license_key"]),

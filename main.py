@@ -3767,6 +3767,7 @@ def upload_video(profile_name, video_path):
                             stop_before_post=os.environ.get('UPLOAD_TEST_STOP_BEFORE_POST') == '1',
                             cancellation_event=getattr(get_lifecycle(profile_name), 'cancellation_event', None) or getattr(get_lifecycle(profile_name), '_cancel_event', None),
                             workspace_dir=Path(os.path.dirname(os.path.abspath(__file__))),
+                            bypass_proxy_for_upload=get_bypass_proxy_for_upload(),
                         )
                         record_phase('api_upload_seconds', api_phase)
                         if api_res.outcome in ('posted', 'prepared'):
@@ -6754,7 +6755,7 @@ def _prewarm_profile_by_name(profile_name: str) -> None:
                 user_agent=ua,
                 force_refresh_auth=False,
                 prime_bandwidth=False,
-                bypass_hosts_for_chunks=False,
+                bypass_hosts_for_chunks=get_bypass_proxy_for_upload(),
             )
         except Exception as err:
             logger.debug(f"[Warmup] Prefetch Step 2 lỗi cho {profile_name}: {err}")
@@ -9191,8 +9192,76 @@ _load_monetization_cache()
 
 configure_ttk_styles()
 
+_bypass_proxy_upload_flag = False
+bypass_proxy_upload_var = ctk.BooleanVar(value=False)
+
+
+def get_bypass_proxy_for_upload() -> bool:
+    """Trả về trạng thái công tắc Bypass Proxy upload (thread-safe, mặc định False mỗi lần mở tool)."""
+    return bool(globals().get("_bypass_proxy_upload_flag", False))
+
+
+def _warm_cdn_pools_for_mode(vod_mod, enabled: bool) -> None:
+    """Bơm nóng 2x1MB tức thì chỉ cho host thắng đúng region của DIRECT (BẬT) hoặc từng PROXY (TẮT)."""
+    if enabled:
+        direct_pool = vod_mod._get_direct_http_pool()
+        if direct_pool is None:
+            return
+        hosts = vod_mod._get_warm_hosts_for_proxy(None, direct_mode=True)
+        if hosts:
+            vod_mod._prime_cdn_speedtest(
+                direct_pool,
+                hosts,
+                1024 * 1024,
+                rounds=2,
+                log_label="DIRECT",
+                skip_if_busy=True,
+            )
+        return
+
+    with vod_mod._SESSION_POOL_LOCK:
+        proxy_pools = list((getattr(vod_mod, "_PROXY_HTTP1_POOL", {}) or {}).items())
+    for _px_url, _pool in proxy_pools:
+        if _pool is None:
+            continue
+        hosts = vod_mod._get_warm_hosts_for_proxy(_px_url, direct_mode=False)
+        if not hosts:
+            continue
+        vod_mod._prime_cdn_speedtest(
+            _pool,
+            hosts,
+            1024 * 1024,
+            rounds=2,
+            log_label="PROXY",
+            skip_if_busy=True,
+        )
+
+
+def _on_toggle_bypass_proxy_upload() -> None:
+    global _bypass_proxy_upload_flag
+    try:
+        enabled = bool(bypass_proxy_upload_var.get())
+    except Exception:
+        enabled = False
+    _bypass_proxy_upload_flag = enabled
+    if enabled:
+        update_status("[Cài đặt] Bypass Proxy upload: BẬT (bước đẩy file video đi thẳng DIRECT; Step 2 & Step 5 vẫn qua proxy).")
+    else:
+        update_status("[Cài đặt] Bypass Proxy upload: TẮT (mọi bước đi qua proxy của profile).")
+    if "pytest" not in sys.modules:
+        def _warm_cdn_immediately() -> None:
+            try:
+                import tiktok_vod_uploader as _vod_mod
+                _warm_cdn_pools_for_mode(_vod_mod, enabled)
+            except Exception:
+                pass
+        tname = "warm-direct-cdn" if enabled else "warm-proxy-cdn"
+        threading.Thread(target=_warm_cdn_immediately, name=tname, daemon=True).start()
+
+
 ui_state = {
     'selected_project_var': selected_project_var,
+    'bypass_proxy_upload_var': bypass_proxy_upload_var,
     'filter_var': filter_var,
     'scale_var': scale_var,
     'header_total_label': header_total_label,
@@ -10322,6 +10391,7 @@ def _execute_schedule_task_upload(task: Dict[str, Any], force_immediate: bool = 
             stop_before_post=os.environ.get('UPLOAD_TEST_STOP_BEFORE_POST') == '1',
             workspace_dir=Path(os.path.dirname(os.path.abspath(__file__))),
             schedule_time=sched_epoch,
+            bypass_proxy_for_upload=get_bypass_proxy_for_upload(),
         )
 
         if res.outcome == 'prepared':
@@ -10404,6 +10474,7 @@ def _execute_schedule_task_upload(task: Dict[str, Any], force_immediate: bool = 
                         stop_before_post=os.environ.get('UPLOAD_TEST_STOP_BEFORE_POST') == '1',
                         workspace_dir=Path(os.path.dirname(os.path.abspath(__file__))),
                         schedule_time=sched_epoch,
+                        bypass_proxy_for_upload=get_bypass_proxy_for_upload(),
                     )
                     if res_retry.outcome == 'posted':
                         new_status = "SERVER_SCHEDULED" if sched_epoch else "SUCCESS"
@@ -10887,6 +10958,7 @@ ui_handlers = {
     'dedup_view_builder': _build_dedup_view,
     'open_schedule_modal': open_schedule_modal,
     'schedule_view_builder': _build_schedule_view,
+    'toggle_bypass_proxy_upload': _on_toggle_bypass_proxy_upload,
 }
 ui_widgets = build_dashboard(root, ui_state, ui_handlers)
 global_schedule_manager = _get_active_schedule_manager()
@@ -10950,6 +11022,7 @@ def _start_youtube_monitor_safe():
                 youtube_monitor.set_video_ready_callback(_on_youtube_video_ready)
                 youtube_monitor.set_profile_accepting_callback(_is_profile_accepting_new_video)
                 youtube_monitor.set_prewarm_profile_callback(_prewarm_profile_by_name)
+                youtube_monitor.set_bypass_proxy_upload_callback(get_bypass_proxy_for_upload)
                 _start_periodic_warmup_thread()
                 ok, msg = youtube_monitor.start_monitor()
                 update_status(f"[YouTube] {msg}")

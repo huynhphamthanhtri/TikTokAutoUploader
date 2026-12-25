@@ -1,3 +1,8 @@
+# Phiên bản 1.5.32
+
+## Cải thiện
+- Thêm tùy chọn chuyển chế độ kết nối tải lên và tối ưu giữ kết nối ổn định theo từng vùng.
+
 # Phiên bản 1.5.31
 
 ## Cải thiện

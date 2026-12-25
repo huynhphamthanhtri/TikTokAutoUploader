@@ -24,6 +24,7 @@ from .core import (
     set_cookies_file,
     set_max_video_minutes,
     set_prewarm_profile_callback,
+    set_bypass_proxy_upload_callback,
     set_video_detected_callback,
     set_profile_accepting_callback,
     set_video_ready_callback,

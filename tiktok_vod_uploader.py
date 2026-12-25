@@ -118,6 +118,20 @@ _HOST_EWMA_META: Dict[Tuple[str, str], Dict[str, Any]] = {}  # {samples, source,
 _HOST_PROBE_AT: Dict[Tuple[str, str], float] = {}  # (proxy_id, region) -> epoch
 _HOST_PROBE_INFLIGHT: set = set()
 _PRIMED_HOST_TS: Dict[str, float] = {}
+_INITIAL_CWND_WARMED_KEYS: set = set()
+
+_ACTIVE_UPLOAD_LOCK = threading.Lock()
+_ACTIVE_UPLOAD_COUNT = 0
+_LAST_UPLOAD_END_MONO = 0.0
+
+
+def is_upload_busy(cooldown_seconds: float = 2.0) -> bool:
+    """True khi đang có lượt upload VOD chạy thật hoặc vừa kết thúc trong cooldown_seconds."""
+    with _ACTIVE_UPLOAD_LOCK:
+        if _ACTIVE_UPLOAD_COUNT > 0:
+            return True
+        last_end = _LAST_UPLOAD_END_MONO
+    return bool(last_end > 0.0 and (time.monotonic() - last_end) < max(0.0, float(cooldown_seconds)))
 
 HOST_SPEED_CACHE_TTL_SECONDS = 12 * 3600.0
 HOST_PROBE_COOLDOWN_SECONDS = 12 * 3600.0
@@ -407,7 +421,8 @@ def _spawn_region_host_probe(uploader: "TikTokVodUploader", upload_host: str) ->
         return
     region, h16, h19 = pair
     px_url = format_proxy_url(uploader.proxy_cfg)
-    px_key = px_url or "direct"
+    use_direct = uploader._should_bypass_host(h16)
+    px_key = "direct" if use_direct else (px_url or "direct")
     px_id = _proxy_cache_id(px_key)
     probe_key = (px_id, region)
     now_ep = time.time()
@@ -422,7 +437,6 @@ def _spawn_region_host_probe(uploader: "TikTokVodUploader", upload_host: str) ->
 
     def _run_probe() -> None:
         try:
-            use_direct = uploader._should_bypass_host(h16)
             pool = _get_direct_http_pool() if use_direct else (_get_proxy_http1_pool(px_url) if px_url else _get_direct_http_pool())
             if pool is None:
                 return
@@ -464,23 +478,130 @@ def _spawn_region_host_probe(uploader: "TikTokVodUploader", upload_host: str) ->
     threading.Thread(target=_run_probe, daemon=True).start()
 
 
-def _prime_cdn_speedtest(pool: requests.Session, hosts: List[str], payload_bytes: int = 32768) -> None:
-    """Làm nóng TCP cwnd trên cả tos16 & tos19 bằng endpoint ?speedtest (không tốn vé ApplyUploadInner)."""
+def _pick_region_winner_host(px_key: str, sample_host: str) -> str:
+    """Trả về host thắng trong cùng region cho (px_key, sample_host)."""
+    hs = str(sample_host or "").strip()
+    if not hs:
+        return ""
+    pref = _preferred_host_for_region(px_key, hs)
+    return str(pref or hs)
+
+
+def _get_warm_hosts_for_proxy(proxy_url: Optional[str], *, direct_mode: bool = False) -> List[str]:
+    """Khóa đúng region và chỉ chọn 1 host thắng cho proxy (hoặc 1 host thắng/region cho DIRECT)."""
+    with _PREFETCH_APPLY_LOCK:
+        _load_host_speed_cache_locked()
+        last_hosts = dict(_LAST_UPLOAD_HOST_BY_PROXY)
+        cached_hosts = [
+            str((_cdata or {}).get("upload_host") or "").strip()
+            for (_cts, _cdata) in _PREFETCH_APPLY_CACHE.values()
+            if str((_cdata or {}).get("upload_host") or "").strip()
+        ]
+        ewma_keys = list(_HOST_EWMA_MS.keys())
+
+    if direct_mode:
+        by_region: Dict[str, str] = {}
+        unknown: List[str] = []
+        for h in list(last_hosts.values()) + cached_hosts:
+            hs = str(h or "").strip()
+            if not hs:
+                continue
+            pair = _get_region_host_pair(hs)
+            if pair:
+                by_region.setdefault(pair[0], hs)
+            elif hs not in unknown:
+                unknown.append(hs)
+        winners: List[str] = []
+        for _reg, sample_h in by_region.items():
+            w = _pick_region_winner_host("direct", sample_h)
+            if w and w not in winners:
+                winners.append(w)
+        for u in unknown:
+            if u not in winners:
+                winners.append(u)
+        return winners or ["tos16-up-useast5.tiktokcdn-us.com"]
+
+    px_key = str(proxy_url or "").strip()
+    if not px_key:
+        return []
+    known = str(last_hosts.get(px_key) or "").strip()
+    if not known:
+        px_id = _proxy_cache_id(px_key)
+        for k_px, k_host in ewma_keys:
+            if _proxy_cache_id(k_px) == px_id and str(k_host or "").strip():
+                known = str(k_host).strip()
+                break
+    if not known:
+        return []
+    winner = _pick_region_winner_host(px_key, known)
+    return [winner] if winner else []
+
+
+def _prime_cdn_speedtest(
+    pool: requests.Session,
+    hosts: List[str],
+    payload_bytes: int = 32768,
+    *,
+    rounds: int = 1,
+    log_label: str = "",
+    log_slow_ms: float = 0.0,
+    skip_if_busy: bool = False,
+) -> None:
+    """Làm nóng TCP cwnd trên đúng host đích bằng endpoint ?speedtest (không tốn vé ApplyUploadInner)."""
     from concurrent.futures import ThreadPoolExecutor
 
     dummy = b"\x00" * payload_bytes
     headers = {"content-crc32": "ignore", "content-type": "application/octet-stream"}
+    n_rounds = max(1, int(rounds or 1))
 
     def _hit(h: str) -> None:
-        try:
-            url = _speedtest_url_for_host(str(h))
-            if url:
-                pool.post(url, data=dummy, headers=headers, timeout=(3.5, 5.0))
-            else:
-                # Region khác (SG...): giữ nóng TLS Keep-Alive bằng HEAD an toàn
-                pool.head(f"https://{str(h)}/", timeout=(3.5, 5.0))
-        except Exception:
-            pass
+        if skip_if_busy and is_upload_busy():
+            return
+        hs = str(h)
+        url = _speedtest_url_for_host(hs)
+        if not url:
+            try:
+                pool.head(f"https://{hs}/", timeout=(5.0, 6.0))
+            except Exception as exc:
+                try:
+                    from log_engine import write_debug_log
+                    write_debug_log(f"[VOD][WarmCDN] HEAD fail {hs}: {exc}", source="APP")
+                except Exception:
+                    pass
+            return
+        last_ms = 0.0
+        for r_idx in range(1, n_rounds + 1):
+            if skip_if_busy and is_upload_busy():
+                return
+            t0 = time.perf_counter()
+            try:
+                # urllib3 dùng phần tử đầu làm write timeout cho sendall(body) -> giữ >= 10s để không cắt oan gói 1MB
+                resp = pool.post(url, data=dummy, headers=headers, timeout=(10.0, 12.0))
+                last_ms = (time.perf_counter() - t0) * 1000.0
+                code = int(getattr(resp, "status_code", 0) or 0)
+                if code >= 400:
+                    try:
+                        from log_engine import write_debug_log
+                        write_debug_log(f"[VOD][WarmCDN] HTTP {code} {hs} r{r_idx}/{n_rounds} ({last_ms:.0f}ms)", source="APP")
+                    except Exception:
+                        pass
+            except Exception as exc:
+                try:
+                    from log_engine import write_debug_log
+                    write_debug_log(f"[VOD][WarmCDN] fail {hs} r{r_idx}/{n_rounds}: {exc}", source="APP")
+                except Exception:
+                    pass
+                return
+        if log_label and (log_slow_ms <= 0.0 or last_ms >= log_slow_ms):
+            try:
+                from log_engine import write_debug_log
+                status_tag = "SLOW" if log_slow_ms > 0.0 else "OK"
+                write_debug_log(
+                    f"[VOD][WarmCDN] {log_label} {_short_upload_host_label(hs)} {n_rounds}x{payload_bytes // 1024}KB {status_tag} (last={last_ms:.0f}ms)",
+                    source="APP",
+                )
+            except Exception:
+                pass
 
     if hosts:
         # EU 2-stream cần 2 socket TCP nóng sẵn trong pool để tránh socket thứ 2 bị slow-start
@@ -516,6 +637,7 @@ def _spawn_cdn_preconnect(uploader: "TikTokVodUploader", upload_host: str) -> No
         return
 
     px_url = format_proxy_url(uploader.proxy_cfg)
+    use_direct = bool(hasattr(uploader, "_should_bypass_host") and uploader._should_bypass_host(host))
     target_hosts = [host]
     pair = _get_region_host_pair(host)
     if pair:
@@ -527,7 +649,7 @@ def _spawn_cdn_preconnect(uploader: "TikTokVodUploader", upload_host: str) -> No
     def _preconnect_cdn() -> None:
         from concurrent.futures import ThreadPoolExecutor
 
-        pool = _get_proxy_http1_pool(px_url) if px_url else _get_direct_http_pool()
+        pool = _get_direct_http_pool() if use_direct else (_get_proxy_http1_pool(px_url) if px_url else _get_direct_http_pool())
         if pool is None:
             return
         tasks: List[Tuple[requests.Session, str]] = []
@@ -542,13 +664,34 @@ def _spawn_cdn_preconnect(uploader: "TikTokVodUploader", upload_host: str) -> No
                 pass
 
         try:
-            with ThreadPoolExecutor(max_workers=min(4, len(tasks) + 1)) as ex:
+            select_px_key = "direct" if use_direct else (px_url or "direct")
+            winner_host = _pick_region_winner_host(select_px_key, host) or host
+            warm_key = (bool(use_direct), _proxy_cache_id(px_url or "direct"), winner_host.lower())
+            should_init_warm = False
+            if not is_upload_busy():
+                with _SESSION_POOL_LOCK:
+                    if warm_key not in _INITIAL_CWND_WARMED_KEYS:
+                        _INITIAL_CWND_WARMED_KEYS.add(warm_key)
+                        should_init_warm = True
+            with ThreadPoolExecutor(max_workers=min(4, len(tasks) + (1 if should_init_warm else 0))) as ex:
                 fut_heads = [ex.submit(_ping_one, t) for t in tasks]
-                # Dùng 1 MB ?speedtest để mở TCP cwnd thật (32 KB quá nhỏ bị Slow Start +550-750ms!)
-                fut_st = ex.submit(_prime_cdn_speedtest, pool, target_hosts, 1024 * 1024)
+                fut_st = None
+                if should_init_warm:
+                    # Chỉ bơm 2x1MB đúng 1 lần đầu cho host thắng cùng region; các lần sau để vòng 20s lo (không lặp 1MB).
+                    fut_st = ex.submit(
+                        _prime_cdn_speedtest,
+                        pool,
+                        [winner_host],
+                        1024 * 1024,
+                        rounds=2,
+                        log_label=("DIRECT-INIT" if use_direct else "PROXY-INIT"),
+                        log_slow_ms=0.0,
+                        skip_if_busy=True,
+                    )
                 for f in fut_heads:
                     f.result()
-                fut_st.result()
+                if fut_st is not None:
+                    fut_st.result()
         except Exception:
             pass
 
@@ -785,8 +928,12 @@ def prefetch_vod_apply(
         # xin lại tối đa HOST_SELECT_MAX_RETRIES (3) vé nền để ưu tiên host thắng — lúc đăng vẫn chỉ giữ 1 vé single-ticket.
         if upload_host and not prime_bandwidth:
             _spawn_region_host_probe(uploader, upload_host)
+        _use_direct_select = bool(
+            upload_host and hasattr(uploader, "_should_bypass_host") and uploader._should_bypass_host(upload_host)
+        )
+        select_px_key = "direct" if _use_direct_select else px_key
         pref_host = (
-            _preferred_host_for_region(px_key, upload_host)
+            _preferred_host_for_region(select_px_key, upload_host)
             if (not prime_bandwidth and upload_host and not hasattr(uploader.step2_apply_upload, "assert_called"))
             else None
         )
@@ -896,7 +1043,7 @@ class TikTokVodUploader:
     ):
         self.session_cookies = session_cookies
         self.proxy_cfg = proxy_cfg
-        self.bypass_hosts_for_chunks = False if format_proxy_url(proxy_cfg) else bool(bypass_hosts_for_chunks)
+        self.bypass_hosts_for_chunks = bool(bypass_hosts_for_chunks)
         self.bypass_hosts_pattern = bypass_hosts_pattern
         self.user_agent = user_agent or (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1135,10 +1282,10 @@ class TikTokVodUploader:
         return out_apply
 
     def _should_bypass_host(self, upload_host: str) -> bool:
-        """Đã bỏ hoàn toàn tính năng bypass proxy: có proxy thì LUÔN đi qua proxy."""
+        """Bypass proxy cho CDN upload khi không có proxy hoặc khi người dùng bật tùy chọn bypass."""
         if not upload_host:
             return False
-        if format_proxy_url(self.proxy_cfg):
+        if format_proxy_url(self.proxy_cfg) and not self.bypass_hosts_for_chunks:
             return False
         host_lower = upload_host.lower()
         return fnmatch.fnmatch(host_lower, self.bypass_hosts_pattern.lower()) or "tiktokcdn" in host_lower
@@ -1675,7 +1822,7 @@ class TikTokVodUploader:
 
         sess = session_override
         if sess is None:
-            px_url = format_proxy_url(self.proxy_cfg)
+            px_url = None if self._should_bypass_host(upload_host) else format_proxy_url(self.proxy_cfg)
             if px_url:
                 sess = _get_proxy_http1_pool(px_url) or self.proxy_session
             else:
@@ -1804,6 +1951,17 @@ class TikTokVodUploader:
             return fresh_auth, self.step2_apply_upload(fresh_auth)
 
     def upload_video(self, video_path: str | Path) -> VodUploadResult:
+        global _ACTIVE_UPLOAD_COUNT, _LAST_UPLOAD_END_MONO
+        with _ACTIVE_UPLOAD_LOCK:
+            _ACTIVE_UPLOAD_COUNT += 1
+        try:
+            return self._upload_video_impl(video_path)
+        finally:
+            with _ACTIVE_UPLOAD_LOCK:
+                _ACTIVE_UPLOAD_COUNT = max(0, _ACTIVE_UPLOAD_COUNT - 1)
+                _LAST_UPLOAD_END_MONO = time.monotonic()
+
+    def _upload_video_impl(self, video_path: str | Path) -> VodUploadResult:
         t_vod0 = time.perf_counter()
         vpath = Path(video_path)
         cached_bytes_early = get_cached_video_buffer(vpath, consume=False)
@@ -1891,14 +2049,17 @@ class TikTokVodUploader:
 
                 oneshot_ms = round((time.perf_counter() - t_1s0) * 1000.0, 1)
                 win_host = str(apply_data.get("upload_host") or "")
-                _record_host_latency_ms(px_key, win_host, oneshot_ms)
+                _bypassed_1shot = bool(self._should_bypass_host(win_host) and format_proxy_url(self.proxy_cfg))
+                _record_host_latency_ms("direct" if _bypassed_1shot else px_key, win_host, oneshot_ms)
                 timings["oneshot_used"] = True
                 timings["oneshot_ms"] = oneshot_ms
                 timings["upload_host"] = win_host
+                timings["bypass_proxy_upload"] = _bypassed_1shot
                 timings["vod_total_ms"] = round((time.perf_counter() - t_vod0) * 1000.0, 1)
                 _buf_lbl = "RAM" if timings.get("buffer_cache_hit") else "DISK"
+                _via_lbl = " | via=DIRECT" if _bypassed_1shot else ""
                 self._log(
-                    f"  -> 1-Shot chi tiết: {oneshot_ms:.0f}ms | host={win_host} | buf={_buf_lbl}"
+                    f"  -> 1-Shot chi tiết: {oneshot_ms:.0f}ms | host={win_host} | buf={_buf_lbl}{_via_lbl}"
                 )
 
                 return VodUploadResult(
@@ -1937,7 +2098,9 @@ class TikTokVodUploader:
         commit_data = self.step4_commit(apply_data, parts_crc, auth_data, total_size=total_size)
         timings["step4_ms"] = round((time.perf_counter() - t_s40) * 1000.0, 1)
         win_host = str(apply_data.get("upload_host") or "")
-        _record_host_latency_ms(px_key, win_host, timings["step3_ms"] + timings["step4_ms"])
+        _bypassed_s34 = bool(self._should_bypass_host(win_host) and format_proxy_url(self.proxy_cfg))
+        _record_host_latency_ms("direct" if _bypassed_s34 else px_key, win_host, timings["step3_ms"] + timings["step4_ms"])
+        timings["bypass_proxy_upload"] = _bypassed_s34
         timings["upload_host"] = win_host
         timings["vod_total_ms"] = round((time.perf_counter() - t_vod0) * 1000.0, 1)
 

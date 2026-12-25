@@ -290,6 +290,8 @@ _video_ready_callback = None
 _video_ready_callback_lock = threading.Lock()
 _profile_accepting_callback = None
 _profile_accepting_callback_lock = threading.Lock()
+_bypass_proxy_upload_callback = None
+_bypass_proxy_upload_callback_lock = threading.Lock()
 
 
 def set_profile_accepting_callback(callback):
@@ -297,6 +299,24 @@ def set_profile_accepting_callback(callback):
     global _profile_accepting_callback
     with _profile_accepting_callback_lock:
         _profile_accepting_callback = callback
+
+
+def set_bypass_proxy_upload_callback(callback):
+    """Đăng ký callback kiểm tra trạng thái công tắc Bypass Proxy upload (thread-safe)."""
+    global _bypass_proxy_upload_callback
+    with _bypass_proxy_upload_callback_lock:
+        _bypass_proxy_upload_callback = callback
+
+
+def _is_bypass_proxy_upload_enabled() -> bool:
+    with _bypass_proxy_upload_callback_lock:
+        cb = _bypass_proxy_upload_callback
+    if cb is None:
+        return False
+    try:
+        return bool(cb())
+    except Exception:
+        return False
 MAX_RETRIES = 4
 RETRY_DELAYS = [0, 15, 45, 120]
 RETRY_COOLDOWN = 300
@@ -2474,39 +2494,57 @@ def _hot_prewarm_worker(run_gen):
                             last_cwnd_warm = now_m
                             try:
                                 import tiktok_vod_uploader as _vod_mod
+                                _upload_busy_fn = getattr(_vod_mod, "is_upload_busy", None)
+                                if callable(_upload_busy_fn) and _upload_busy_fn():
+                                    raise StopIteration("upload_busy")
                                 with _vod_mod._SESSION_POOL_LOCK:
                                     pools = list(_vod_mod._PROXY_HTTP1_POOL.items())
-                                with _vod_mod._PREFETCH_APPLY_LOCK:
-                                    last_hosts = dict(getattr(_vod_mod, "_LAST_UPLOAD_HOST_BY_PROXY", {}) or {})
-                                    cached_hosts = []
-                                    for _ck, (_cts, _cdata) in (getattr(_vod_mod, "_PREFETCH_APPLY_CACHE", {}) or {}).items():
-                                        _h = str((_cdata or {}).get("upload_host") or "").strip()
-                                        if _h and _h not in cached_hosts:
-                                            cached_hosts.append(_h)
-                                default_hosts = ["tos16-up-useast5.tiktokcdn-us.com", "tos19-up-useast5.tiktokcdn-us.com"]
+                                _get_warm_hosts_fn = getattr(_vod_mod, "_get_warm_hosts_for_proxy", None)
                                 for _px_url, _pool in pools:
                                     if _pool is None:
                                         continue
-                                    target_hosts = []
-                                    lh = str(last_hosts.get(_px_url) or "").strip()
-                                    if lh:
-                                        target_hosts.append(lh)
-                                    for ch_host in cached_hosts:
-                                        if ch_host not in target_hosts:
-                                            target_hosts.append(ch_host)
+                                    if callable(_upload_busy_fn) and _upload_busy_fn():
+                                        raise StopIteration("upload_busy")
+                                    target_hosts = (
+                                        _get_warm_hosts_fn(_px_url, direct_mode=False)
+                                        if callable(_get_warm_hosts_fn)
+                                        else []
+                                    )
                                     if not target_hosts:
-                                        target_hosts = list(default_hosts)
+                                        continue
                                     _vod_mod._prime_cdn_speedtest(
                                         _pool,
-                                        target_hosts[:4],
+                                        target_hosts,
                                         1024 * 1024,
+                                        log_label="BG-PROXY",
+                                        log_slow_ms=1500.0,
+                                        skip_if_busy=True,
                                     )
+                                if _is_bypass_proxy_upload_enabled() and not (callable(_upload_busy_fn) and _upload_busy_fn()):
+                                    direct_pool = _vod_mod._get_direct_http_pool()
+                                    if direct_pool is not None:
+                                        direct_hosts = (
+                                            _get_warm_hosts_fn(None, direct_mode=True)
+                                            if callable(_get_warm_hosts_fn)
+                                            else ["tos16-up-useast5.tiktokcdn-us.com"]
+                                        )
+                                        if direct_hosts:
+                                            _vod_mod._prime_cdn_speedtest(
+                                                direct_pool,
+                                                direct_hosts,
+                                                1024 * 1024,
+                                                log_label="BG-DIRECT",
+                                                log_slow_ms=1500.0,
+                                                skip_if_busy=True,
+                                            )
                                 # Giữ nóng TLS + edge backend API Step 5 (_PROXY_SESSION_POOL -> /api/v1/...) mỗi 20s
                                 with _vod_mod._SESSION_POOL_LOCK:
                                     tls_sessions = list(getattr(_vod_mod, "_PROXY_SESSION_POOL", {}).values())
                                 for _tsess in tls_sessions:
                                     if _tsess is None:
                                         continue
+                                    if callable(_upload_busy_fn) and _upload_busy_fn():
+                                        break
                                     try:
                                         _tsess.get(
                                             "https://www.tiktok.com/api/v1/video/upload/auth/?aid=1988",
@@ -2514,6 +2552,8 @@ def _hot_prewarm_worker(run_gen):
                                         )
                                     except Exception:
                                         pass
+                            except StopIteration:
+                                pass
                             except Exception:
                                 pass
                     if now_m - last_tiktok_warm >= TICKET_PREWARM_INTERVAL_SECONDS:

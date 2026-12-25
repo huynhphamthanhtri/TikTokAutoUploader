@@ -342,13 +342,17 @@ def test_step3_proxy_h1_single_chunk_uses_proxy_pool(tmp_path, monkeypatch):
     assert up._last_direct_session is fake_pool
 
 
-def test_bypass_proxy_completely_removed_from_ui_defaults_and_vod():
-    """Bypass proxy UI checkbox is removed, defaults force False, and active proxy always disables bypass."""
+def test_bypass_proxy_defaults_off_and_respects_runtime_toggle():
+    """Per-profile legacy dialog stays removed; defaults stay False; explicit toggle enables CDN bypass."""
     import account_io
 
     ui_src = Path("ui_dialogs.py").read_text(encoding="utf-8")
     assert "bypass_proxy_chunks_var" not in ui_src
     assert "Bypass Proxy khi upload video" not in ui_src
+
+    app_ui_src = Path("app_ui.py").read_text(encoding="utf-8")
+    assert "bypass_proxy_upload_var" in app_ui_src
+    assert "Bypass Proxy upload" in app_ui_src
 
     assert account_io.ACCOUNT_DEFAULTS["upload_bypass_hosts"] is False
     cfg_legacy = {"upload_mode": "api", "upload_bypass_hosts": True}
@@ -361,15 +365,27 @@ def test_bypass_proxy_completely_removed_from_ui_defaults_and_vod():
     assert empty_cfg["upload_mode"] == "auto"
     assert empty_cfg["upload_bypass_hosts"] is False
 
-    up_px = tiktok_vod_uploader.TikTokVodUploader(
+    # Default OFF with proxy -> stays on proxy
+    up_px_off = tiktok_vod_uploader.TikTokVodUploader(
+        session_cookies={"sessionid": "sid"},
+        proxy_cfg={"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"},
+        bypass_hosts_for_chunks=False,
+        use_session_pool=False,
+    )
+    assert up_px_off.bypass_hosts_for_chunks is False
+    assert up_px_off._should_bypass_host("tos16-up-useast5.tiktokcdn-us.com") is False
+
+    # Runtime toggle ON with proxy -> bypasses CDN upload host only
+    up_px_on = tiktok_vod_uploader.TikTokVodUploader(
         session_cookies={"sessionid": "sid"},
         proxy_cfg={"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"},
         bypass_hosts_for_chunks=True,
         use_session_pool=False,
     )
-    assert up_px.bypass_hosts_for_chunks is False
-    assert up_px._should_bypass_host("tos16-up-useast5.tiktokcdn-us.com") is False
+    assert up_px_on.bypass_hosts_for_chunks is True
+    assert up_px_on._should_bypass_host("tos16-up-useast5.tiktokcdn-us.com") is True
 
+    # No proxy configured -> always direct
     up_no_px = tiktok_vod_uploader.TikTokVodUploader(
         session_cookies={"sessionid": "sid"},
         proxy_cfg=None,
@@ -3000,6 +3016,474 @@ def test_prefetch_host_select_retries_up_to_3_times_for_preferred_host(monkeypat
     res2 = tiktok_vod_uploader.prefetch_vod_apply(cookies, proxy_cfg=proxy_cfg, force_refresh_auth=False)
     assert calls["n"] == 1 + tiktok_vod_uploader.HOST_SELECT_MAX_RETRIES
     assert res2["vid"] == "s0"
+
+
+def test_oneshot_uses_direct_pool_only_when_bypass_toggle_enabled(monkeypatch):
+    """step34_merged_single_shot picks direct pool when bypass_hosts_for_chunks=True and proxy pool when False."""
+    used_pools = []
+
+    class _FakeResp:
+        status_code = 200
+        text = '{"code":2000,"data":{"vid":"v_ok","video_meta":{"Width":480,"Height":854,"Duration":61.0}},"message":"OK"}'
+
+        def json(self):
+            import json as _json
+            return _json.loads(self.text)
+
+    class _Pool:
+        def __init__(self, name):
+            self.name = name
+
+        def post(self, _url, **_kw):
+            used_pools.append(self.name)
+            return _FakeResp()
+
+    monkeypatch.setattr(tiktok_vod_uploader, "_get_direct_http_pool", lambda: _Pool("direct"))
+    monkeypatch.setattr(tiktok_vod_uploader, "_get_proxy_http1_pool", lambda _px: _Pool("proxy"))
+
+    apply_data = {
+        "vid": "v_ok",
+        "upload_host": "tos19-up-useast5.tiktokcdn-us.com",
+        "store_uri": "u1",
+        "store_auth": "a1",
+        "session_key": "sk1",
+    }
+    auth_data = {"session_token": "st", "secret_access_key": "sk", "user_id": "123"}
+    proxy_cfg = {"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"}
+
+    up_off = tiktok_vod_uploader.TikTokVodUploader({"sessionid": "sid"}, proxy_cfg=proxy_cfg, bypass_hosts_for_chunks=False, use_session_pool=False)
+    up_off.step34_merged_single_shot(apply_data, b"0" * 1024, auth_data)
+    assert used_pools == ["proxy"]
+
+    up_on = tiktok_vod_uploader.TikTokVodUploader({"sessionid": "sid"}, proxy_cfg=proxy_cfg, bypass_hosts_for_chunks=True, use_session_pool=False)
+    up_on.step34_merged_single_shot(apply_data, b"0" * 1024, auth_data)
+    assert used_pools == ["proxy", "direct"]
+
+
+def test_direct_uploader_forwards_bypass_toggle_for_immediate_and_scheduled(tmp_path, monkeypatch):
+    """Both immediate and scheduled uploads forward bypass_proxy_for_upload into TikTokVodUploader."""
+    video = tmp_path / "bypass_sched.mp4"
+    video.write_bytes(b"0" * 1024)
+    seen_bypass = []
+
+    monkeypatch.setattr(tiktok_direct_uploader, "get_profile_tiktok_cookies", lambda *_a, **_kw: {"sessionid": "sid"})
+    monkeypatch.setattr(tiktok_direct_uploader, "read_profile_fingerprint", lambda *_a: None)
+    monkeypatch.setattr(tiktok_direct_uploader, "get_fast_mp4_metadata", lambda *_a: {"width": 720, "height": 1280, "duration": 61.15})
+
+    class SpyCap:
+        check_status = "supported"
+        can_schedule = True
+        server_time = 1_800_000_000
+        reason = ""
+
+    monkeypatch.setattr(tiktok_direct_uploader, "check_schedule_capability", lambda *_a, **_kw: SpyCap())
+
+    class SpyVod:
+        def __init__(self, **kw):
+            seen_bypass.append(kw.get("bypass_hosts_for_chunks"))
+            self.proxy_session = MagicMock()
+
+        def peek_prefetched_vid(self):
+            return ""
+
+        def upload_video(self, _path):
+            return VodUploadResult(
+                vid="v_bp",
+                upload_host="tos19-up-useast5.tiktokcdn-us.com",
+                store_uri="uri",
+                video_meta={"Width": 720, "Height": 1280, "Duration": 61.15},
+                request_id="req",
+                store_region="us-east-1",
+                auth_data={},
+            )
+
+    class SpyPub:
+        def __init__(self, **_kw):
+            pass
+
+        def publish_video(self, **kw):
+            st = kw.get("schedule_time")
+            return SimpleNamespace(
+                is_scheduled=bool(st),
+                schedule_time=st,
+                video_url="https://www.tiktok.com/video/123456",
+                item_id="123456",
+            )
+
+    monkeypatch.setattr(tiktok_direct_uploader, "TikTokVodUploader", SpyVod)
+    monkeypatch.setattr(tiktok_direct_uploader, "TikTokPublishClient", SpyPub)
+
+    cfg = {"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"}
+    # Immediate with toggle ON
+    r1 = tiktok_direct_uploader.run_direct_upload("P1", cfg, video, bypass_proxy_for_upload=True)
+    # Scheduled with toggle ON
+    r2 = tiktok_direct_uploader.run_direct_upload("P1", cfg, video, schedule_time=1_800_003_600, bypass_proxy_for_upload=True)
+    # Immediate default (OFF)
+    r3 = tiktok_direct_uploader.run_direct_upload("P1", cfg, video)
+    assert r1.outcome == "posted" and r2.outcome == "posted" and r3.outcome == "posted"
+    assert seen_bypass == [True, True, False]
+
+    # Verify all 3 call sites in main.py wire bypass_proxy_for_upload=get_bypass_proxy_for_upload()
+    main_src = Path("main.py").read_text(encoding="utf-8")
+    assert main_src.count("bypass_proxy_for_upload=get_bypass_proxy_for_upload()") == 3
+    assert "bypass_proxy_upload_var = ctk.BooleanVar(value=False)" in main_src
+
+
+def test_bypass_mode_uses_direct_key_for_host_select_and_records(monkeypatch):
+    """When bypass toggle is ON with a proxy, HostSelect and EWMA records must use 'direct', not the proxy key."""
+    seen_select_keys = []
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_BACKUP_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_INFLIGHT", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_spawn_cdn_preconnect", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tiktok_vod_uploader, "_spawn_region_host_probe", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        tiktok_vod_uploader,
+        "_preferred_host_for_region",
+        lambda k, _h: (seen_select_keys.append(k) or None),
+    )
+
+    class _FakeUp:
+        def __init__(self, **kw):
+            self._bypass = bool(kw.get("bypass_hosts_for_chunks"))
+
+        def _should_bypass_host(self, _h):
+            return self._bypass
+
+        def get_or_refresh_upload_auth(self, force_refresh=False):
+            return {"access_key_id": "ak"}, False
+
+        def step2_apply_upload(self, _auth):
+            return {"vid": "v1", "upload_host": "tos19-up-useast5.tiktokcdn-us.com"}
+
+    monkeypatch.setattr(tiktok_vod_uploader, "TikTokVodUploader", _FakeUp)
+    px_cfg = {"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"}
+    cookies = {"sessionid": "sid_iso"}
+
+    tiktok_vod_uploader.prefetch_vod_apply(cookies, proxy_cfg=px_cfg, bypass_hosts_for_chunks=True)
+    tiktok_vod_uploader.prefetch_vod_apply(cookies, proxy_cfg=px_cfg, bypass_hosts_for_chunks=False)
+    assert seen_select_keys == ["direct", "http://127.0.0.1:8080"]
+
+
+def test_bypass_toggle_on_then_off_restores_proxy_and_never_pollutes_2step_cache(tmp_path, monkeypatch):
+    """Switching Bypass ON -> OFF must restore proxy pool and keep 2-step EWMA records isolated under 'direct'."""
+    recorded_keys = []
+    monkeypatch.setattr(
+        tiktok_vod_uploader,
+        "_record_host_latency_ms",
+        lambda k, _h, _ms, **_kw: recorded_keys.append(k),
+    )
+
+    video = tmp_path / "big_2step.mp4"
+    video.write_bytes(b"0" * 2048)
+    px_cfg = {"use_proxy": True, "proxy_string": "127.0.0.1:8080", "proxy_type": "http"}
+    auth = {"access_key_id": "ak", "secret_access_key": "sk", "session_token": "st", "store_region": "us-east-1"}
+    apply_d = {"vid": "v1", "upload_host": "tos19-up-useast5.tiktokcdn-us.com", "store_uri": "u", "store_auth": "a", "session_key": "s"}
+
+    # Force 2-step path (mock step3_upload_chunks/step4_commit)
+    for bypass_flag in (True, False):
+        up = tiktok_vod_uploader.TikTokVodUploader({"sessionid": "sid"}, proxy_cfg=px_cfg, bypass_hosts_for_chunks=bypass_flag, use_session_pool=False)
+        up.get_or_refresh_upload_auth = lambda force_refresh=False: (auth, True)
+        up._acquire_apply_data = lambda _a, _fc: (auth, apply_d)
+        up.consume_prefetched_apply_pair = lambda wait_timeout=5.0: []
+        up.step3_upload_chunks = MagicMock(return_value=["1:00000000"])
+        up.step4_commit = MagicMock(return_value={"vid": "v1", "video_meta": {"Width": 480, "Height": 854, "Duration": 61.0}, "request_id": "r"})
+        up.upload_video(video)
+
+    assert recorded_keys == ["direct", "http://127.0.0.1:8080"]
+
+    # Confirm main.py uses pure-Python thread-safe flag (no BooleanVar.get() inside worker threads)
+    main_src = Path("main.py").read_text(encoding="utf-8")
+    assert "_bypass_proxy_upload_flag = False" in main_src
+    assert 'return bool(globals().get("_bypass_proxy_upload_flag", False))' in main_src
+
+
+def test_hot_prewarm_worker_warms_direct_pool_only_when_bypass_enabled(monkeypatch):
+    """_DIRECT_HTTP_POOL must receive 1MB cwnd warm ONLY when bypass toggle is ON."""
+    import threading
+
+    primed = []
+    fake_direct = object()
+
+    class _OneShotEvent:
+        def __init__(self):
+            self._set = False
+
+        def is_set(self):
+            return self._set
+
+        def wait(self, _timeout):
+            self._set = True
+            return True
+
+    monkeypatch.setattr(yt_core, "_predictive_scheduler", None)
+    monkeypatch.setattr(yt_core, "_is_hot_channel", lambda _cid: True)
+    monkeypatch.setattr(yt_core, "channels_store", SimpleNamespace(all_items=lambda: {"UC_H": {"active": True, "profile_name": "P_HOT"}}))
+    monkeypatch.setattr(yt_core, "_profile_accepting_callback", lambda _p: (True, "ok"))
+    monkeypatch.setattr(yt_core, "_safe_trigger_prewarm_profile", lambda _p: None)
+    monkeypatch.setattr(fast_youtube_dl, "prewarm_youtube_fast_client", lambda **_kw: True)
+    monkeypatch.setattr(yt_core, "_ACTIVE_FASTDL_COUNT", 0)
+    monkeypatch.setattr(yt_core, "_LAST_FASTDL_END_MONO", 0.0)
+    monkeypatch.setattr(yt_core, "_ACTIVE_FASTDL_LOCK", threading.Lock())
+    monkeypatch.setattr(yt_core, "log", lambda _m: None)
+    monkeypatch.setattr(tiktok_vod_uploader, "_PROXY_HTTP1_POOL", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PROXY_SESSION_POOL", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_LAST_UPLOAD_HOST_BY_PROXY", {"p1": "tos19-up-useast5.tiktokcdn-us.com"})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_get_direct_http_pool", lambda: fake_direct)
+    monkeypatch.setattr(tiktok_vod_uploader, "_get_warm_hosts_for_proxy", lambda _p, direct_mode=False: ["tos16-up-useast5.tiktokcdn-us.com"] if direct_mode else [])
+    monkeypatch.setattr(tiktok_vod_uploader, "is_upload_busy", lambda cooldown_seconds=2.0: False)
+    monkeypatch.setattr(tiktok_vod_uploader, "_prime_cdn_speedtest", lambda pool, hosts, sz, **_kw: primed.append((pool, list(hosts), sz, dict(_kw))))
+
+    # OFF -> no direct cwnd warm
+    monkeypatch.setattr(yt_core, "stop_event", _OneShotEvent())
+    monkeypatch.setattr(yt_core, "_bypass_proxy_upload_callback", lambda: False)
+    yt_core._hot_prewarm_worker(None)
+    assert primed == []
+
+    # ON + upload busy -> skips warm completely
+    monkeypatch.setattr(yt_core, "stop_event", _OneShotEvent())
+    monkeypatch.setattr(yt_core, "_bypass_proxy_upload_callback", lambda: True)
+    monkeypatch.setattr(tiktok_vod_uploader, "is_upload_busy", lambda cooldown_seconds=2.0: True)
+    yt_core._hot_prewarm_worker(None)
+    assert primed == []
+
+    # ON + idle -> warms fake_direct with 1MB winning host and skip_if_busy=True
+    monkeypatch.setattr(yt_core, "stop_event", _OneShotEvent())
+    monkeypatch.setattr(tiktok_vod_uploader, "is_upload_busy", lambda cooldown_seconds=2.0: False)
+    yt_core._hot_prewarm_worker(None)
+    assert len(primed) == 1
+    assert primed[0][0] is fake_direct
+    assert primed[0][2] == 1024 * 1024
+    assert primed[0][1] == ["tos16-up-useast5.tiktokcdn-us.com"]
+    assert primed[0][3] == {"log_label": "BG-DIRECT", "log_slow_ms": 1500.0, "skip_if_busy": True}
+
+    # Confirm main.py registers the callback
+    main_src = Path("main.py").read_text(encoding="utf-8")
+    assert "youtube_monitor.set_bypass_proxy_upload_callback(get_bypass_proxy_for_upload)" in main_src
+
+
+def test_prime_cdn_speedtest_uses_10s_write_timeout_and_supports_multi_rounds():
+    """_prime_cdn_speedtest must avoid 3.5s write-timeout kills and support 2x1MB warm rounds."""
+    seen = []
+
+    class _FakeResp:
+        status_code = 200
+
+    class _FakePool:
+        def post(self, url, **kw):
+            seen.append((url, len(kw.get("data") or b""), kw.get("timeout")))
+            return _FakeResp()
+
+    tiktok_vod_uploader._prime_cdn_speedtest(
+        _FakePool(),
+        ["tos19-up-useast5.tiktokcdn-us.com"],
+        1024 * 1024,
+        rounds=2,
+    )
+    assert len(seen) == 2
+    assert all(sz == 1024 * 1024 for _u, sz, _t in seen)
+    assert all(t == (10.0, 12.0) for _u, _sz, t in seen)
+
+
+def test_prime_cdn_speedtest_log_slow_ms_filters_fast_runs(monkeypatch):
+    """Background warms with log_slow_ms only emit debug logs when latency >= threshold."""
+    import log_engine
+
+    logged = []
+    monkeypatch.setattr(log_engine, "write_debug_log", lambda msg, source="APP": logged.append(msg))
+
+    class _FakeResp:
+        status_code = 200
+
+    class _FakePool:
+        def post(self, url, **kw):
+            return _FakeResp()
+
+    tiktok_vod_uploader._prime_cdn_speedtest(
+        _FakePool(),
+        ["tos19-up-useast5.tiktokcdn-us.com"],
+        1024,
+        rounds=1,
+        log_label="BG-PROXY",
+        log_slow_ms=999999.0,
+    )
+    assert logged == []
+
+    tiktok_vod_uploader._prime_cdn_speedtest(
+        _FakePool(),
+        ["tos19-up-useast5.tiktokcdn-us.com"],
+        1024,
+        rounds=1,
+        log_label="BG-PROXY",
+        log_slow_ms=0.0001,
+    )
+    assert any("BG-PROXY" in m and "SLOW" in m for m in logged)
+
+
+def test_spawn_cdn_preconnect_warms_two_rounds_on_first_cold_proxy(monkeypatch):
+    """First preconnect for a (mode, proxy, host) warms 2x1MB once; subsequent calls send HEAD only (no 1MB repeat)."""
+    import concurrent.futures
+    import types
+
+    calls = []
+    heads = []
+    fake_pool = types.SimpleNamespace(head=lambda url, **kw: heads.append(url))
+    monkeypatch.setattr(tiktok_vod_uploader, "format_proxy_url", lambda _cfg: "http://127.0.0.1:54321")
+    monkeypatch.setattr(tiktok_vod_uploader, "_get_proxy_http1_pool", lambda _u: fake_pool)
+    monkeypatch.setattr(tiktok_vod_uploader, "_pick_region_winner_host", lambda _px, h: h)
+    monkeypatch.setattr(tiktok_vod_uploader, "is_upload_busy", lambda cooldown_seconds=2.0: False)
+    monkeypatch.setattr(
+        tiktok_vod_uploader,
+        "_prime_cdn_speedtest",
+        lambda pool, hosts, payload_bytes=32768, **kw: calls.append((hosts, payload_bytes, kw.get("rounds"), kw.get("log_label"), kw.get("skip_if_busy"))),
+    )
+
+    class _SyncFuture:
+        def __init__(self, val):
+            self._val = val
+
+        def result(self):
+            return self._val
+
+    class _SyncExecutor:
+        def __init__(self, max_workers=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def submit(self, fn, *args, **kwargs):
+            return _SyncFuture(fn(*args, **kwargs))
+
+    class _SyncThread:
+        def __init__(self, target=None, daemon=None, **kw):
+            self._target = target
+
+        def start(self):
+            if self._target:
+                self._target()
+
+    monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", _SyncExecutor)
+    monkeypatch.setattr(tiktok_vod_uploader.threading, "Thread", _SyncThread)
+
+    class _DummyUploader:
+        proxy_cfg = {"server": "http://127.0.0.1:54321"}
+        direct_session = None
+
+        def _should_bypass_host(self, _h):
+            return False
+
+    saved = set(tiktok_vod_uploader._INITIAL_CWND_WARMED_KEYS)
+    try:
+        tiktok_vod_uploader._INITIAL_CWND_WARMED_KEYS.clear()
+        tiktok_vod_uploader._spawn_cdn_preconnect(_DummyUploader(), "tos19-up-useast5.tiktokcdn-us.com")
+        tiktok_vod_uploader._spawn_cdn_preconnect(_DummyUploader(), "tos19-up-useast5.tiktokcdn-us.com")
+    finally:
+        tiktok_vod_uploader._INITIAL_CWND_WARMED_KEYS.clear()
+        tiktok_vod_uploader._INITIAL_CWND_WARMED_KEYS.update(saved)
+
+    assert len(calls) == 1
+    assert calls[0] == (["tos19-up-useast5.tiktokcdn-us.com"], 1024 * 1024, 2, "PROXY-INIT", True)
+    assert len(heads) >= 2
+
+
+def test_warm_hosts_locked_to_region_winner_and_skips_when_upload_busy(monkeypatch):
+    """Proxies must only warm their own region winner (no US<->EU leak), and skip_if_busy stops POSTs."""
+    us_px = "http://us-proxy:8080"
+    eu_px = "http://eu-proxy:8080"
+    unknown_px = "http://new-proxy:8080"
+
+    monkeypatch.setattr(tiktok_vod_uploader, "_load_host_speed_cache_locked", lambda: None)
+    monkeypatch.setattr(
+        tiktok_vod_uploader,
+        "_LAST_UPLOAD_HOST_BY_PROXY",
+        {us_px: "tos16-up-useast5.tiktokcdn-us.com", eu_px: "tos-no1a19-up.tiktokcdn-eu.com"},
+    )
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_EWMA_MS", {})
+    monkeypatch.setattr(
+        tiktok_vod_uploader,
+        "_preferred_host_for_region",
+        lambda px, h: (
+            "tos19-up-useast5.tiktokcdn-us.com"
+            if (px == us_px and "useast5" in h)
+            else ("tos-no1a16-up.tiktokcdn-eu.com" if "no1a" in h else "tos16-up-useast5.tiktokcdn-us.com")
+        ),
+    )
+
+    assert tiktok_vod_uploader._get_warm_hosts_for_proxy(us_px, direct_mode=False) == ["tos19-up-useast5.tiktokcdn-us.com"]
+    assert tiktok_vod_uploader._get_warm_hosts_for_proxy(eu_px, direct_mode=False) == ["tos-no1a16-up.tiktokcdn-eu.com"]
+    assert tiktok_vod_uploader._get_warm_hosts_for_proxy(unknown_px, direct_mode=False) == []
+    direct_hosts = tiktok_vod_uploader._get_warm_hosts_for_proxy(None, direct_mode=True)
+    assert set(direct_hosts) == {"tos16-up-useast5.tiktokcdn-us.com", "tos-no1a16-up.tiktokcdn-eu.com"}
+
+    posts = []
+    monkeypatch.setattr(tiktok_vod_uploader, "is_upload_busy", lambda cooldown_seconds=2.0: True)
+
+    class _FakePool:
+        def post(self, url, **kw):
+            posts.append(url)
+            return type("_R", (), {"status_code": 200})()
+
+    tiktok_vod_uploader._prime_cdn_speedtest(
+        _FakePool(),
+        ["tos19-up-useast5.tiktokcdn-us.com"],
+        1024,
+        rounds=2,
+        skip_if_busy=True,
+    )
+    assert posts == []
+
+
+def test_warm_cdn_pools_for_mode_warms_direct_and_proxy(monkeypatch):
+    """Toggling bypass ON warms DIRECT winning hosts; toggling OFF warms each PROXY's own region winner."""
+    import ast
+    import threading
+
+    src = Path("main.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_warm_cdn_pools_for_mode")
+    ns = {}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "main.py", "exec"), ns)
+    warm_fn = ns["_warm_cdn_pools_for_mode"]
+
+    calls = []
+    direct_pool = object()
+    proxy_pool = object()
+    fake_vod = type(
+        "_FakeVod",
+        (),
+        {
+            "_SESSION_POOL_LOCK": threading.Lock(),
+            "_PROXY_HTTP1_POOL": {"http://127.0.0.1:8080": proxy_pool, "http://unknown:8080": object()},
+            "_get_direct_http_pool": staticmethod(lambda: direct_pool),
+            "_get_warm_hosts_for_proxy": staticmethod(
+                lambda px, direct_mode=False: (
+                    ["tos16-up-useast5.tiktokcdn-us.com"]
+                    if direct_mode
+                    else (["tos19-up-useast5.tiktokcdn-us.com"] if px == "http://127.0.0.1:8080" else [])
+                )
+            ),
+            "_prime_cdn_speedtest": staticmethod(
+                lambda pool, hosts, payload_bytes, **kw: calls.append((pool, hosts, payload_bytes, kw))
+            ),
+        },
+    )()
+
+    warm_fn(fake_vod, True)
+    warm_fn(fake_vod, False)
+
+    assert len(calls) == 2
+    assert calls[0][0] is direct_pool
+    assert calls[0][1] == ["tos16-up-useast5.tiktokcdn-us.com"]
+    assert calls[0][2] == 1024 * 1024 and calls[0][3] == {"rounds": 2, "log_label": "DIRECT", "skip_if_busy": True}
+    assert calls[1][0] is proxy_pool
+    assert calls[1][1] == ["tos19-up-useast5.tiktokcdn-us.com"]
+    assert calls[1][2] == 1024 * 1024 and calls[1][3] == {"rounds": 2, "log_label": "PROXY", "skip_if_busy": True}
 
 
 

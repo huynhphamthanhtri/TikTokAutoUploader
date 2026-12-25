@@ -62,6 +62,7 @@ def run_direct_upload(
     cancellation_event: Any = None,
     workspace_dir: Optional[Path] = None,
     schedule_time: Optional[int] = None,
+    bypass_proxy_for_upload: bool = False,
 ) -> UploadResult:
     """Thực thi quy trình đăng bài trực tiếp qua API (Engine 1).
     
@@ -109,8 +110,8 @@ def run_direct_upload(
         user_agent = (fingerprint.get("navigator") or {}).get("userAgent")
         tz_name = (fingerprint.get("timezone") or {}).get("name") or tz_name
 
-    # Luôn đi qua proxy của profile (đã bỏ hoàn toàn tính năng bypass proxy)
-    bypass_chunks = False
+    # Mặc định đi qua proxy của profile; chỉ bypass CDN upload khi người dùng gạt bật tùy chọn runtime
+    bypass_chunks = bool(bypass_proxy_for_upload)
 
     # 3.1. Pre-flight kiểm tra quyền lên lịch (nếu có yêu cầu schedule_time)
     if schedule_time is not None:
