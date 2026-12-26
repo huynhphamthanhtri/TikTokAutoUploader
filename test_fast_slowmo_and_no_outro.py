@@ -2899,6 +2899,8 @@ def test_prefetch_keeps_fresh_preferred_host_against_slower_overwrite(monkeypatc
     monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
     monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_BACKUP_CACHE", {})
     monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_INFLIGHT", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SELECT_BACKOFF", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SELECT_INFLIGHT", set())
     monkeypatch.setattr(tiktok_vod_uploader, "_spawn_cdn_preconnect", lambda *_a, **_kw: None)
     monkeypatch.setattr(tiktok_vod_uploader, "_spawn_region_host_probe", lambda *_a, **_kw: None)
     monkeypatch.setattr(
@@ -2959,6 +2961,7 @@ def test_prefetch_keeps_fresh_preferred_host_against_slower_overwrite(monkeypatc
             return {"vid": "vid_fresh_19", "upload_host": "tos19-up-useast5.tiktokcdn-us.com"}
 
     monkeypatch.setattr(tiktok_vod_uploader, "TikTokVodUploader", _SwapSuccessUploader)
+    tiktok_vod_uploader._HOST_SELECT_BACKOFF.clear()
     t_prev19 = _time.monotonic() - 10.0
     tiktok_vod_uploader._PREFETCH_APPLY_CACHE[ck] = (t_prev19, orig_ticket)
     res4 = tiktok_vod_uploader.prefetch_vod_apply(cookies, proxy_cfg=proxy_cfg, force_refresh_auth=False)
@@ -2975,6 +2978,8 @@ def test_prefetch_host_select_retries_up_to_3_times_for_preferred_host(monkeypat
     monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
     monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_BACKUP_CACHE", {})
     monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_INFLIGHT", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SELECT_BACKOFF", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SELECT_INFLIGHT", set())
     monkeypatch.setattr(tiktok_vod_uploader, "_spawn_cdn_preconnect", lambda *_a, **_kw: None)
     monkeypatch.setattr(tiktok_vod_uploader, "_spawn_region_host_probe", lambda *_a, **_kw: None)
     monkeypatch.setattr(
@@ -3135,6 +3140,8 @@ def test_bypass_mode_uses_direct_key_for_host_select_and_records(monkeypatch):
     monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
     monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_BACKUP_CACHE", {})
     monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_INFLIGHT", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SELECT_BACKOFF", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SELECT_INFLIGHT", set())
     monkeypatch.setattr(tiktok_vod_uploader, "_spawn_cdn_preconnect", lambda *_a, **_kw: None)
     monkeypatch.setattr(tiktok_vod_uploader, "_spawn_region_host_probe", lambda *_a, **_kw: None)
     monkeypatch.setattr(
@@ -3261,6 +3268,7 @@ def test_hot_prewarm_worker_warms_direct_pool_only_when_bypass_enabled(monkeypat
         "log_slow_ms": 1500.0,
         "skip_if_busy": True,
         "duplicate_eu_sockets": False,
+        "px_key_for_backoff": "direct",
     }
 
     # Confirm main.py registers the callback
@@ -3533,6 +3541,231 @@ def test_duplicate_eu_sockets_flag_and_nested_upload_busy_guard():
         # Inner VOD upload finished, outer Step 5 still running -> must stay busy!
         assert tiktok_vod_uploader.is_upload_busy(cooldown_seconds=0.0) is True
     assert tiktok_vod_uploader.is_upload_busy(cooldown_seconds=0.0) is False
+
+
+def test_host_select_miss_backoff_ladder_per_proxy_and_reset(monkeypatch):
+    """HostSelectMiss backs off 60s -> 300s -> 900s per proxy, throttles debug logs, dedupes sibling profiles, and resets on match or pref_host change."""
+    import log_engine
+
+    proxy_cfg = {"host": "127.0.0.1", "port": 18080}
+    c1 = {"sessionid": "sid_profile_a"}
+    c2 = {"sessionid": "sid_profile_b"}
+    pref_state = {"target": "tos-no1a19-up.tiktokcdn-eu.com"}
+    logged = []
+    calls = {"n": 0}
+    clock = {"now": 1000.0}
+    seq = {"hosts": ["tos-no1a16-up.tiktokcdn-eu.com"]}
+
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_BACKUP_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_INFLIGHT", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SELECT_BACKOFF", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SELECT_INFLIGHT", set())
+    monkeypatch.setattr(tiktok_vod_uploader, "_spawn_cdn_preconnect", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tiktok_vod_uploader, "_spawn_region_host_probe", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        tiktok_vod_uploader,
+        "_preferred_host_for_region",
+        lambda _px, h: pref_state["target"] if str(h).lower() != pref_state["target"].lower() else None,
+    )
+    monkeypatch.setattr(tiktok_vod_uploader.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(log_engine, "write_debug_log", lambda msg, source="APP": logged.append(msg))
+
+    class _FakeUploader:
+        def __init__(self, **_kw):
+            pass
+
+        def get_or_refresh_upload_auth(self, force_refresh=False):
+            return {"access_key_id": "ak"}, False
+
+        def step2_apply_upload(self, _auth):
+            idx = calls["n"]
+            calls["n"] += 1
+            hosts = seq["hosts"]
+            return {"vid": f"v{idx}", "upload_host": hosts[min(idx, len(hosts) - 1)]}
+
+    monkeypatch.setattr(tiktok_vod_uploader, "TikTokVodUploader", _FakeUploader)
+
+    # Miss #1 (profile A): 1 initial + 3 retries = 4 calls, logs miss=1 backoff=60s
+    tiktok_vod_uploader.prefetch_vod_apply(c1, proxy_cfg=proxy_cfg, force_refresh_auth=False)
+    assert calls["n"] == 4
+    assert len([m for m in logged if "HostSelectMiss" in m and "backoff=60s" in m]) == 1
+
+    # Sibling profile B on the SAME proxy at +10s: must NOT retry (only 1 initial call, no new miss log)
+    clock["now"] = 1010.0
+    tiktok_vod_uploader.prefetch_vod_apply(c2, proxy_cfg=proxy_cfg, force_refresh_auth=False)
+    assert calls["n"] == 5
+    assert len([m for m in logged if "HostSelectMiss" in m]) == 1
+
+    # After 60s -> Miss #2: retries run again, backoff escalates to 300s
+    clock["now"] = 1060.5
+    tiktok_vod_uploader.prefetch_vod_apply(c1, proxy_cfg=proxy_cfg, force_refresh_auth=False)
+    assert calls["n"] == 9
+    assert len([m for m in logged if "HostSelectMiss" in m and "backoff=300s" in m]) == 1
+
+    # At +200s (still < 300s) -> skipped
+    clock["now"] = 1260.0
+    tiktok_vod_uploader.prefetch_vod_apply(c2, proxy_cfg=proxy_cfg, force_refresh_auth=False)
+    assert calls["n"] == 10
+
+    # After 300s -> Miss #3: backoff escalates to 900s
+    clock["now"] = 1361.0
+    tiktok_vod_uploader.prefetch_vod_apply(c1, proxy_cfg=proxy_cfg, force_refresh_auth=False)
+    assert calls["n"] == 14
+    assert len([m for m in logged if "HostSelectMiss" in m and "backoff=900s" in m]) == 1
+
+    # After 900s -> Miss #4: stays at 900s cap
+    clock["now"] = 2262.0
+    tiktok_vod_uploader.prefetch_vod_apply(c1, proxy_cfg=proxy_cfg, force_refresh_auth=False)
+    assert calls["n"] == 18
+    # Logs again because elapsed >= HOST_SELECT_LOG_INTERVAL_SECONDS (900s)
+    assert len([m for m in logged if "HostSelectMiss" in m and "miss=4 backoff=900s" in m]) == 1
+
+    # Recovery: pref_host changes (e.g., HostProbe flipped winner) -> retries immediately even inside 900s window
+    clock["now"] = 2270.0
+    pref_state["target"] = "tos-no1a16-up.tiktokcdn-eu.com"
+    seq["hosts"] = ["tos-no1a19-up.tiktokcdn-eu.com", "tos-no1a16-up.tiktokcdn-eu.com"]
+    calls["n"] = 0
+    tiktok_vod_uploader.prefetch_vod_apply(c1, proxy_cfg=proxy_cfg, force_refresh_auth=False)
+    assert calls["n"] == 2
+    assert len([m for m in logged if "HostSelect]" in m]) == 1
+    assert tiktok_vod_uploader._HOST_SELECT_BACKOFF == {}
+
+
+def test_host_select_single_flight_blocks_concurrent_sibling_retries(monkeypatch):
+    """When one profile on a proxy is already executing HostSelect retries, a sibling profile on the same proxy keeps its first ticket."""
+    import threading
+
+    proxy_cfg = {"host": "127.0.0.1", "port": 18081}
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"a": 0, "b": 0}
+
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_APPLY_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_BACKUP_CACHE", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PREFETCH_INFLIGHT", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SELECT_BACKOFF", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "_HOST_SELECT_INFLIGHT", set())
+    monkeypatch.setattr(tiktok_vod_uploader, "_spawn_cdn_preconnect", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tiktok_vod_uploader, "_spawn_region_host_probe", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        tiktok_vod_uploader,
+        "_preferred_host_for_region",
+        lambda _px, h: "tos19-up-useast5.tiktokcdn-us.com" if "tos16" in str(h) else None,
+    )
+
+    class _FakeUploader:
+        def __init__(self, session_cookies, **_kw):
+            self._who = "a" if session_cookies["sessionid"] == "a" else "b"
+
+        def get_or_refresh_upload_auth(self, force_refresh=False):
+            return {"access_key_id": "ak"}, False
+
+        def step2_apply_upload(self, _auth):
+            calls[self._who] += 1
+            if self._who == "a" and calls["a"] == 2:
+                entered.set()
+                release.wait(timeout=3.0)
+            return {"vid": f"{self._who}_{calls[self._who]}", "upload_host": "tos16-up-useast5.tiktokcdn-us.com"}
+
+    monkeypatch.setattr(tiktok_vod_uploader, "TikTokVodUploader", _FakeUploader)
+
+    t_a = threading.Thread(target=lambda: tiktok_vod_uploader.prefetch_vod_apply({"sessionid": "a"}, proxy_cfg=proxy_cfg))
+    t_a.start()
+    assert entered.wait(timeout=3.0)
+    # While A is inside retry #1, B runs and must only issue 1 initial ticket
+    res_b = tiktok_vod_uploader.prefetch_vod_apply({"sessionid": "b"}, proxy_cfg=proxy_cfg)
+    assert res_b["vid"] == "b_1"
+    assert calls["b"] == 1
+    release.set()
+    t_a.join(timeout=3.0)
+    assert calls["a"] == 4
+    assert tiktok_vod_uploader._HOST_SELECT_INFLIGHT == set()
+
+
+def test_bg_warm_slow_host_backoff_hysteresis_and_recovery(monkeypatch):
+    """BG-PROXY/BG-DIRECT slows >3000ms/failed hosts to 60s, holds state in 2000-3000ms band, and recovers <2000ms."""
+    import log_engine
+
+    monkeypatch.setattr(tiktok_vod_uploader, "_BG_WARM_HOST_STATE", {})
+    logged = []
+    monkeypatch.setattr(log_engine, "write_debug_log", lambda msg, source="APP": logged.append(msg))
+    px = "http://127.0.0.1:28080"
+    host = "tos-no1a16-up.tiktokcdn-eu.com"
+
+    # Healthy host -> next_due_at stays 0.0 (never drifts past 20s worker tick)
+    assert tiktok_vod_uploader._record_bg_warm_result(px, host, 1200.0, failed=False, now_m=100.0) == 20.0
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=100.0) == [host]
+
+    # Slow (>3000ms) -> backs off to 60s
+    assert tiktok_vod_uploader._record_bg_warm_result(px, host, 4200.0, failed=False, now_m=120.0) == 60.0
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=140.0) == []
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=179.9) == []
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=180.0) == [host]
+
+    # Hysteresis band (2000..3000ms) while already slow -> stays at 60s
+    assert tiktok_vod_uploader._record_bg_warm_result(px, host, 2500.0, failed=False, now_m=180.0) == 60.0
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=200.0) == []
+
+    # Recovery (<2000ms) -> immediately back to 20s
+    assert tiktok_vod_uploader._record_bg_warm_result(px, host, 1400.0, failed=False, now_m=240.0) == 20.0
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=240.0) == [host]
+
+    # Network failure via _prime_cdn_speedtest with px_key_for_backoff -> backs off to 60s
+    class _FailPool:
+        def post(self, url, **kw):
+            raise ConnectionError("reset by peer")
+
+    tiktok_vod_uploader._prime_cdn_speedtest(
+        _FailPool(),
+        [host],
+        512,
+        rounds=1,
+        log_label="BG-PROXY",
+        log_slow_ms=1500.0,
+        duplicate_eu_sockets=False,
+        px_key_for_backoff=px,
+    )
+    now_after = tiktok_vod_uploader.time.monotonic()
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=now_after + 20.0) == []
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=now_after + 65.0) == [host]
+    assert any("fail" in m for m in logged)
+
+
+def test_oneshot_error_log_does_not_double_wrap_prefix(tmp_path, monkeypatch):
+    """Regression: 1-Shot failure log must not repeat '1-Shot Step 3+4 thất bại (1-Shot Step 3+4 thất bại: ...)'."""
+    vid = tmp_path / "err_1shot.mp4"
+    vid.write_bytes(b"z" * (2 * 1024 * 1024))
+    logs = []
+    up = tiktok_vod_uploader.TikTokVodUploader(
+        {"sessionid": "sid"},
+        status_callback=lambda m: logs.append(m),
+        use_session_pool=False,
+    )
+    monkeypatch.setattr(up, "consume_prefetched_apply_pair", lambda wait_timeout=5.0: [
+        {"upload_host": "tos-no1a16-up.tiktokcdn-eu.com", "store_uri": "u1", "store_auth": "a1", "vid": "v1"},
+    ])
+    monkeypatch.setattr(up, "get_or_refresh_upload_auth", lambda force_refresh=False: ({"session_token": "tok", "secret_access_key": "sak", "user_id": "1"}, True))
+    monkeypatch.setattr(
+        up,
+        "step34_merged_single_shot",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            tiktok_vod_uploader.VodUploadError(
+                "1-Shot Step 3+4 thất bại: ('Connection aborted.', ConnectionAbortedError(10053, 'aborted'))"
+            )
+        ),
+    )
+    try:
+        up.upload_video(str(vid))
+        assert False, "Expected VodUploadError"
+    except tiktok_vod_uploader.VodUploadError:
+        pass
+    assert len(logs) >= 1
+    err_lines = [m for m in logs if "1-Shot Step 3+4 thất bại" in m]
+    assert len(err_lines) == 1
+    assert err_lines[0].count("1-Shot Step 3+4 thất bại") == 1
+    assert "ConnectionAbortedError(10053" in err_lines[0]
+
 
 
 

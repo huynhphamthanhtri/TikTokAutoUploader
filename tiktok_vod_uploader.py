@@ -95,7 +95,13 @@ STS_AUTH_CACHE_TTL_SECONDS = 600.0    # 10 phút
 APPLY_PREFETCH_TTL_SECONDS = 120.0    # 2 phút cho StoreUri đã khởi tạo sẵn
 APPLY_PREFETCH_KEEP_PREFERRED_SECONDS = 90.0  # Giữ vé host thắng còn tươi, tránh refresh nền đè bằng host thua
 HOST_SELECT_MAX_RETRIES = 3           # Tối đa 3 lần xin lại vé nền khi rơi vào host thua (hạ xác suất hụt 25% -> 6.25%)
+HOST_SELECT_BACKOFF_STEPS_SECONDS = (60.0, 300.0, 900.0)  # Backoff theo (proxy, pref_host): 60s -> 5p -> 15p
+HOST_SELECT_LOG_INTERVAL_SECONDS = 900.0  # Giãn log HostSelectMiss lặp lại trong debug.log tối đa 1 lần / 15 phút
 HOST_BANDWIDTH_PRIME_TTL_SECONDS = 90.0  # Làm nóng cwnd 3 socket mỗi 90s
+BG_WARM_NORMAL_INTERVAL_SECONDS = 20.0
+BG_WARM_SLOW_INTERVAL_SECONDS = 60.0
+BG_WARM_SLOW_THRESHOLD_MS = 3000.0
+BG_WARM_RECOVER_THRESHOLD_MS = 2000.0
 DIRECT_SO_SNDBUF_BYTES = 4 * 1024 * 1024 # 4 MB TCP send buffer cho direct CDN pool
 RAM_READ_MAX_BYTES = 32 * 1024 * 1024    # <= 32 MB: đọc thẳng 1 lần vào RAM thay vì seek mỗi luồng
 
@@ -118,6 +124,9 @@ _HOST_EWMA_META: Dict[Tuple[str, str], Dict[str, Any]] = {}  # {samples, source,
 _HOST_PROBE_AT: Dict[Tuple[str, str], float] = {}  # (proxy_id, region) -> epoch
 _HOST_PROBE_INFLIGHT: set = set()
 _PRIMED_HOST_TS: Dict[str, float] = {}
+_HOST_SELECT_BACKOFF: Dict[Tuple[str, str], Dict[str, Any]] = {}  # (proxy_id, pref_host_lower) -> {miss_count, next_retry_at, last_log_at, last_backoff_s}
+_HOST_SELECT_INFLIGHT: set = set()  # (proxy_id, pref_host_lower) — chỉ 1 profile/proxy chạy retry tại 1 thời điểm
+_BG_WARM_HOST_STATE: Dict[Tuple[str, str], Dict[str, Any]] = {}  # (proxy_id, host_lower) -> {next_due_at, slow, last_ms}
 _INITIAL_CWND_WARMED_KEYS: set = set()
 
 _ACTIVE_UPLOAD_LOCK = threading.Lock()
@@ -568,6 +577,62 @@ def _get_warm_hosts_for_proxy(proxy_url: Optional[str], *, direct_mode: bool = F
     return [winner] if winner else []
 
 
+def _filter_due_bg_warm_hosts(
+    px_key: Optional[str],
+    hosts: List[str],
+    now_m: Optional[float] = None,
+) -> List[str]:
+    """Lọc danh sách host nền đã đến hạn bơm nóng theo backoff của từng (proxy, host)."""
+    if not hosts:
+        return []
+    px_id = _proxy_cache_id(str(px_key or "direct"))
+    cur_m = time.monotonic() if now_m is None else float(now_m)
+    due: List[str] = []
+    with _SESSION_POOL_LOCK:
+        for h in hosts:
+            hs = str(h or "").strip()
+            if not hs:
+                continue
+            st = _BG_WARM_HOST_STATE.get((px_id, hs.lower()))
+            if st is None or cur_m >= float(st.get("next_due_at") or 0.0):
+                due.append(hs)
+    return due
+
+
+def _record_bg_warm_result(
+    px_key: Optional[str],
+    host: str,
+    last_ms: float,
+    *,
+    failed: bool = False,
+    now_m: Optional[float] = None,
+) -> float:
+    """Cập nhật trạng thái chậm/hồi cho (proxy, host) và trả về nhịp bơm nóng tiếp theo (20s hoặc 60s)."""
+    hs = str(host or "").strip()
+    if not hs:
+        return BG_WARM_NORMAL_INTERVAL_SECONDS
+    px_id = _proxy_cache_id(str(px_key or "direct"))
+    key = (px_id, hs.lower())
+    cur_m = time.monotonic() if now_m is None else float(now_m)
+    with _SESSION_POOL_LOCK:
+        prev = _BG_WARM_HOST_STATE.get(key) or {}
+        was_slow = bool(prev.get("slow", False))
+        if failed or float(last_ms) > BG_WARM_SLOW_THRESHOLD_MS:
+            is_slow = True
+        elif was_slow and float(last_ms) < BG_WARM_RECOVER_THRESHOLD_MS:
+            is_slow = False
+        else:
+            is_slow = was_slow
+        interval_s = BG_WARM_SLOW_INTERVAL_SECONDS if is_slow else BG_WARM_NORMAL_INTERVAL_SECONDS
+        # Host khỏe đặt next_due_at=0.0 để nhịp 20s của _hot_prewarm_worker không bị trượt vì thời gian upload 1MB.
+        _BG_WARM_HOST_STATE[key] = {
+            "next_due_at": (cur_m + BG_WARM_SLOW_INTERVAL_SECONDS) if is_slow else 0.0,
+            "slow": is_slow,
+            "last_ms": float(last_ms),
+        }
+    return interval_s
+
+
 def _prime_cdn_speedtest(
     pool: requests.Session,
     hosts: List[str],
@@ -578,6 +643,7 @@ def _prime_cdn_speedtest(
     log_slow_ms: float = 0.0,
     skip_if_busy: bool = False,
     duplicate_eu_sockets: bool = True,
+    px_key_for_backoff: str = "",
 ) -> None:
     """Làm nóng TCP cwnd trên đúng host đích bằng endpoint ?speedtest (không tốn vé ApplyUploadInner)."""
     from concurrent.futures import ThreadPoolExecutor
@@ -595,6 +661,8 @@ def _prime_cdn_speedtest(
             try:
                 pool.head(f"https://{hs}/", timeout=(5.0, 6.0))
             except Exception as exc:
+                if px_key_for_backoff:
+                    _record_bg_warm_result(px_key_for_backoff, hs, 0.0, failed=True)
                 try:
                     from log_engine import write_debug_log
                     write_debug_log(f"[VOD][WarmCDN] HEAD fail {hs}: {exc}", source="APP")
@@ -602,6 +670,7 @@ def _prime_cdn_speedtest(
                     pass
             return
         last_ms = 0.0
+        failed = False
         for r_idx in range(1, n_rounds + 1):
             if skip_if_busy and is_upload_busy():
                 return
@@ -612,24 +681,37 @@ def _prime_cdn_speedtest(
                 last_ms = (time.perf_counter() - t0) * 1000.0
                 code = int(getattr(resp, "status_code", 0) or 0)
                 if code >= 400:
+                    failed = True
                     try:
                         from log_engine import write_debug_log
                         write_debug_log(f"[VOD][WarmCDN] HTTP {code} {hs} r{r_idx}/{n_rounds} ({last_ms:.0f}ms)", source="APP")
                     except Exception:
                         pass
             except Exception as exc:
+                if px_key_for_backoff:
+                    _record_bg_warm_result(px_key_for_backoff, hs, last_ms, failed=True)
                 try:
                     from log_engine import write_debug_log
                     write_debug_log(f"[VOD][WarmCDN] fail {hs} r{r_idx}/{n_rounds}: {exc}", source="APP")
                 except Exception:
                     pass
                 return
+        next_interval_s = (
+            _record_bg_warm_result(px_key_for_backoff, hs, last_ms, failed=failed)
+            if px_key_for_backoff
+            else 0.0
+        )
         if log_label and (log_slow_ms <= 0.0 or last_ms >= log_slow_ms):
             try:
                 from log_engine import write_debug_log
                 status_tag = "SLOW" if log_slow_ms > 0.0 else "OK"
+                next_suffix = (
+                    f" next={next_interval_s:.0f}s"
+                    if (px_key_for_backoff and next_interval_s > BG_WARM_NORMAL_INTERVAL_SECONDS)
+                    else ""
+                )
                 write_debug_log(
-                    f"[VOD][WarmCDN] {log_label} {_short_upload_host_label(hs)} {n_rounds}x{payload_bytes // 1024}KB {status_tag} (last={last_ms:.0f}ms)",
+                    f"[VOD][WarmCDN] {log_label} {_short_upload_host_label(hs)} {n_rounds}x{payload_bytes // 1024}KB {status_tag} (last={last_ms:.0f}ms){next_suffix}",
                     source="APP",
                 )
             except Exception:
@@ -975,41 +1057,88 @@ def prefetch_vod_apply(
             if (not prime_bandwidth and upload_host and not hasattr(uploader.step2_apply_upload, "assert_called"))
             else None
         )
+        select_px_id = _proxy_cache_id(select_px_key)
+        if not pref_host and upload_host:
+            with _PREFETCH_APPLY_LOCK:
+                _HOST_SELECT_BACKOFF.pop((select_px_id, upload_host.lower()), None)
         if pref_host:
-            _matched_pref = False
-            _retries_used = 0
-            for _retry_i in range(1, HOST_SELECT_MAX_RETRIES + 1):
-                _retries_used = _retry_i
+            _select_key = (select_px_id, pref_host.lower())
+            _should_retry_select = False
+            with _PREFETCH_APPLY_LOCK:
+                # Đổi host thắng (vd từ HostProbe mới) thì xóa backoff cũ để thử ngay.
+                _stale_keys = [k for k in _HOST_SELECT_BACKOFF if k[0] == select_px_id and k[1] != _select_key[1]]
+                for _sk in _stale_keys:
+                    _HOST_SELECT_BACKOFF.pop(_sk, None)
+                _bs = _HOST_SELECT_BACKOFF.get(_select_key)
+                _now_sel = time.monotonic()
+                _cooldown_ok = (_bs is None) or (_now_sel >= float(_bs.get("next_retry_at") or 0.0))
+                if _cooldown_ok and _select_key not in _HOST_SELECT_INFLIGHT:
+                    _HOST_SELECT_INFLIGHT.add(_select_key)
+                    _should_retry_select = True
+            if _should_retry_select:
+                _matched_pref = False
+                _retries_used = 0
                 try:
-                    cand_data = uploader.step2_apply_upload(auth_data)
-                    cand_host = str(cand_data.get("upload_host") or "").strip()
-                    if cand_host.lower() == pref_host.lower():
-                        _old_h = upload_host
-                        apply_data = cand_data
-                        upload_host = cand_host
-                        _matched_pref = True
+                    for _retry_i in range(1, HOST_SELECT_MAX_RETRIES + 1):
+                        _retries_used = _retry_i
                         try:
-                            from log_engine import write_debug_log
-                            write_debug_log(
-                                f"[VOD][HostSelect] {_proxy_cache_id(px_key)}: {_short_upload_host_label(_old_h)} -> {_short_upload_host_label(upload_host)} (r{_retry_i})",
-                                source="APP",
-                            )
+                            cand_data = uploader.step2_apply_upload(auth_data)
+                            cand_host = str(cand_data.get("upload_host") or "").strip()
+                            if cand_host.lower() == pref_host.lower():
+                                _old_h = upload_host
+                                apply_data = cand_data
+                                upload_host = cand_host
+                                _matched_pref = True
+                                with _PREFETCH_APPLY_LOCK:
+                                    _HOST_SELECT_BACKOFF.pop(_select_key, None)
+                                try:
+                                    from log_engine import write_debug_log
+                                    write_debug_log(
+                                        f"[VOD][HostSelect] {_proxy_cache_id(px_key)}: {_short_upload_host_label(_old_h)} -> {_short_upload_host_label(upload_host)} (r{_retry_i})",
+                                        source="APP",
+                                    )
+                                except Exception:
+                                    pass
+                                if upload_host != known_host:
+                                    _spawn_cdn_preconnect(uploader, upload_host)
+                                break
                         except Exception:
-                            pass
-                        if upload_host != known_host:
-                            _spawn_cdn_preconnect(uploader, upload_host)
-                        break
-                except Exception:
-                    break
-            if not _matched_pref:
-                try:
-                    from log_engine import write_debug_log
-                    write_debug_log(
-                        f"[VOD][HostSelectMiss] {_proxy_cache_id(px_key)}: thử {_retries_used}/{HOST_SELECT_MAX_RETRIES} vẫn chưa ra {_short_upload_host_label(pref_host)} (hiện {_short_upload_host_label(upload_host)})",
-                        source="APP",
-                    )
-                except Exception:
-                    pass
+                            break
+                    if not _matched_pref:
+                        _should_log_miss = False
+                        _miss_count = 1
+                        _backoff_s = HOST_SELECT_BACKOFF_STEPS_SECONDS[0]
+                        with _PREFETCH_APPLY_LOCK:
+                            _prev_bs = _HOST_SELECT_BACKOFF.get(_select_key) or {}
+                            _miss_count = int(_prev_bs.get("miss_count") or 0) + 1
+                            _tier_idx = min(_miss_count - 1, len(HOST_SELECT_BACKOFF_STEPS_SECONDS) - 1)
+                            _backoff_s = HOST_SELECT_BACKOFF_STEPS_SECONDS[_tier_idx]
+                            _prev_backoff_s = float(_prev_bs.get("last_backoff_s") or 0.0)
+                            _last_log_at = float(_prev_bs.get("last_log_at") or 0.0)
+                            _now_miss = time.monotonic()
+                            _should_log_miss = (
+                                _miss_count == 1
+                                or _backoff_s != _prev_backoff_s
+                                or (_now_miss - _last_log_at) >= HOST_SELECT_LOG_INTERVAL_SECONDS
+                            )
+                            _HOST_SELECT_BACKOFF[_select_key] = {
+                                "miss_count": _miss_count,
+                                "next_retry_at": _now_miss + _backoff_s,
+                                "last_log_at": _now_miss if _should_log_miss else _last_log_at,
+                                "last_backoff_s": _backoff_s,
+                            }
+                        if _should_log_miss:
+                            try:
+                                from log_engine import write_debug_log
+                                write_debug_log(
+                                    f"[VOD][HostSelectMiss] {_proxy_cache_id(px_key)}: thử {_retries_used}/{HOST_SELECT_MAX_RETRIES} vẫn chưa ra {_short_upload_host_label(pref_host)} (hiện {_short_upload_host_label(upload_host)}) | miss={_miss_count} backoff={_backoff_s:.0f}s",
+                                    source="APP",
+                                )
+                            except Exception:
+                                pass
+                finally:
+                    with _PREFETCH_APPLY_LOCK:
+                        _HOST_SELECT_INFLIGHT.discard(_select_key)
         keep_existing = False
         now_ts = time.monotonic()
         with _PREFETCH_APPLY_LOCK:
@@ -2114,7 +2243,13 @@ class TikTokVodUploader:
                 timings["oneshot_used"] = True
                 timings["oneshot_error"] = str(oneshot_err)[:160]
                 timings["primary_error"] = timings["oneshot_error"]
-                self._log(f"1-Shot Step 3+4 thất bại ({oneshot_err}) — dừng, không bắn vé phụ / không xin lại vé.")
+                _err_txt = str(oneshot_err)
+                _err_log = (
+                    _err_txt
+                    if _err_txt.startswith("1-Shot Step 3+4 thất bại:")
+                    else f"1-Shot Step 3+4 thất bại: {_err_txt}"
+                )
+                self._log(f"{_err_log} — dừng, không bắn vé phụ / không xin lại vé.")
                 if isinstance(oneshot_err, VodUploadError):
                     raise
                 raise VodUploadError(f"1-Shot Step 3+4 thất bại: {oneshot_err}") from oneshot_err

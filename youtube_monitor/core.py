@@ -2638,6 +2638,7 @@ def _hot_prewarm_worker(run_gen):
                                 with _vod_mod._SESSION_POOL_LOCK:
                                     pools = list(_vod_mod._PROXY_HTTP1_POOL.items())
                                 _get_warm_hosts_fn = getattr(_vod_mod, "_get_warm_hosts_for_proxy", None)
+                                _filter_due_fn = getattr(_vod_mod, "_filter_due_bg_warm_hosts", None)
                                 for _px_url, _pool in pools:
                                     if _pool is None:
                                         continue
@@ -2648,6 +2649,8 @@ def _hot_prewarm_worker(run_gen):
                                         if callable(_get_warm_hosts_fn)
                                         else []
                                     )
+                                    if callable(_filter_due_fn) and target_hosts:
+                                        target_hosts = _filter_due_fn(_px_url, target_hosts, now_m=now_m)
                                     if not target_hosts:
                                         continue
                                     _vod_mod._prime_cdn_speedtest(
@@ -2658,6 +2661,7 @@ def _hot_prewarm_worker(run_gen):
                                         log_slow_ms=1500.0,
                                         skip_if_busy=True,
                                         duplicate_eu_sockets=False,
+                                        px_key_for_backoff=str(_px_url),
                                     )
                                 if _is_bypass_proxy_upload_enabled() and not (callable(_upload_busy_fn) and _upload_busy_fn()):
                                     direct_pool = _vod_mod._get_direct_http_pool()
@@ -2667,6 +2671,8 @@ def _hot_prewarm_worker(run_gen):
                                             if callable(_get_warm_hosts_fn)
                                             else ["tos16-up-useast5.tiktokcdn-us.com"]
                                         )
+                                        if callable(_filter_due_fn) and direct_hosts:
+                                            direct_hosts = _filter_due_fn("direct", direct_hosts, now_m=now_m)
                                         if direct_hosts:
                                             _vod_mod._prime_cdn_speedtest(
                                                 direct_pool,
@@ -2676,6 +2682,7 @@ def _hot_prewarm_worker(run_gen):
                                                 log_slow_ms=1500.0,
                                                 skip_if_busy=True,
                                                 duplicate_eu_sockets=False,
+                                                px_key_for_backoff="direct",
                                             )
                                 # Giữ nóng TLS + edge backend API Step 5 (_PROXY_SESSION_POOL -> /api/v1/...) mỗi 20s
                                 with _vod_mod._SESSION_POOL_LOCK:

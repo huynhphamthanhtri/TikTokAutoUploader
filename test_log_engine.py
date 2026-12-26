@@ -423,6 +423,47 @@ class TestConciseUiAndDebugLog(unittest.TestCase):
             ret = main._wait_upload_pacing_delay("P1", cancel_event=ev)
             self.assertTrue(1.5 <= ret <= 2.0)
 
+    def test_vod_connection_aborted_shows_single_ui_line_keeps_debug_detail(self):
+        """Regression (uk.2611kgcog 08:00:48): collapse 3 VOD error lines to 1 UI line while keeping full traceback/10053 in debug.log."""
+        import main
+
+        raw_1shot = (
+            "[uk.2611kgcog] 1-Shot Step 3+4 thất bại: ('Connection aborted.', "
+            "ConnectionAbortedError(10053, 'An established connection was aborted by the software in your host machine', None, 10053, None)) "
+            "— dừng, không bắn vé phụ / không xin lại vé."
+        )
+        raw_vod = (
+            "[uk.2611kgcog] Lỗi tải lên VOD: 1-Shot Step 3+4 thất bại: ('Connection aborted.', "
+            "ConnectionAbortedError(10053, 'An established connection was aborted by the software in your host machine', None, 10053, None))"
+        )
+        summary_line = "[uk.2611kgcog] Đăng lỗi: 遅刻したスバル.mp4 — lỗi mạng/kết nối"
+
+        self.assertFalse(should_show_in_ui(raw_1shot))
+        self.assertFalse(should_show_in_ui(raw_vod))
+        self.assertFalse(should_show_in_ui("[uk.2611kgcog] Phiên đăng nhập hết hạn: token expired"))
+        self.assertFalse(should_show_in_ui("[uk.2611kgcog] Tài khoản bị tạm khóa đăng: blocked"))
+        self.assertFalse(should_show_in_ui("[uk.2611kgcog] TikTok từ chối xuất bản: bad caption"))
+        self.assertFalse(should_show_in_ui("[uk.2611kgcog] Lỗi ngoại lệ trong Direct API Uploader: boom"))
+        self.assertTrue(should_show_in_ui(summary_line))
+
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                log_path = Path(td) / "logs" / "debug.log"
+                configure_debug_file_logger(log_path)
+                fake_engine = MagicMock()
+                with patch("log_engine.get_log_engine", return_value=fake_engine):
+                    main.update_status(raw_1shot)
+                    main.update_status(raw_vod)
+                    main.update_status(summary_line)
+
+                posted = [c[0][0] for c in fake_engine.post_log.call_args_list]
+                self.assertEqual(posted, [summary_line])
+                debug_txt = log_path.read_text(encoding="utf-8")
+                self.assertIn("ConnectionAbortedError(10053", debug_txt)
+                self.assertIn("Lỗi tải lên VOD:", debug_txt)
+            finally:
+                reset_debug_file_logger()
+
 
 if __name__ == "__main__":
     unittest.main()
