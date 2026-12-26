@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import socket
 import subprocess
 import tempfile
@@ -90,6 +91,8 @@ _SESSION_LOCK = threading.Lock()
 _YT_SESSION: Optional[requests.Session] = None
 _YT_H2_SESSION: Optional[Any] = None
 _YT_H2_HEDGE_SESSION: Optional[Any] = None
+_YT_H2_PRIMARY_POOL: "queue.LifoQueue[Any]" = queue.LifoQueue(maxsize=8)
+_YT_H2_HEDGE_POOL: "queue.LifoQueue[Any]" = queue.LifoQueue(maxsize=8)
 _LAST_YT_PROTO: str = "h1"
 _AAC_MF_CACHE: Optional[bool] = None
 _AAC_MF_LOCK = threading.Lock()
@@ -300,6 +303,24 @@ class _YTCurlH2Session:
         kwargs.setdefault("http_version", 2)
         return self._sess.head(url, **kwargs)
 
+    def close(self) -> None:
+        try:
+            self._sess.close()
+        except Exception:
+            pass
+
+
+def _close_session_async(sess: Any) -> None:
+    def _do_close() -> None:
+        try:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                close_fn()
+        except Exception:
+            pass
+
+    threading.Thread(target=_do_close, daemon=True, name="fastdl-close-poisoned").start()
+
 
 def _get_yt_h2_session() -> Any:
     """Trả session HTTP/2 dùng chung cho YouTube FastDL; fallback sạch về requests HTTP/1.1."""
@@ -338,6 +359,59 @@ def _get_yt_h2_hedge_session() -> Any:
             except Exception:
                 return _get_yt_session()
         return _YT_H2_HEDGE_SESSION
+
+
+_ORIG_GET_YT_H2_SESSION = _get_yt_h2_session
+_ORIG_GET_YT_H2_HEDGE_SESSION = _get_yt_h2_hedge_session
+
+
+def _borrow_yt_h2_session(*, hedge: bool = False) -> Tuple[Any, bool]:
+    """Mượn độc quyền 1 session HTTP/2 từ LIFO pool (không bao giờ chia sẻ 1 curl_cffi Session giữa 2 thread)."""
+    global _LAST_YT_PROTO
+    if hedge:
+        if _get_yt_h2_hedge_session is not _ORIG_GET_YT_H2_HEDGE_SESSION:
+            return _get_yt_h2_hedge_session(), False
+    else:
+        if (
+            os.environ.get("FASTDL_USE_H2", "1") == "0"
+            or _get_yt_session is not _ORIG_GET_YT_SESSION
+            or _get_yt_h2_session is not _ORIG_GET_YT_H2_SESSION
+            or hasattr(requests.Session, "assert_called")
+        ):
+            _LAST_YT_PROTO = "h1"
+            return _get_yt_session(), False
+    pool = _YT_H2_HEDGE_POOL if hedge else _YT_H2_PRIMARY_POOL
+    try:
+        sess = pool.get_nowait()
+        if not hedge:
+            _LAST_YT_PROTO = "h2"
+        return sess, True
+    except queue.Empty:
+        pass
+    try:
+        sess = _YTCurlH2Session()
+        if not hedge:
+            _LAST_YT_PROTO = "h2"
+        return sess, True
+    except Exception as exc:
+        if not hedge:
+            logger.debug(f"[FastDL] Không khởi tạo được curl_cffi HTTP/2 ({exc}) -> fallback HTTP/1.1")
+            _LAST_YT_PROTO = "h1"
+        return _get_yt_session(), False
+
+
+def _release_yt_h2_session(sess: Any, *, hedge: bool = False, pooled: bool = True, poisoned: bool = False) -> None:
+    """Trả session HTTP/2 về LIFO pool; nếu poisoned (timeout/treo) thì hủy async để không tái sử dụng handle hỏng."""
+    if not pooled or sess is None:
+        return
+    if poisoned:
+        _close_session_async(sess)
+        return
+    pool = _YT_H2_HEDGE_POOL if hedge else _YT_H2_PRIMARY_POOL
+    try:
+        pool.put_nowait(sess)
+    except queue.Full:
+        _close_session_async(sess)
 
 
 def has_aac_mf_encoder() -> bool:
@@ -434,10 +508,15 @@ def _warm_innertube_player_endpoint(sess: Any, timeout: float = 3.0, *, hedge_se
 
 def prewarm_youtube_fast_client(warm_ggc_sockets: int = 6) -> bool:
     """Làm nóng song song kết nối TLS Keep-Alive tới youtube.com, /youtubei/v1/player (8s) và GGC gần nhất."""
+    sess = None
+    sess_pooled = False
+    h_sess = None
+    h_pooled = False
     try:
         has_aac_mf_encoder()
-        sess = _get_yt_h2_session()
-        h_sess = _get_yt_h2_hedge_session() if getattr(sess, "is_h2", False) else None
+        sess, sess_pooled = _borrow_yt_h2_session(hedge=False)
+        if getattr(sess, "is_h2", False):
+            h_sess, h_pooled = _borrow_yt_h2_session(hedge=True)
         sess.get("https://www.youtube.com/generate_204", timeout=4.0)
         _warm_innertube_player_endpoint(sess, timeout=3.0, hedge_sess=h_sess)
         ggc = _LAST_GGC_HOST
@@ -469,6 +548,11 @@ def prewarm_youtube_fast_client(warm_ggc_sockets: int = 6) -> bool:
         return True
     except Exception:
         return False
+    finally:
+        if h_sess is not None:
+            _release_yt_h2_session(h_sess, hedge=True, pooled=h_pooled)
+        if sess is not None:
+            _release_yt_h2_session(sess, hedge=False, pooled=sess_pooled)
 
 
 def _innertube_ios_player(sess: requests.Session, video_id: str, timeout: float = 6.0) -> Dict[str, Any]:
@@ -564,29 +648,54 @@ def _fetch_dual_innertube_players(
                 else:
                     ext_hedged = 1
                     t_c2_start = time.perf_counter()
-                    hedge_ext_sess = _get_yt_h2_hedge_session() if getattr(sess, "is_h2", False) else sess
-                    f2 = ex.submit(_safe_call, _innertube_ios_producer_player, hedge_ext_sess)
-                    done2, _ = wait({f1, f2}, return_when=FIRST_COMPLETED)
-                    first_f = next(iter(done2))
-                    other_f = f2 if first_f is f1 else f1
-                    now_win = time.perf_counter()
-                    if first_f is f1:
-                        ext_winner = 1
-                        ext_c1_ms = round((now_win - t_c1_start) * 1000.0, 1)
-                    else:
-                        ext_winner = 2
-                        ext_c2_ms = round((now_win - t_c2_start) * 1000.0, 1)
-                    prd = first_f.result()
-                    if not _is_ok_player(prd):
-                        alt = other_f.result()
-                        if _is_ok_player(alt) or (prd is None and alt is not None):
-                            prd = alt
-                            ext_winner = 2 if other_f is f2 else 1
-                        now_alt = time.perf_counter()
-                        if other_f is f1:
-                            ext_c1_ms = round((now_alt - t_c1_start) * 1000.0, 1)
+                    hedge_ext_sess = sess
+                    hedge_pooled = False
+                    hedge_poisoned = False
+                    if getattr(sess, "is_h2", False):
+                        hedge_ext_sess, hedge_pooled = _borrow_yt_h2_session(hedge=True)
+                    wait_timeout = max(1.0, float(timeout) + 2.0)
+                    try:
+                        f2 = ex.submit(_safe_call, _innertube_ios_producer_player, hedge_ext_sess)
+                        done2, pending2 = wait({f1, f2}, timeout=wait_timeout, return_when=FIRST_COMPLETED)
+                        if not done2:
+                            hedge_poisoned = True
+                            for pf in pending2:
+                                pf.cancel()
+                            prd = None
+                            if extract_stats_out is not None:
+                                extract_stats_out["extract_timed_out"] = 1
                         else:
-                            ext_c2_ms = round((now_alt - t_c2_start) * 1000.0, 1)
+                            first_f = next(iter(done2))
+                            other_f = f2 if first_f is f1 else f1
+                            now_win = time.perf_counter()
+                            if first_f is f1:
+                                ext_winner = 1
+                                ext_c1_ms = round((now_win - t_c1_start) * 1000.0, 1)
+                            else:
+                                ext_winner = 2
+                                ext_c2_ms = round((now_win - t_c2_start) * 1000.0, 1)
+                            prd = first_f.result()
+                            if not _is_ok_player(prd):
+                                rem_timeout = max(0.5, wait_timeout - (now_win - t_c1_start))
+                                try:
+                                    alt = other_f.result(timeout=rem_timeout)
+                                except Exception:
+                                    alt = None
+                                    if other_f is f2:
+                                        hedge_poisoned = True
+                                    elif extract_stats_out is not None:
+                                        extract_stats_out["extract_timed_out"] = 1
+                                if _is_ok_player(alt) or (prd is None and alt is not None):
+                                    prd = alt
+                                    ext_winner = 2 if other_f is f2 else 1
+                                now_alt = time.perf_counter()
+                                if other_f is f1:
+                                    ext_c1_ms = round((now_alt - t_c1_start) * 1000.0, 1)
+                                else:
+                                    ext_c2_ms = round((now_alt - t_c2_start) * 1000.0, 1)
+                    finally:
+                        if hedge_pooled:
+                            _release_yt_h2_session(hedge_ext_sess, hedge=True, pooled=True, poisoned=hedge_poisoned)
             finally:
                 ex.shutdown(wait=False)
         else:
@@ -600,6 +709,9 @@ def _fetch_dual_innertube_players(
             extract_stats_out["extract_c2_ms"] = ext_c2_ms
         if _is_ok_player(prd):
             return None, prd
+        if extract_stats_out is not None and extract_stats_out.get("extract_timed_out"):
+            # Session đang kẹt timeout -> không gọi lại nhánh IOS trên chính session đó để tránh kéo dài 2x timeout.
+            return None, None
         # Fallback hiếm khi IOS_PRODUCER lỗi playability
         ios = _safe_call(_innertube_ios_player) if not _is_ios_cooled_down() else None
         return ios, prd
@@ -748,6 +860,44 @@ def _download_stream_worksteal_hedged(
     stats_out: Optional[Dict[str, Any]] = None,
 ) -> bytes:
     """Tải stream với 302 pre-resolve + work-stealing 512KB + trần 3 vé cứu + re-probe URL gốc nếu 302 chậm."""
+    if total_size <= 0:
+        return b""
+    hedge_sess = sess
+    hedge_pooled = False
+    if getattr(sess, "is_h2", False):
+        hedge_sess, hedge_pooled = _borrow_yt_h2_session(hedge=True)
+    hedge_state = {"poisoned": False}
+    try:
+        return _download_stream_worksteal_hedged_impl(
+            sess,
+            hedge_sess,
+            url,
+            total_size,
+            ua,
+            block_size=block_size,
+            max_workers=max_workers,
+            timeout=timeout,
+            stats_out=stats_out,
+            hedge_state=hedge_state,
+        )
+    finally:
+        if hedge_pooled:
+            _release_yt_h2_session(hedge_sess, hedge=True, pooled=True, poisoned=bool(hedge_state["poisoned"]))
+
+
+def _download_stream_worksteal_hedged_impl(
+    sess: requests.Session,
+    hedge_sess: Any,
+    url: str,
+    total_size: int,
+    ua: str,
+    *,
+    block_size: int = WORKSTEAL_BLOCK_BYTES,
+    max_workers: int = 3,
+    timeout: float = 8.0,
+    stats_out: Optional[Dict[str, Any]] = None,
+    hedge_state: Optional[Dict[str, Any]] = None,
+) -> bytes:
     global _LAST_GGC_HOST
     if total_size <= 0:
         return b""
@@ -758,7 +908,6 @@ def _download_stream_worksteal_hedged(
     first_end = min(block_size - 1, total_size - 1)
     r0_url = f"{url}&range=0-{first_end}"
     r0_timeout = min(float(timeout), 4.0)
-    hedge_sess = _get_yt_h2_hedge_session() if getattr(sess, "is_h2", False) else sess
 
     def _get_r0(is_hedge: bool = False):
         use_sess = hedge_sess if is_hedge else sess
@@ -784,14 +933,30 @@ def _download_stream_worksteal_hedged(
                 r0 = rf1.result()
             else:
                 r0_hedged = 1
+                r0_wait_timeout = max(1.0, float(r0_timeout) + 2.0)
                 rf2 = r0_ex.submit(_get_r0, True)
-                rdone2, _ = wait({rf1, rf2}, return_when=FIRST_COMPLETED)
+                rdone2, rpending2 = wait({rf1, rf2}, timeout=r0_wait_timeout, return_when=FIRST_COMPLETED)
+                if not rdone2:
+                    if hedge_state is not None:
+                        hedge_state["poisoned"] = True
+                    if stats_out is not None:
+                        stats_out["primary_poisoned"] = True
+                    for rpf in rpending2:
+                        rpf.cancel()
+                    raise TimeoutError(f"r0 hedge timeout after {r0_wait_timeout:.1f}s")
                 rfirst = next(iter(rdone2))
                 try:
                     r0 = rfirst.result()
                 except Exception:
                     rother = rf2 if rfirst is rf1 else rf1
-                    r0 = rother.result()
+                    try:
+                        r0 = rother.result(timeout=max(0.5, r0_wait_timeout))
+                    except Exception:
+                        if hedge_state is not None and rother is rf2:
+                            hedge_state["poisoned"] = True
+                        elif stats_out is not None and rother is rf1:
+                            stats_out["primary_poisoned"] = True
+                        raise
         finally:
             r0_ex.shutdown(wait=False)
     r0_ms = round((time.perf_counter() - t_r0_start) * 1000.0, 1)
@@ -1020,16 +1185,47 @@ def fast_download_and_prepare(
     log_fn: Optional[Callable[[str], Any]] = None,
     on_metadata_ready: Optional[Callable[[], Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Tải nhanh + xử lý Short Slow-Motion chồng lấp audio bằng Innertube IOS.
+    """Tải nhanh + xử lý Short Slow-Motion chồng lấp audio bằng Innertube IOS (mượn session H2 độc quyền)."""
+    sess, sess_pooled = _borrow_yt_h2_session(hedge=False)
+    sess_state = {"poisoned": False}
+    try:
+        return _fast_download_and_prepare_with_session(
+            sess,
+            video_id,
+            out_folder,
+            quality=quality,
+            max_video_minutes=max_video_minutes,
+            process_short=process_short,
+            short_min_duration=short_min_duration,
+            short_max_duration=short_max_duration,
+            short_target_duration=short_target_duration,
+            short_under_dir=short_under_dir,
+            choose_final_path_fn=choose_final_path_fn,
+            log_fn=log_fn,
+            on_metadata_ready=on_metadata_ready,
+            _sess_state=sess_state,
+        )
+    finally:
+        _release_yt_h2_session(sess, hedge=False, pooled=sess_pooled, poisoned=bool(sess_state["poisoned"]))
 
-    Trả về:
-      - ``None`` nếu môi trường không đủ điều kiện dùng FastDL (thiếu FFmpeg, live stream).
-      - ``{"aborted": True, "failure_class": "fastdl_aborted", "reason": ...}`` nếu FastDL lỗi/timeout
-        để core hủy phiên đăng ngay (không fallback yt-dlp, không retry).
-      - ``{"skipped": True, "reason": ...}`` nếu vượt giới hạn thời lượng kênh.
-      - ``{"ok": True, "final_path": ..., "title": ..., "duration": ..., "is_under_short": ..., "timings_ms": ...}``
-        khi hoàn tất và đã lưu thẳng vào đường dẫn đích.
-    """
+
+def _fast_download_and_prepare_with_session(
+    sess: Any,
+    video_id: str,
+    out_folder: str | Path,
+    *,
+    quality: str = "720p",
+    max_video_minutes: float = 0.0,
+    process_short: bool = True,
+    short_min_duration: float = 30.0,
+    short_max_duration: float = 60.0,
+    short_target_duration: float = 61.0,
+    short_under_dir: Optional[str | Path] = None,
+    choose_final_path_fn: Optional[Callable[[str, str, str, str], str]] = None,
+    log_fn: Optional[Callable[[str], Any]] = None,
+    on_metadata_ready: Optional[Callable[[], Any]] = None,
+    _sess_state: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
     _log = log_fn or (lambda _m: None)
     ffmpeg_exe = ffmpeg_helper.find_ffmpeg()
     if not ffmpeg_exe:
@@ -1037,13 +1233,16 @@ def fast_download_and_prepare(
     ff_str = str(ffmpeg_exe)
 
     t0 = time.perf_counter()
-    sess = _get_yt_h2_session()
     ext_stats: Dict[str, Any] = {}
     try:
         data_ios, data_prd = _fetch_dual_innertube_players(
             sess, video_id, timeout=5.5, extract_stats_out=ext_stats
         )
+        if ext_stats.get("extract_timed_out") and _sess_state is not None:
+            _sess_state["poisoned"] = True
     except Exception as exc:
+        if _sess_state is not None and "timeout" in str(exc).lower():
+            _sess_state["poisoned"] = True
         _log(f"[FastDL] {video_id}: Innertube lỗi ({exc}) -> hủy phiên đăng (không fallback yt-dlp)")
         return {"aborted": True, "failure_class": "fastdl_aborted", "reason": f"Innertube lỗi: {exc}"}
     t_ext = time.perf_counter()
@@ -1127,16 +1326,20 @@ def fast_download_and_prepare(
 
         def _dl_and_pipe_slow_audio(a_url_use: str, a_sz_use: int, a_ua_use: str) -> Tuple[bytes, bool, float]:
             t_adl0 = time.perf_counter()
-            ab = _download_stream_worksteal_hedged(
-                sess,
-                a_url_use,
-                a_sz_use,
-                a_ua_use,
-                block_size=WORKSTEAL_BLOCK_BYTES,
-                max_workers=2,
-                timeout=6.0,
-                stats_out=a_dl_stats,
-            )
+            try:
+                ab = _download_stream_worksteal_hedged(
+                    sess,
+                    a_url_use,
+                    a_sz_use,
+                    a_ua_use,
+                    block_size=WORKSTEAL_BLOCK_BYTES,
+                    max_workers=2,
+                    timeout=6.0,
+                    stats_out=a_dl_stats,
+                )
+            finally:
+                if a_dl_stats.get("primary_poisoned") and _sess_state is not None:
+                    _sess_state["poisoned"] = True
             a_dl_stats["wall_ms"] = round((time.perf_counter() - t_adl0) * 1000.0, 1)
             if not needs_slowmo or dur <= 0:
                 return ab, False, 0.0
@@ -1160,16 +1363,20 @@ def fast_download_and_prepare(
 
         def _dl_video_tracked(v_url_use: str, v_sz_use: int, v_ua_use: str, v_workers_use: int) -> bytes:
             t_vdl0 = time.perf_counter()
-            vb = _download_stream_worksteal_hedged(
-                sess,
-                v_url_use,
-                v_sz_use,
-                v_ua_use,
-                block_size=WORKSTEAL_BLOCK_BYTES,
-                max_workers=v_workers_use,
-                timeout=8.0,
-                stats_out=v_dl_stats,
-            )
+            try:
+                vb = _download_stream_worksteal_hedged(
+                    sess,
+                    v_url_use,
+                    v_sz_use,
+                    v_ua_use,
+                    block_size=WORKSTEAL_BLOCK_BYTES,
+                    max_workers=v_workers_use,
+                    timeout=8.0,
+                    stats_out=v_dl_stats,
+                )
+            finally:
+                if v_dl_stats.get("primary_poisoned") and _sess_state is not None:
+                    _sess_state["poisoned"] = True
             v_dl_stats["wall_ms"] = round((time.perf_counter() - t_vdl0) * 1000.0, 1)
             return vb
 

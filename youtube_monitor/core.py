@@ -2598,10 +2598,13 @@ def _collect_warm_ticket_profiles() -> List[str]:
 
 def _hot_prewarm_worker(run_gen):
     """Giữ nóng YouTube TLS/GGC (5s), TikTok cwnd 1MB (20s) cho kênh nóng, và vé Step 2 ApplyUploadInner 24/7 (60s) cho mọi profile đang nhận video."""
+    global _HOT_PREWARM_LAST_BEAT_MONO
     last_tiktok_warm = 0.0
     last_cwnd_warm = 0.0
+    _HOT_PREWARM_LAST_BEAT_MONO = time.monotonic()
     log("[HotPrewarm] Started (YouTube GGC 5s + Player 8s + TikTok cwnd 20s + Apply24h/Proxy 60s)")
     while not stop_event.is_set() and (run_gen is None or _get_monitor_gen() == run_gen):
+        _HOT_PREWARM_LAST_BEAT_MONO = time.monotonic()
         try:
             hot_profiles = []
             warm_cids = set()
@@ -4551,9 +4554,60 @@ def _stop_callback_server():
 
 
 _last_verify_was_dns_error = False
+_last_verify_was_ssl_error = False
 _last_doh_error = ""
 _last_tunnel_was_rate_limited = False
 _tunnel_429_streak = 0
+_HOT_PREWARM_LAST_BEAT_MONO = 0.0
+_STALL_WATCHDOG_LAST_DUMP_MONO = 0.0
+_STALL_WATCHDOG_SCHEDULER_LIMIT_S = 45.0
+_STALL_WATCHDOG_PREWARM_LIMIT_S = 60.0
+_STALL_WATCHDOG_COOLDOWN_S = 300.0
+
+
+def _dump_all_thread_stacks(reason: str) -> str:
+    """Ghi tên + stack trace hiện tại của toàn bộ các luồng vào logs/debug.log để chẩn đoán treo."""
+    import sys as _sys
+    import traceback as _tb
+
+    name_by_ident = {t.ident: t.name for t in threading.enumerate() if t.ident is not None}
+    frames = _sys._current_frames()
+    parts = [f"[WATCHDOG] Phát hiện đứng luồng: {reason} (threads={len(frames)})"]
+    for ident, frame in frames.items():
+        tname = name_by_ident.get(ident, f"unknown-{ident}")
+        stack_txt = "".join(_tb.format_stack(frame)).rstrip()
+        parts.append(f"--- Thread {tname} (id={ident}) ---\n{stack_txt}")
+    payload = "\n".join(parts)
+    try:
+        from log_engine import write_debug_log
+        write_debug_log(payload, source="WATCHDOG")
+    except Exception:
+        pass
+    return payload
+
+
+def _stall_watchdog_worker(run_gen=None):
+    """Giám sát nhịp Scheduler & HotPrewarm; tự dump stack trace nếu đứng quá ngưỡng."""
+    global _STALL_WATCHDOG_LAST_DUMP_MONO
+    while not stop_event.is_set() and (run_gen is None or _get_monitor_gen() == run_gen):
+        if stop_event.wait(10.0):
+            break
+        if run_gen is not None and _get_monitor_gen() != run_gen:
+            break
+        now_m = time.monotonic()
+        if _STALL_WATCHDOG_LAST_DUMP_MONO > 0.0 and (now_m - _STALL_WATCHDOG_LAST_DUMP_MONO) < _STALL_WATCHDOG_COOLDOWN_S:
+            continue
+        reasons = []
+        sched = _predictive_scheduler
+        if sched is not None:
+            s_beat = float(getattr(sched, "_last_loop_beat_mono", 0.0) or 0.0)
+            if s_beat > 0.0 and (now_m - s_beat) > _STALL_WATCHDOG_SCHEDULER_LIMIT_S:
+                reasons.append(f"Scheduler={now_m - s_beat:.1f}s")
+        if _HOT_PREWARM_LAST_BEAT_MONO > 0.0 and (now_m - _HOT_PREWARM_LAST_BEAT_MONO) > _STALL_WATCHDOG_PREWARM_LIMIT_S:
+            reasons.append(f"HotPrewarm={now_m - _HOT_PREWARM_LAST_BEAT_MONO:.1f}s")
+        if reasons:
+            _STALL_WATCHDOG_LAST_DUMP_MONO = now_m
+            _dump_all_thread_stacks(", ".join(reasons))
 
 
 def _resolve_host_ips_via_doh(hostname: str, timeout: float = 5.0) -> List[str]:
@@ -4644,10 +4698,11 @@ def _verify_tunnel_via_doh(normalized_url: str, path_and_query: str, challenge: 
 
 
 def _verify_public_tunnel(tunnel_url, provider="Cloudflare", max_attempts=5):
-    global _last_verified_tunnel_url, _ngrok_tunnel_was_healthy, _last_verify_was_dns_error
+    global _last_verified_tunnel_url, _ngrok_tunnel_was_healthy, _last_verify_was_dns_error, _last_verify_was_ssl_error
     normalized_url = str(tunnel_url or "").rstrip("/")
     challenge = f"verify_{uuid.uuid4().hex[:12]}"
     _last_verify_was_dns_error = False
+    _last_verify_was_ssl_error = False
     path_and_query = f"/youtube_callback/{_callback_owner_token}?hub.challenge={challenge}"
     for attempt in range(max_attempts):
         try:
@@ -4672,6 +4727,17 @@ def _verify_public_tunnel(tunnel_url, provider="Cloudflare", max_attempts=5):
         except Exception as e:
             err_str = str(e).lower()
             is_dns_err = "getaddrinfo" in err_str or "nameresolution" in err_str or "11001" in err_str
+            is_ssl_err = any(
+                k in err_str
+                for k in (
+                    "sslcertverificationerror",
+                    "certificate_verify_failed",
+                    "self-signed certificate",
+                    "self signed certificate",
+                )
+            )
+            if is_ssl_err:
+                _last_verify_was_ssl_error = True
             if is_dns_err:
                 _last_verify_was_dns_error = True
                 if _verify_tunnel_via_doh(normalized_url, path_and_query, challenge, timeout=10.0):
@@ -4800,12 +4866,13 @@ def _start_ngrok(port):
         public_callback_verified = True
         active_tunnel_provider = "ngrok" if is_mock else "cloudflare"
         return True
-    elif (not is_mock) and _last_verify_was_dns_error and cloudflare_owner.is_agent_alive():
-        # Không giết tunnel đang sống chỉ vì DNS máy trạm chưa phân giải URL mới (ngăn vòng lặp spam 429)
+    elif (not is_mock) and (_last_verify_was_dns_error or _last_verify_was_ssl_error) and cloudflare_owner.is_agent_alive():
+        # Không giết tunnel đang sống chỉ vì DNS/SSL inspection local (ngăn vòng lặp tạo mới gây bão 429)
         _tunnel_429_streak = 0
         public_callback_verified = False
         active_tunnel_provider = "cloudflare"
-        log("[Cloudflare] DNS máy trạm chưa phân giải URL mới nhưng cloudflared vẫn sống — giữ tunnel (tránh spam 429).")
+        _reason = "chứng chỉ SSL máy trạm (self-signed/AV)" if _last_verify_was_ssl_error else "DNS máy trạm chưa phân giải URL mới"
+        log(f"[Cloudflare] {_reason} nhưng cloudflared vẫn sống — giữ tunnel (tránh spam 429).")
         return True
     else:
         try:
@@ -4900,11 +4967,12 @@ def _recovery_worker(run_gen=None):
             url = _tunnel_public_url()
             if url:
                 verified = _verify_cloudflare_tunnel(url)
-                if not verified and _active_tunnel_alive() and _last_verify_was_dns_error:
-                    # Giữ tunnel khi process cloudflared vẫn sống và chỉ gặp lỗi DNS local (tránh giết tunnel gây bão 429)
+                if not verified and _active_tunnel_alive() and (_last_verify_was_dns_error or _last_verify_was_ssl_error):
+                    # Giữ tunnel khi process cloudflared vẫn sống và chỉ gặp lỗi DNS/SSL local (tránh giết tunnel gây bão 429)
                     consecutive_dns_grace += 1
                     if consecutive_dns_grace == 1 or consecutive_dns_grace % 5 == 0:
-                        log(f"[Cloudflare] DNS máy trạm chưa phân giải public URL nhưng cloudflared vẫn sống — giữ tunnel (lần {consecutive_dns_grace}).")
+                        _reason = "SSL máy trạm (self-signed/AV)" if _last_verify_was_ssl_error else "DNS máy trạm chưa phân giải public URL"
+                        log(f"[Cloudflare] {_reason} nhưng cloudflared vẫn sống — giữ tunnel (lần {consecutive_dns_grace}).")
                     tunnel_ok = True
                 else:
                     consecutive_dns_grace = 0
@@ -5372,6 +5440,9 @@ def start_monitor():
         t_hw = threading.Thread(target=_hot_prewarm_worker, args=(run_gen,), daemon=True, name="youtube-hot-prewarm")
         _add_thread(t_hw)
         t_hw.start()
+        t_wd = threading.Thread(target=_stall_watchdog_worker, args=(run_gen,), daemon=True, name="youtube-stall-watchdog")
+        _add_thread(t_wd)
+        t_wd.start()
         _recover_durable_downloads()
         if public_callback_url:
             channels_store.subscribe_all(public_callback_url)

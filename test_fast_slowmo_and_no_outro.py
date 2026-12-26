@@ -2617,7 +2617,7 @@ def test_adaptive_prefetch_useast8_and_eu_single_ticket(tmp_path, monkeypatch):
 
 def test_fastdl_ip_family_auto_when_h2():
     import inspect
-    src = inspect.getsource(fast_youtube_dl.fast_download_and_prepare)
+    src = inspect.getsource(fast_youtube_dl._fast_download_and_prepare_with_session)
     assert '"ip_family": "auto" if getattr(sess, "is_h2", False) else (_LAST_YT_IP_FAMILY or "v4")' in src
 
 
@@ -3765,6 +3765,240 @@ def test_oneshot_error_log_does_not_double_wrap_prefix(tmp_path, monkeypatch):
     assert len(err_lines) == 1
     assert err_lines[0].count("1-Shot Step 3+4 thất bại") == 1
     assert "ConnectionAbortedError(10053" in err_lines[0]
+
+
+def test_cloudflare_extract_url_ignores_reserved_api_subdomain():
+    """Regression (BKT NHẬT 01:11:44): never treat https://api.trycloudflare.com as a Quick Tunnel URL."""
+    from youtube_monitor import cloudflare_owner
+
+    assert cloudflare_owner.extract_quick_tunnel_url("POST https://api.trycloudflare.com/tunnel failed 429") is None
+    assert cloudflare_owner.extract_quick_tunnel_url("https://api.trycloudflare.com") is None
+    assert cloudflare_owner.extract_quick_tunnel_url("https://www.trycloudflare.com/") is None
+    assert cloudflare_owner.extract_quick_tunnel_url("https://dash.trycloudflare.com") is None
+    assert (
+        cloudflare_owner.extract_quick_tunnel_url(
+            "api=https://api.trycloudflare.com tunnel=https://lucky-cat-demo-123.trycloudflare.com"
+        )
+        == "https://lucky-cat-demo-123.trycloudflare.com"
+    )
+    assert (
+        cloudflare_owner.extract_quick_tunnel_url("|  https://dressed-raising-coaching-leader.trycloudflare.com  |")
+        == "https://dressed-raising-coaching-leader.trycloudflare.com"
+    )
+
+
+def test_verify_tunnel_sets_ssl_error_and_preserves_alive_tunnel(monkeypatch):
+    """Regression (BKT NHẬT 01:09:11): SSLCertVerificationError (self-signed/AV) must keep live cloudflared tunnel alive instead of killing it into a 429 loop."""
+    from youtube_monitor import core as yt_core
+    import requests as _req
+
+    monkeypatch.setattr(yt_core, "_callback_owner_token", "tok_ssl")
+    monkeypatch.setattr(yt_core, "log", lambda _m: None)
+    monkeypatch.setattr(
+        yt_core.requests,
+        "get",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            _req.exceptions.SSLError(
+                "HTTPSConnectionPool: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate"
+            )
+        ),
+    )
+    monkeypatch.setattr(yt_core.time, "sleep", lambda _s: None)
+    ok = yt_core._verify_public_tunnel("https://demo-ssl.trycloudflare.com", "Cloudflare", max_attempts=1)
+    assert ok is False
+    assert yt_core._last_verify_was_ssl_error is True
+
+    # _start_ngrok must keep live cloudflared tunnel alive on SSL error (no stop_owned_agent!)
+    stopped = []
+    monkeypatch.setattr(yt_core.cloudflare_owner, "start_owned_agent", lambda *a, **kw: (True, {"public_url": "https://alive-ssl.trycloudflare.com"}))
+    monkeypatch.setattr(yt_core.cloudflare_owner, "is_agent_alive", lambda: True)
+    monkeypatch.setattr(yt_core.cloudflare_owner, "stop_owned_agent", lambda *_a, **_kw: stopped.append(1))
+    monkeypatch.setattr(yt_core, "_verify_cloudflare_tunnel", lambda _u: (setattr(yt_core, "_last_verify_was_ssl_error", True) or False))
+    assert yt_core._start_ngrok(5000) is True
+    assert stopped == []
+    assert yt_core.active_tunnel_provider == "cloudflare"
+
+
+def test_stall_watchdog_dumps_all_thread_stacks_with_cooldown(monkeypatch):
+    """Watchdog writes all thread names + stack frames to debug.log when Scheduler or HotPrewarm stalls past threshold."""
+    from types import SimpleNamespace
+    import log_engine
+    from youtube_monitor import core as yt_core
+
+    dumps = []
+    monkeypatch.setattr(log_engine, "write_debug_log", lambda msg, source="APP": dumps.append((source, msg)))
+
+    payload = yt_core._dump_all_thread_stacks("Scheduler=50.0s")
+    assert "Scheduler=50.0s" in payload
+    assert "Thread " in payload
+    assert dumps and dumps[0][0] == "WATCHDOG"
+
+    # Test _stall_watchdog_worker fires once and respects cooldown
+    class _WaitTwice:
+        def __init__(self):
+            self.n = 0
+
+        def is_set(self):
+            return self.n >= 2
+
+        def wait(self, _t):
+            self.n += 1
+            return self.n > 2
+
+    dumps.clear()
+    now_m = yt_core.time.monotonic()
+    monkeypatch.setattr(yt_core, "stop_event", _WaitTwice())
+    monkeypatch.setattr(yt_core, "_predictive_scheduler", SimpleNamespace(_last_loop_beat_mono=now_m - 120.0))
+    monkeypatch.setattr(yt_core, "_HOT_PREWARM_LAST_BEAT_MONO", now_m)
+    monkeypatch.setattr(yt_core, "_STALL_WATCHDOG_LAST_DUMP_MONO", 0.0)
+    monkeypatch.setattr(yt_core, "_STALL_WATCHDOG_COOLDOWN_S", 300.0)
+    yt_core._stall_watchdog_worker(None)
+    assert len(dumps) == 1
+    assert "Scheduler=" in dumps[0][1]
+
+
+def test_fastdl_h2_session_pool_isolates_concurrent_threads_and_discards_poisoned(monkeypatch):
+    """LIFO pool never hands out the same curl_cffi session concurrently, reuses healthy ones, and closes poisoned ones."""
+    import queue as _q
+    from youtube_monitor import fast_youtube_dl
+
+    created = []
+
+    class _FakeH2:
+        is_h2 = True
+
+        def __init__(self):
+            self.id = len(created)
+            self.closed = False
+            created.append(self)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(fast_youtube_dl, "_YT_H2_PRIMARY_POOL", _q.LifoQueue(maxsize=4))
+    monkeypatch.setattr(fast_youtube_dl, "_YTCurlH2Session", _FakeH2)
+    monkeypatch.setattr(fast_youtube_dl, "_get_yt_session", fast_youtube_dl._ORIG_GET_YT_SESSION)
+    monkeypatch.setattr(fast_youtube_dl, "_get_yt_h2_session", fast_youtube_dl._ORIG_GET_YT_H2_SESSION)
+    monkeypatch.setenv("FASTDL_USE_H2", "1")
+
+    s1, p1 = fast_youtube_dl._borrow_yt_h2_session(hedge=False)
+    s2, p2 = fast_youtube_dl._borrow_yt_h2_session(hedge=False)
+    assert p1 is True and p2 is True
+    assert s1 is not s2  # strictly isolated!
+
+    fast_youtube_dl._release_yt_h2_session(s1, hedge=False, pooled=True, poisoned=False)
+    s3, _p3 = fast_youtube_dl._borrow_yt_h2_session(hedge=False)
+    assert s3 is s1  # warm reuse!
+
+    fast_youtube_dl._release_yt_h2_session(s2, hedge=False, pooled=True, poisoned=True)
+    fast_youtube_dl.time.sleep(0.05)
+    assert s2.closed is True
+    fast_youtube_dl._release_yt_h2_session(s3, hedge=False, pooled=True, poisoned=False)
+    s4, _ = fast_youtube_dl._borrow_yt_h2_session(hedge=False)
+    assert s4 is s1
+
+
+def test_fastdl_extract_hedge_wait_times_out_cleanly(monkeypatch):
+    """Regression (Rn3HkH6OXQA 4,904s): wait({f1, f2}) must respect a hard timeout instead of hanging indefinitely."""
+    import threading
+    from youtube_monitor import fast_youtube_dl
+
+    release = threading.Event()
+
+    class _HungH2:
+        is_h2 = True
+
+        def post(self, *_a, **_kw):
+            release.wait(timeout=5.0)
+            raise TimeoutError("released")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(fast_youtube_dl, "EXTRACT_HEDGE_DELAY_SECONDS", 0.05)
+    monkeypatch.setattr(fast_youtube_dl, "_get_yt_h2_hedge_session", lambda: _HungH2())
+
+    ext_stats = {}
+    t0 = fast_youtube_dl.time.monotonic()
+    try:
+        # timeout=0.1 -> wait_timeout = max(1.0, 0.1 + 2.0) = 2.1s (must finish well before 5.0s release!)
+        d_ios, d_prd = fast_youtube_dl._fetch_dual_innertube_players(
+            _HungH2(), "STUCK_VID", timeout=0.1, extract_stats_out=ext_stats
+        )
+        elapsed = fast_youtube_dl.time.monotonic() - t0
+    finally:
+        release.set()
+
+    assert d_ios is None and d_prd is None
+    assert ext_stats.get("extract_timed_out") == 1
+    assert elapsed < 3.5
+
+
+def test_fastdl_marks_primary_poisoned_when_f1_or_r0_primary_times_out(monkeypatch):
+    """Verify primary session is flagged poisoned when f2 fails early and f1 times out, or when r0 hedge times out."""
+    import threading
+    from youtube_monitor import fast_youtube_dl
+
+    rel_f1 = threading.Event()
+
+    class _SlowF1:
+        is_h2 = True
+
+        def post(self, *_a, **_kw):
+            rel_f1.wait(timeout=5.0)
+            raise TimeoutError("f1 released")
+
+        def close(self):
+            pass
+
+    class _FastFailF2:
+        is_h2 = True
+
+        def post(self, *_a, **_kw):
+            raise RuntimeError("f2 fast fail")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(fast_youtube_dl, "EXTRACT_HEDGE_DELAY_SECONDS", 0.05)
+    monkeypatch.setattr(fast_youtube_dl, "_get_yt_h2_hedge_session", lambda: _FastFailF2())
+    ext_stats = {}
+    try:
+        d_ios, d_prd = fast_youtube_dl._fetch_dual_innertube_players(
+            _SlowF1(), "F1_TIMEOUT", timeout=0.1, extract_stats_out=ext_stats
+        )
+    finally:
+        rel_f1.set()
+    assert d_ios is None and d_prd is None
+    assert ext_stats.get("extract_timed_out") == 1
+
+    # r0 hedge both hang -> both primary_poisoned and hedge_state["poisoned"] must be True
+    rel_r0 = threading.Event()
+
+    class _HungGet:
+        is_h2 = True
+
+        def get(self, *_a, **_kw):
+            rel_r0.wait(timeout=5.0)
+            raise TimeoutError("r0 released")
+
+    monkeypatch.setattr(fast_youtube_dl, "R0_HEDGE_DELAY_SECONDS", 0.05)
+    r0_stats = {}
+    hedge_state = {"poisoned": False}
+    try:
+        try:
+            fast_youtube_dl._download_stream_worksteal_hedged_impl(
+                _HungGet(), _HungGet(), "https://example.com/v", 1024, "UA", timeout=0.1, stats_out=r0_stats, hedge_state=hedge_state
+            )
+            assert False, "Expected TimeoutError"
+        except TimeoutError:
+            pass
+    finally:
+        rel_r0.set()
+    assert r0_stats.get("primary_poisoned") is True
+    assert hedge_state["poisoned"] is True
+
+
 
 
 

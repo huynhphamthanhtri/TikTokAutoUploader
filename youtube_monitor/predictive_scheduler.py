@@ -124,6 +124,7 @@ class PredictiveScheduler:
         self._poll_seq_by_channel: Dict[str, int] = {}
         self._wh_window_start: float = time.monotonic()
         self._wh_last_tick_mono: float = 0.0
+        self._last_loop_beat_mono: float = 0.0
         self._wh_max_gap_s: float = 0.0
         self._wh_req_count: int = 0
         self._wh_err_timestamps: List[float] = []
@@ -1084,6 +1085,7 @@ class PredictiveScheduler:
 
         try:
             while not self.stop_event.is_set():
+                self._last_loop_beat_mono = time.monotonic()
                 now = time.time()
                 active_cids = self.get_active_channels_now()
                 hot_cids = self._get_hot_channel_ids()

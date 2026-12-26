@@ -226,6 +226,24 @@ def stop_owned_agent(status_callback: Optional[Callable[[str], None]] = None) ->
         return True
 
 
+_RESERVED_TRYCLOUDFLARE_SUBDOMAINS = frozenset(
+    {"api", "www", "dash", "developers", "status", "blog", "support", "docs", "community"}
+)
+_TRYCLOUDFLARE_URL_RE = re.compile(r"https://([a-zA-Z0-9-]+)\.trycloudflare\.com(?=[/\s]|$)", re.IGNORECASE)
+
+
+def extract_quick_tunnel_url(line: str) -> Optional[str]:
+    """Trích xuất URL Quick Tunnel hợp lệ, bỏ qua subdomain hệ thống như api.trycloudflare.com."""
+    if not line:
+        return None
+    for match in _TRYCLOUDFLARE_URL_RE.finditer(str(line)):
+        sub = match.group(1).lower()
+        if sub in _RESERVED_TRYCLOUDFLARE_SUBDOMAINS:
+            continue
+        return match.group(0).rstrip("/")
+    return None
+
+
 def start_owned_agent(
     local_port: int,
     callback_instance_id: str = "",
@@ -267,8 +285,8 @@ def start_owned_agent(
         _GLOBAL_PROCESS = proc
 
         public_url_found = threading.Event()
+        rate_limited_event = threading.Event()
         public_url_holder = [None]
-        url_regex = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com(?=[/\s]|$)")
 
         def _drain_stream(stream, is_stderr=False):
             try:
@@ -279,10 +297,13 @@ def start_owned_agent(
                         line = str(line_bytes)
                     if line:
                         _LOG_BUFFER.append(line)
+                        low_line = line.lower()
+                        if "quick tunnel provisioning failed" in low_line and "429" in low_line:
+                            rate_limited_event.set()
                         if not public_url_found.is_set():
-                            match = url_regex.search(line)
-                            if match:
-                                public_url_holder[0] = match.group(0).rstrip("/")
+                            found_url = extract_quick_tunnel_url(line)
+                            if found_url:
+                                public_url_holder[0] = found_url
                                 public_url_found.set()
             except Exception:
                 pass
@@ -297,11 +318,15 @@ def start_owned_agent(
         t_err.start()
         t_out.start()
 
-        # Đợi bóc tách URL với timeout 25s
+        # Đợi bóc tách URL với timeout 25s (fail fast khi gặp Cloudflare 429)
         deadline = time.monotonic() + 25.0
         while time.monotonic() < deadline:
             if public_url_found.wait(timeout=0.5):
                 break
+            if rate_limited_event.is_set() and not public_url_found.is_set():
+                err_snippet = "\n".join(list(_LOG_BUFFER)[-5:]) if _LOG_BUFFER else "quick tunnel provisioning failed with status 429"
+                stop_owned_agent()
+                return False, f"quick tunnel provisioning failed with status 429: {err_snippet}"
             if proc.poll() is not None:
                 # Tiến trình crash sớm
                 stop_owned_agent()
