@@ -559,6 +559,7 @@ def enqueue_video(profile_name, video_path, source="FAST_PATH", channel_id=None,
     Returns (ok: bool, reason: str).
     """
     reg = get_delivery_registry()
+    profile_name = _clean_profile_name(profile_name)
     if profile_name not in profiles:
         _skip_and_delete_unready_video(profile_name, video_path, "profile không tồn tại")
         return False, "profile_missing"
@@ -3619,9 +3620,14 @@ def _on_video_detected(intent):
     _preparation_coordinator.submit(profile_name, lc.generation, _prewarm_browser)
 
 
+def _clean_profile_name(value) -> str:
+    """Loại bỏ ký tự ẩn UTF-8 BOM/zero-width và khoảng trắng thừa khỏi tên profile."""
+    return str(value or "").replace("\ufeff", "").replace("\u200b", "").replace("\u200c", "").replace("\u200d", "").strip()
+
+
 def _is_profile_accepting_new_video(profile_name: str):
     """Chính sách 2B: kiểm tra profile đích trước khi tải video YouTube mới."""
-    pname = str(profile_name or "").strip()
+    pname = _clean_profile_name(profile_name)
     if not pname:
         return True, "no_profile"
     prof = profiles.get(pname)
@@ -6699,6 +6705,22 @@ def warmup_single_profile(
         return "failed"
 
 
+_LAST_WARM_YT_TRIGGER_MONO = 0.0
+_WARM_YT_GLOBAL_LOCK = threading.Lock()
+_WARM_YT_GLOBAL_COOLDOWN_S = 4.0
+
+
+def _try_acquire_warm_yt_slot() -> bool:
+    """Giới hạn toàn cục 1 lượt prewarm YouTube mỗi 4s để 10+ profile không bắn trùng đồng loạt."""
+    global _LAST_WARM_YT_TRIGGER_MONO
+    now_m = time.monotonic()
+    with _WARM_YT_GLOBAL_LOCK:
+        if _LAST_WARM_YT_TRIGGER_MONO > 0.0 and (now_m - _LAST_WARM_YT_TRIGGER_MONO) < _WARM_YT_GLOBAL_COOLDOWN_S:
+            return False
+        _LAST_WARM_YT_TRIGGER_MONO = now_m
+        return True
+
+
 def _prewarm_profile_by_name(profile_name: str) -> None:
     """Pre-warm tức thì 1 profile khi YouTube bắt được video mới (chạy song song với FastDL).
 
@@ -6727,8 +6749,10 @@ def _prewarm_profile_by_name(profile_name: str) -> None:
         except Exception:
             pass
 
+    want_warm_yt = _try_acquire_warm_yt_slot()
     if not cookies:
-        _warm_yt()
+        if want_warm_yt:
+            _warm_yt()
         warmup_single_profile(profile_name, cfg, force_refresh=False, apply_defaults=False)
         return
 
@@ -6765,8 +6789,9 @@ def _prewarm_profile_by_name(profile_name: str) -> None:
         threading.Thread(target=_prefetch_apply, daemon=True, name=f"prewarm-apply-{profile_name}"),
         threading.Thread(target=_warm_post, daemon=True, name=f"prewarm-post-{profile_name}"),
         threading.Thread(target=_warm_signer, daemon=True, name=f"prewarm-signer-{profile_name}"),
-        threading.Thread(target=_warm_yt, daemon=True, name=f"prewarm-yt-{profile_name}"),
     ]
+    if want_warm_yt:
+        threads.append(threading.Thread(target=_warm_yt, daemon=True, name=f"prewarm-yt-{profile_name}"))
     for t in threads:
         t.start()
     for t in threads:

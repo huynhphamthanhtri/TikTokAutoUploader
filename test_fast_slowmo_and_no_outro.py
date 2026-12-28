@@ -3999,6 +3999,224 @@ def test_fastdl_marks_primary_poisoned_when_f1_or_r0_primary_times_out(monkeypat
     assert hedge_state["poisoned"] is True
 
 
+def test_background_prewarm_never_creates_threadpoolexecutor():
+    """Regression (BKT NHẬT 18.4h deadlock on _global_shutdown_lock): prewarm helpers must not instantiate ThreadPoolExecutor."""
+    import ast
+    import inspect
+    import textwrap
+    from youtube_monitor import fast_youtube_dl
+
+    for fn in (
+        fast_youtube_dl._warm_innertube_player_endpoint,
+        fast_youtube_dl.prewarm_youtube_fast_client,
+        tiktok_vod_uploader._prime_cdn_speedtest,
+        tiktok_vod_uploader._spawn_cdn_preconnect,
+    ):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        assert "ThreadPoolExecutor" not in names and "ThreadPoolExecutor" not in attrs, fn.__name__
+
+
+def test_check_ffmpeg_caches_result_and_supports_force(tmp_path, monkeypatch):
+    """Regression (Thread-370180 churn from ui.py:2087): check_ffmpeg caches result within TTL and bypasses cache on force=True."""
+    from youtube_monitor import ffmpeg_helper
+
+    ff = tmp_path / "ffmpeg.exe"
+    fp = tmp_path / "ffprobe.exe"
+    ff.write_bytes(b"123")
+    fp.write_bytes(b"456")
+    calls = {"n": 0}
+    clock = {"now": 100.0}
+
+    monkeypatch.setattr(ffmpeg_helper, "_check_ffmpeg_cache", None)
+    monkeypatch.setattr(ffmpeg_helper, "find_ffmpeg", lambda: ff)
+    monkeypatch.setattr(ffmpeg_helper, "find_ffprobe", lambda: fp)
+    monkeypatch.setattr(ffmpeg_helper, "ffmpeg_source", lambda: "App dir")
+    monkeypatch.setattr(ffmpeg_helper.time, "monotonic", lambda: clock["now"])
+
+    def _fake_verify(_p):
+        calls["n"] += 1
+        return True
+
+    monkeypatch.setattr(ffmpeg_helper, "_verify_exe", _fake_verify)
+
+    assert ffmpeg_helper.check_ffmpeg() == (True, "FFmpeg sẵn sàng (App dir)", "App dir")
+    assert calls["n"] == 2
+    # Within 60s TTL -> cached, zero subprocess calls!
+    clock["now"] = 120.0
+    assert ffmpeg_helper.check_ffmpeg() == (True, "FFmpeg sẵn sàng (App dir)", "App dir")
+    assert calls["n"] == 2
+    # After TTL expires -> re-verifies
+    clock["now"] = 161.0
+    assert ffmpeg_helper.check_ffmpeg() == (True, "FFmpeg sẵn sàng (App dir)", "App dir")
+    assert calls["n"] == 4
+    # force=True bypasses cache immediately
+    assert ffmpeg_helper.check_ffmpeg(force=True) == (True, "FFmpeg sẵn sàng (App dir)", "App dir")
+    assert calls["n"] == 6
+
+
+def test_warm_yt_global_cooldown_and_watchdog_backoff(monkeypatch):
+    """Verify _try_acquire_warm_yt_slot throttles burst prewarms and watchdog backs off to 1800s after 3 hits."""
+    from types import SimpleNamespace
+    import main
+    import log_engine
+    from youtube_monitor import core as yt_core
+
+    clock = {"now": 500.0}
+    monkeypatch.setattr(main, "_LAST_WARM_YT_TRIGGER_MONO", 0.0)
+    monkeypatch.setattr(main.time, "monotonic", lambda: clock["now"])
+    assert main._try_acquire_warm_yt_slot() is True
+    assert main._try_acquire_warm_yt_slot() is False
+    clock["now"] = 504.5
+    assert main._try_acquire_warm_yt_slot() is True
+
+    # Watchdog dumps 3 times at 300s cooldown, then waits 1800s
+    dumps = []
+    monkeypatch.setattr(log_engine, "write_debug_log", lambda msg, source="APP": dumps.append(msg))
+    wd_clock = {"now": 1000.0}
+    monkeypatch.setattr(yt_core.time, "monotonic", lambda: wd_clock["now"])
+    monkeypatch.setattr(yt_core, "_predictive_scheduler", SimpleNamespace(_last_loop_beat_mono=0.0))
+    monkeypatch.setattr(yt_core, "_HOT_PREWARM_LAST_BEAT_MONO", 100.0)
+    monkeypatch.setattr(yt_core, "_STALL_WATCHDOG_LAST_DUMP_MONO", 0.0)
+    monkeypatch.setattr(yt_core, "_STALL_WATCHDOG_HIT_COUNT", 0)
+
+    class _StepStop:
+        def __init__(self, times):
+            self._times = list(times)
+            self._i = 0
+
+        def is_set(self):
+            return self._i >= len(self._times)
+
+        def wait(self, _t):
+            if self._i >= len(self._times):
+                return True
+            wd_clock["now"] = self._times[self._i]
+            self._i += 1
+            return False
+
+    monkeypatch.setattr(
+        yt_core,
+        "stop_event",
+        _StepStop([1000.0, 1301.0, 1602.0, 2000.0, 3403.0]),
+    )
+    yt_core._stall_watchdog_worker(None)
+    assert len(dumps) == 4  # 1000 (hit1), 1301 (hit2), 1602 (hit3), skip 2000 (<1800s), 3403 (hit4 >=1800s)
+
+
+def test_clean_profile_name_strips_bom_and_zero_width(tmp_path, monkeypatch):
+    """Regression (BKT NHẬT 15/31): UTF-8 BOM (\\ufeff) glued to profile_name must not cause false profile_missing."""
+    import json
+    from types import SimpleNamespace
+    import main
+    from youtube_monitor import core as yt_core
+
+    assert yt_core._clean_profile_name("\ufeffBKT NHẬT 15") == "BKT NHẬT 15"
+    assert main._clean_profile_name("\u200b\ufeffBKT NHẬT 31 ") == "BKT NHẬT 31"
+
+    # ChannelsStore.load() and _serialize() normalize profile_name
+    ch_file = tmp_path / "channels.json"
+    ch_file.write_text(
+        json.dumps({"UC_BOM": {"folder": str(tmp_path), "profile_name": "\ufeffBKT NHẬT 15", "active": True}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    store = yt_core.ChannelsStore(ch_file)
+    store.load()
+    assert store.get_meta("UC_BOM")["profile_name"] == "BKT NHẬT 15"
+    assert store._serialize()["UC_BOM"]["profile_name"] == "BKT NHẬT 15"
+
+    # main._is_profile_accepting_new_video matches real profile even when called with BOM-prefixed name
+    fake_lc = SimpleNamespace(is_cancelled=False, generation=1)
+    monkeypatch.setitem(main.profiles, "BKT NHẬT 15", {"running": True, "config": {}})
+    monkeypatch.setattr(main, "get_lifecycle", lambda _p: fake_lc)
+    assert main._is_profile_accepting_new_video("\ufeffBKT NHẬT 15") == (True, "ok")
+
+
+def test_bg_warm_fail_backoff_ladder_and_recovery(monkeypatch):
+    """Consecutive WarmCDN failures escalate 60s -> 180s -> 300s (cap) and log next=XXXs, resetting on recovery."""
+    import log_engine
+
+    monkeypatch.setattr(tiktok_vod_uploader, "_BG_WARM_HOST_STATE", {})
+    logged = []
+    monkeypatch.setattr(log_engine, "write_debug_log", lambda msg, source="APP": logged.append(msg))
+    px = "http://127.0.0.1:38080"
+    host = "tos-no1a19-up.tiktokcdn-eu.com"
+
+    assert tiktok_vod_uploader._record_bg_warm_result(px, host, 0.0, failed=True, now_m=100.0) == 60.0
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=159.0) == []
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=160.0) == [host]
+
+    assert tiktok_vod_uploader._record_bg_warm_result(px, host, 0.0, failed=True, now_m=160.0) == 180.0
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=339.0) == []
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=340.0) == [host]
+
+    assert tiktok_vod_uploader._record_bg_warm_result(px, host, 0.0, failed=True, now_m=340.0) == 300.0
+    assert tiktok_vod_uploader._record_bg_warm_result(px, host, 0.0, failed=True, now_m=640.0) == 300.0
+
+    # Recovery resets fail_count to 0 and returns 20s immediately
+    assert tiktok_vod_uploader._record_bg_warm_result(px, host, 950.0, failed=False, now_m=950.0) == 20.0
+    assert tiktok_vod_uploader._filter_due_bg_warm_hosts(px, [host], now_m=950.0) == [host]
+
+    class _FailPool:
+        def post(self, *_a, **_kw):
+            raise TimeoutError("The write operation timed out")
+
+    tiktok_vod_uploader._prime_cdn_speedtest(
+        _FailPool(), [host], 512, rounds=1, log_label="BG-PROXY", duplicate_eu_sockets=False, px_key_for_backoff=px
+    )
+    assert any("next=60s" in m for m in logged)
+
+
+def test_hot_prewarm_refreshes_heartbeat_per_proxy(monkeypatch):
+    """_hot_prewarm_worker refreshes _HOT_PREWARM_LAST_BEAT_MONO on every proxy iteration to avoid false watchdog dumps."""
+    import threading
+    from types import SimpleNamespace
+    from youtube_monitor import core as yt_core, fast_youtube_dl
+
+    class _OneShot:
+        def __init__(self):
+            self._done = False
+
+        def is_set(self):
+            return self._done
+
+        def wait(self, _t):
+            self._done = True
+            return True
+
+    beats = []
+    monkeypatch.setattr(yt_core, "stop_event", _OneShot())
+    monkeypatch.setattr(yt_core, "_predictive_scheduler", None)
+    monkeypatch.setattr(yt_core, "_is_hot_channel", lambda _cid: True)
+    monkeypatch.setattr(yt_core, "channels_store", SimpleNamespace(all_items=lambda: {"UC_H": {"active": True, "profile_name": "P1"}}))
+    monkeypatch.setattr(yt_core, "_profile_accepting_callback", lambda _p: (True, "ok"))
+    monkeypatch.setattr(yt_core, "_safe_trigger_prewarm_profile", lambda _p: None)
+    monkeypatch.setattr(yt_core, "_ACTIVE_FASTDL_COUNT", 0)
+    monkeypatch.setattr(yt_core, "_LAST_FASTDL_END_MONO", 0.0)
+    monkeypatch.setattr(yt_core, "_ACTIVE_FASTDL_LOCK", threading.Lock())
+    monkeypatch.setattr(yt_core, "log", lambda _m: None)
+    monkeypatch.setattr(fast_youtube_dl, "prewarm_youtube_fast_client", lambda **_kw: True)
+    monkeypatch.setattr(tiktok_vod_uploader, "_PROXY_HTTP1_POOL", {"http://p1:80": object(), "http://p2:80": object()})
+    monkeypatch.setattr(tiktok_vod_uploader, "_PROXY_SESSION_POOL", {})
+    monkeypatch.setattr(tiktok_vod_uploader, "is_upload_busy", lambda cooldown_seconds=2.0: False)
+    monkeypatch.setattr(tiktok_vod_uploader, "_get_warm_hosts_for_proxy", lambda _p, direct_mode=False: ["tos-no1a19-up.tiktokcdn-eu.com"])
+    monkeypatch.setattr(tiktok_vod_uploader, "_filter_due_bg_warm_hosts", lambda _p, hs, now_m=None: hs)
+    monkeypatch.setattr(
+        tiktok_vod_uploader,
+        "_prime_cdn_speedtest",
+        lambda *_a, **_kw: beats.append(yt_core._HOT_PREWARM_LAST_BEAT_MONO),
+    )
+    ticks = iter([10.0, 20.0, 30.0, 40.0, 50.0, 60.0])
+    monkeypatch.setattr(yt_core.time, "monotonic", lambda: next(ticks, 70.0))
+
+    yt_core._hot_prewarm_worker(None)
+    assert len(beats) == 2
+    assert beats[1] > beats[0]
+
+
+
+
 
 
 

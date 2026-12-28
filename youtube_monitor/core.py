@@ -1826,6 +1826,11 @@ def _sanitize_recent_observed_videos(raw_list, limit: int = AUDIT_RECENT_VIDEOS_
     return cleaned
 
 
+def _clean_profile_name(value: Any) -> str:
+    """Loại bỏ ký tự ẩn UTF-8 BOM/zero-width và khoảng trắng thừa khỏi tên profile."""
+    return str(value or "").replace("\ufeff", "").replace("\u200b", "").replace("\u200c", "").replace("\u200d", "").strip()
+
+
 class ChannelsStore:
     def __init__(self, path):
         self.path = Path(path)
@@ -1840,7 +1845,7 @@ class ChannelsStore:
         for cid, meta in self._channels.items():
             out[cid] = {
                 "folder": meta.get("folder"),
-                "profile_name": meta.get("profile_name", ""),
+                "profile_name": _clean_profile_name(meta.get("profile_name", "")),
                 "active": bool(meta.get("active", True)),
                 "hot_poll": bool(meta.get("hot_poll")) or str(meta.get("priority") or "").strip().lower() == "hot",
                 "priority": str(meta.get("priority") or ("hot" if meta.get("hot_poll") else "")).strip().lower(),
@@ -1880,7 +1885,7 @@ class ChannelsStore:
                 for cid, meta in data.items():
                     self._channels[cid] = {
                         "folder": meta.get("folder") or str(DOWNLOADS_DIR / cid),
-                        "profile_name": meta.get("profile_name", ""),
+                        "profile_name": _clean_profile_name(meta.get("profile_name", "")),
                         "active": meta.get("active", True),
                         "hot_poll": bool(meta.get("hot_poll")) or str(meta.get("priority") or "").strip().lower() == "hot",
                         "priority": str(meta.get("priority") or ("hot" if meta.get("hot_poll") else "")).strip().lower(),
@@ -1973,7 +1978,7 @@ class ChannelsStore:
                 min_dur = default_min
             self._channels[cid] = {
                 "folder": folder,
-                "profile_name": profile_name,
+                "profile_name": _clean_profile_name(profile_name),
                 "active": True,
                 "seen": set(existing.get("seen", set())),
                 "last_pub_utc": existing.get("last_pub_utc"),
@@ -2643,6 +2648,7 @@ def _hot_prewarm_worker(run_gen):
                                 _get_warm_hosts_fn = getattr(_vod_mod, "_get_warm_hosts_for_proxy", None)
                                 _filter_due_fn = getattr(_vod_mod, "_filter_due_bg_warm_hosts", None)
                                 for _px_url, _pool in pools:
+                                    _HOT_PREWARM_LAST_BEAT_MONO = time.monotonic()
                                     if _pool is None:
                                         continue
                                     if callable(_upload_busy_fn) and _upload_busy_fn():
@@ -2691,6 +2697,7 @@ def _hot_prewarm_worker(run_gen):
                                 with _vod_mod._SESSION_POOL_LOCK:
                                     tls_sessions = list(getattr(_vod_mod, "_PROXY_SESSION_POOL", {}).values())
                                 for _tsess in tls_sessions:
+                                    _HOT_PREWARM_LAST_BEAT_MONO = time.monotonic()
                                     if _tsess is None:
                                         continue
                                     if callable(_upload_busy_fn) and _upload_busy_fn():
@@ -4560,9 +4567,11 @@ _last_tunnel_was_rate_limited = False
 _tunnel_429_streak = 0
 _HOT_PREWARM_LAST_BEAT_MONO = 0.0
 _STALL_WATCHDOG_LAST_DUMP_MONO = 0.0
+_STALL_WATCHDOG_HIT_COUNT = 0
 _STALL_WATCHDOG_SCHEDULER_LIMIT_S = 45.0
 _STALL_WATCHDOG_PREWARM_LIMIT_S = 60.0
 _STALL_WATCHDOG_COOLDOWN_S = 300.0
+_STALL_WATCHDOG_LONG_COOLDOWN_S = 1800.0
 
 
 def _dump_all_thread_stacks(reason: str) -> str:
@@ -4587,16 +4596,14 @@ def _dump_all_thread_stacks(reason: str) -> str:
 
 
 def _stall_watchdog_worker(run_gen=None):
-    """Giám sát nhịp Scheduler & HotPrewarm; tự dump stack trace nếu đứng quá ngưỡng."""
-    global _STALL_WATCHDOG_LAST_DUMP_MONO
+    """Giám sát nhịp Scheduler & HotPrewarm; dump stack trace 3 lần đầu (300s) rồi giãn 1800s để tránh phình log."""
+    global _STALL_WATCHDOG_LAST_DUMP_MONO, _STALL_WATCHDOG_HIT_COUNT
     while not stop_event.is_set() and (run_gen is None or _get_monitor_gen() == run_gen):
         if stop_event.wait(10.0):
             break
         if run_gen is not None and _get_monitor_gen() != run_gen:
             break
         now_m = time.monotonic()
-        if _STALL_WATCHDOG_LAST_DUMP_MONO > 0.0 and (now_m - _STALL_WATCHDOG_LAST_DUMP_MONO) < _STALL_WATCHDOG_COOLDOWN_S:
-            continue
         reasons = []
         sched = _predictive_scheduler
         if sched is not None:
@@ -4605,9 +4612,15 @@ def _stall_watchdog_worker(run_gen=None):
                 reasons.append(f"Scheduler={now_m - s_beat:.1f}s")
         if _HOT_PREWARM_LAST_BEAT_MONO > 0.0 and (now_m - _HOT_PREWARM_LAST_BEAT_MONO) > _STALL_WATCHDOG_PREWARM_LIMIT_S:
             reasons.append(f"HotPrewarm={now_m - _HOT_PREWARM_LAST_BEAT_MONO:.1f}s")
-        if reasons:
-            _STALL_WATCHDOG_LAST_DUMP_MONO = now_m
-            _dump_all_thread_stacks(", ".join(reasons))
+        if not reasons:
+            _STALL_WATCHDOG_HIT_COUNT = 0
+            continue
+        eff_cooldown = _STALL_WATCHDOG_COOLDOWN_S if _STALL_WATCHDOG_HIT_COUNT < 3 else _STALL_WATCHDOG_LONG_COOLDOWN_S
+        if _STALL_WATCHDOG_LAST_DUMP_MONO > 0.0 and (now_m - _STALL_WATCHDOG_LAST_DUMP_MONO) < eff_cooldown:
+            continue
+        _STALL_WATCHDOG_LAST_DUMP_MONO = now_m
+        _STALL_WATCHDOG_HIT_COUNT += 1
+        _dump_all_thread_stacks(f"{', '.join(reasons)} (hit={_STALL_WATCHDOG_HIT_COUNT})")
 
 
 def _resolve_host_ips_via_doh(hostname: str, timeout: float = 5.0) -> List[str]:

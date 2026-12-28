@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import zipfile
 from pathlib import Path
 
@@ -16,6 +17,8 @@ _ffmpeg_install_lock = threading.Lock()
 _encoder_cache = None
 _ffmpeg_exe_cache = None
 _ffprobe_exe_cache = None
+_check_ffmpeg_cache = None  # (checked_mono, ffmpeg_sig, ffprobe_sig, result_tuple)
+_CHECK_FFMPEG_CACHE_TTL_SECONDS = 60.0
 
 
 def _app_root():
@@ -176,8 +179,9 @@ def detect_gpu_encoder():
 
 
 def invalidate_encoder_cache():
-    global _encoder_cache
+    global _encoder_cache, _check_ffmpeg_cache
     _encoder_cache = None
+    _check_ffmpeg_cache = None
 
 
 def _verify_exe(path):
@@ -200,19 +204,46 @@ def _verify_exe(path):
         return False
 
 
-def check_ffmpeg():
+def _exe_sig(path):
+    if not path:
+        return ("", 0.0, 0)
+    try:
+        st = path.stat()
+        return (str(path), float(st.st_mtime), int(st.st_size))
+    except Exception:
+        return (str(path), 0.0, 0)
+
+
+def check_ffmpeg(force=False):
+    global _check_ffmpeg_cache
     ffmpeg = find_ffmpeg()
     ffprobe = find_ffprobe()
+    ff_sig = _exe_sig(ffmpeg)
+    fp_sig = _exe_sig(ffprobe)
+    now_m = time.monotonic()
+    with _ffmpeg_check_lock:
+        if (
+            not force
+            and _check_ffmpeg_cache is not None
+            and (now_m - _check_ffmpeg_cache[0]) < _CHECK_FFMPEG_CACHE_TTL_SECONDS
+            and _check_ffmpeg_cache[1] == ff_sig
+            and _check_ffmpeg_cache[2] == fp_sig
+        ):
+            return _check_ffmpeg_cache[3]
     if not ffmpeg:
-        return False, "Không tìm thấy ffmpeg", ""
-    if not ffprobe:
-        return False, "Không tìm thấy ffprobe", ""
-    if not _verify_exe(ffmpeg):
-        return False, "ffmpeg không chạy được", ""
-    if not _verify_exe(ffprobe):
-        return False, "ffprobe không chạy được", ""
-    src = ffmpeg_source()
-    return True, f"FFmpeg sẵn sàng ({src})", src
+        res = (False, "Không tìm thấy ffmpeg", "")
+    elif not ffprobe:
+        res = (False, "Không tìm thấy ffprobe", "")
+    elif not _verify_exe(ffmpeg):
+        res = (False, "ffmpeg không chạy được", "")
+    elif not _verify_exe(ffprobe):
+        res = (False, "ffprobe không chạy được", "")
+    else:
+        src = ffmpeg_source()
+        res = (True, f"FFmpeg sẵn sàng ({src})", src)
+    with _ffmpeg_check_lock:
+        _check_ffmpeg_cache = (now_m, ff_sig, fp_sig, res)
+    return res
 
 
 def _validate_sha256_format(hex_str):

@@ -496,8 +496,9 @@ def _warm_innertube_player_endpoint(sess: Any, timeout: float = 3.0, *, hedge_se
 
     hedge_post = getattr(hedge_sess, "post", None) if (hedge_sess is not None and hedge_sess is not sess) else None
     if callable(hedge_post):
-        with ThreadPoolExecutor(max_workers=2) as ex:
-            list(ex.map(_hit, (post_fn, hedge_post)))
+        # Gọi tuần tự để không tạo ThreadPoolExecutor mới mỗi 8s (tránh deadlock _global_shutdown_lock trên Python 3.14).
+        _hit(post_fn)
+        _hit(hedge_post)
         return True
     try:
         post_fn(INNERTUBE_PLAYER_URL, json=payload, headers=hdrs, timeout=timeout)
@@ -522,29 +523,19 @@ def prewarm_youtube_fast_client(warm_ggc_sockets: int = 6) -> bool:
         ggc = _LAST_GGC_HOST
         if ggc:
             if h_sess is not None:
-                # Giữ nóng 2 kết nối HTTP/2 độc lập (chính + hedge) tới GGC gần nhất
-                def _hit_ggc_pair(s_obj: Any) -> None:
+                # Giữ nóng 2 kết nối HTTP/2 độc lập (chính + hedge) tuần tự — không tạo ThreadPoolExecutor ở vòng nền.
+                for s_obj in (sess, h_sess):
                     try:
                         s_obj.head(f"https://{ggc}/", timeout=2.5)
                     except Exception:
                         pass
-
-                with ThreadPoolExecutor(max_workers=2) as ex:
-                    list(ex.map(_hit_ggc_pair, (sess, h_sess)))
             else:
                 n_sock = max(1, min(6, int(warm_ggc_sockets or 1)))
-
-                def _hit_ggc(_idx: int) -> None:
+                for _idx in range(n_sock):
                     try:
                         sess.head(f"https://{ggc}/", timeout=2.5)
                     except Exception:
                         pass
-
-                if n_sock == 1:
-                    _hit_ggc(0)
-                else:
-                    with ThreadPoolExecutor(max_workers=n_sock) as ex:
-                        list(ex.map(_hit_ggc, range(n_sock)))
         return True
     except Exception:
         return False

@@ -100,6 +100,7 @@ HOST_SELECT_LOG_INTERVAL_SECONDS = 900.0  # Giãn log HostSelectMiss lặp lại
 HOST_BANDWIDTH_PRIME_TTL_SECONDS = 90.0  # Làm nóng cwnd 3 socket mỗi 90s
 BG_WARM_NORMAL_INTERVAL_SECONDS = 20.0
 BG_WARM_SLOW_INTERVAL_SECONDS = 60.0
+BG_WARM_FAIL_BACKOFF_STEPS_SECONDS = (60.0, 180.0, 300.0)  # Backoff khi fail/timeout liên tiếp: 60s -> 3p -> 5p
 BG_WARM_SLOW_THRESHOLD_MS = 3000.0
 BG_WARM_RECOVER_THRESHOLD_MS = 2000.0
 DIRECT_SO_SNDBUF_BYTES = 4 * 1024 * 1024 # 4 MB TCP send buffer cho direct CDN pool
@@ -607,7 +608,7 @@ def _record_bg_warm_result(
     failed: bool = False,
     now_m: Optional[float] = None,
 ) -> float:
-    """Cập nhật trạng thái chậm/hồi cho (proxy, host) và trả về nhịp bơm nóng tiếp theo (20s hoặc 60s)."""
+    """Cập nhật trạng thái chậm/lỗi/hồi cho (proxy, host) và trả về nhịp bơm nóng tiếp theo (20s / 60s / 180s / 300s)."""
     hs = str(host or "").strip()
     if not hs:
         return BG_WARM_NORMAL_INTERVAL_SECONDS
@@ -617,18 +618,30 @@ def _record_bg_warm_result(
     with _SESSION_POOL_LOCK:
         prev = _BG_WARM_HOST_STATE.get(key) or {}
         was_slow = bool(prev.get("slow", False))
-        if failed or float(last_ms) > BG_WARM_SLOW_THRESHOLD_MS:
+        prev_fail_count = int(prev.get("fail_count") or 0)
+        if failed:
+            fail_count = prev_fail_count + 1
             is_slow = True
+            tier_idx = min(fail_count - 1, len(BG_WARM_FAIL_BACKOFF_STEPS_SECONDS) - 1)
+            interval_s = BG_WARM_FAIL_BACKOFF_STEPS_SECONDS[tier_idx]
+        elif float(last_ms) > BG_WARM_SLOW_THRESHOLD_MS:
+            fail_count = 0
+            is_slow = True
+            interval_s = BG_WARM_SLOW_INTERVAL_SECONDS
         elif was_slow and float(last_ms) < BG_WARM_RECOVER_THRESHOLD_MS:
+            fail_count = 0
             is_slow = False
+            interval_s = BG_WARM_NORMAL_INTERVAL_SECONDS
         else:
+            fail_count = 0
             is_slow = was_slow
-        interval_s = BG_WARM_SLOW_INTERVAL_SECONDS if is_slow else BG_WARM_NORMAL_INTERVAL_SECONDS
+            interval_s = BG_WARM_SLOW_INTERVAL_SECONDS if is_slow else BG_WARM_NORMAL_INTERVAL_SECONDS
         # Host khỏe đặt next_due_at=0.0 để nhịp 20s của _hot_prewarm_worker không bị trượt vì thời gian upload 1MB.
         _BG_WARM_HOST_STATE[key] = {
-            "next_due_at": (cur_m + BG_WARM_SLOW_INTERVAL_SECONDS) if is_slow else 0.0,
+            "next_due_at": (cur_m + interval_s) if is_slow else 0.0,
             "slow": is_slow,
             "last_ms": float(last_ms),
+            "fail_count": fail_count,
         }
     return interval_s
 
@@ -646,8 +659,6 @@ def _prime_cdn_speedtest(
     px_key_for_backoff: str = "",
 ) -> None:
     """Làm nóng TCP cwnd trên đúng host đích bằng endpoint ?speedtest (không tốn vé ApplyUploadInner)."""
-    from concurrent.futures import ThreadPoolExecutor
-
     dummy = b"\x00" * payload_bytes
     headers = {"content-crc32": "ignore", "content-type": "application/octet-stream"}
     n_rounds = max(1, int(rounds or 1))
@@ -688,11 +699,11 @@ def _prime_cdn_speedtest(
                     except Exception:
                         pass
             except Exception as exc:
-                if px_key_for_backoff:
-                    _record_bg_warm_result(px_key_for_backoff, hs, last_ms, failed=True)
+                next_s = _record_bg_warm_result(px_key_for_backoff, hs, last_ms, failed=True) if px_key_for_backoff else 0.0
+                next_suffix = f" next={next_s:.0f}s" if (px_key_for_backoff and next_s > BG_WARM_NORMAL_INTERVAL_SECONDS) else ""
                 try:
                     from log_engine import write_debug_log
-                    write_debug_log(f"[VOD][WarmCDN] fail {hs} r{r_idx}/{n_rounds}: {exc}", source="APP")
+                    write_debug_log(f"[VOD][WarmCDN] fail {hs} r{r_idx}/{n_rounds}{next_suffix}: {exc}", source="APP")
                 except Exception:
                     pass
                 return
@@ -726,8 +737,18 @@ def _prime_cdn_speedtest(
             if duplicate_eu_sockets and ("no1a" in hs or "tiktokcdn-eu" in hs):
                 expanded.append(hs)
         try:
-            with ThreadPoolExecutor(max_workers=min(6, len(expanded))) as ex:
-                list(ex.map(_hit, expanded))
+            # Dùng trực tiếp (1 host) hoặc threading.Thread thuần (>1 host) — tránh tạo ThreadPoolExecutor giữ _global_shutdown_lock.
+            if len(expanded) == 1:
+                _hit(expanded[0])
+            else:
+                workers = [
+                    threading.Thread(target=_hit, args=(hs,), daemon=True)
+                    for hs in expanded[:6]
+                ]
+                for w in workers:
+                    w.start()
+                for w in workers:
+                    w.join(timeout=25.0)
         except Exception:
             pass
 
@@ -761,8 +782,6 @@ def _spawn_cdn_preconnect(uploader: "TikTokVodUploader", upload_host: str) -> No
             target_hosts.append(sibling)
 
     def _preconnect_cdn() -> None:
-        from concurrent.futures import ThreadPoolExecutor
-
         pool = _get_direct_http_pool() if use_direct else (_get_proxy_http1_pool(px_url) if px_url else _get_direct_http_pool())
         if pool is None:
             return
@@ -787,31 +806,26 @@ def _spawn_cdn_preconnect(uploader: "TikTokVodUploader", upload_host: str) -> No
                     if warm_key not in _INITIAL_CWND_WARMED_KEYS:
                         _INITIAL_CWND_WARMED_KEYS.add(warm_key)
                         should_init_warm = True
-            with ThreadPoolExecutor(max_workers=min(4, len(tasks) + (1 if should_init_warm else 0))) as ex:
-                fut_heads = [ex.submit(_ping_one, t) for t in tasks]
-                fut_st = None
-                if should_init_warm:
-                    # Chỉ bơm 2x1MB đúng 1 lần đầu; trên DIRECT EU (no1a) giữ cả no1a19 & no1a16 nóng tránh cú lạnh 9.7-11.1s.
-                    init_hosts = [winner_host]
-                    if use_direct and pair and pair[0] == "no1a":
-                        for sib in (pair[2], pair[1]):
-                            if sib not in init_hosts:
-                                init_hosts.append(sib)
-                    fut_st = ex.submit(
-                        _prime_cdn_speedtest,
-                        pool,
-                        init_hosts,
-                        1024 * 1024,
-                        rounds=2,
-                        log_label=("DIRECT-INIT" if use_direct else "PROXY-INIT"),
-                        log_slow_ms=0.0,
-                        skip_if_busy=True,
-                        duplicate_eu_sockets=(not use_direct),
-                    )
-                for f in fut_heads:
-                    f.result()
-                if fut_st is not None:
-                    fut_st.result()
+            # Chạy tuần tự ngay trên thread nền này — không tạo ThreadPoolExecutor lồng nhau.
+            for t in tasks:
+                _ping_one(t)
+            if should_init_warm:
+                # Chỉ bơm 2x1MB đúng 1 lần đầu; trên DIRECT EU (no1a) giữ cả no1a19 & no1a16 nóng tránh cú lạnh 9.7-11.1s.
+                init_hosts = [winner_host]
+                if use_direct and pair and pair[0] == "no1a":
+                    for sib in (pair[2], pair[1]):
+                        if sib not in init_hosts:
+                            init_hosts.append(sib)
+                _prime_cdn_speedtest(
+                    pool,
+                    init_hosts,
+                    1024 * 1024,
+                    rounds=2,
+                    log_label=("DIRECT-INIT" if use_direct else "PROXY-INIT"),
+                    log_slow_ms=0.0,
+                    skip_if_busy=True,
+                    duplicate_eu_sockets=(not use_direct),
+                )
         except Exception:
             pass
 

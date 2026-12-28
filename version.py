@@ -1,4 +1,4 @@
-__version__ = "1.5.35"
+__version__ = "1.5.36"
 RESOURCE_RELEASE_VERSION = "1.1.0"
 APP_NAME = "TikTokAutoUploader"
 RELEASE_ASSET_PREFIX = "DONGLAO-TIKTOK-v"
