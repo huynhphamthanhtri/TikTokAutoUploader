@@ -10,8 +10,38 @@ Features:
 - Volatile health reconciliation for active/visible profiles.
 """
 
+from datetime import datetime
 import threading
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+
+def extract_daily_limit_state(
+    profile: Dict[str, Any],
+    today_str: Optional[str] = None,
+) -> Tuple[int, int]:
+    """Trả về (effective_today_count, max_uploads_per_day) an toàn, không mutate dict đầu vào."""
+    if today_str is None:
+        today_str = datetime.now().strftime("%Y-%m-%d")
+    cfg = (profile or {}).get("config") or {}
+    try:
+        limit = int(cfg.get("max_uploads_per_day", 0) or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    same_day = (profile or {}).get("uploads_today_date") == today_str
+    try:
+        today_count = int((profile or {}).get("uploads_today_count", 0) or 0) if same_day else 0
+    except (TypeError, ValueError):
+        today_count = 0
+    return max(0, today_count), max(0, limit)
+
+
+def format_daily_limit_badge(
+    profile: Dict[str, Any],
+    today_str: Optional[str] = None,
+) -> str:
+    """Định dạng gọn cho cột Limit/Ngày: '0/3', '3/3', hoặc '2/∞' khi không giới hạn."""
+    today_count, limit = extract_daily_limit_state(profile, today_str=today_str)
+    return f"{today_count}/{limit}" if limit > 0 else f"{today_count}/∞"
 
 
 def build_row_model(
@@ -148,6 +178,7 @@ def build_row_model(
     yt_count = int((channel_counts or {}).get(name, 0) or 0)
     has_yt_channel = yt_count > 0
     yt_channel_badge = f"📺 {yt_count} kênh" if has_yt_channel else "⚪ Chưa gắn"
+    daily_limit_badge = format_daily_limit_badge(profile)
 
     values = (
         name,
@@ -161,6 +192,7 @@ def build_row_model(
         cfg.get("folder_path", ""),
         short_err,
         yt_channel_badge,
+        daily_limit_badge,
     )
 
     filter_keys = {
@@ -182,7 +214,7 @@ def build_row_model(
         "filter_keys": filter_keys,
         "project": cfg.get("project_name", "Mặc định"),
         "analytics_sort_value": views_30d if isinstance(views_30d, (int, float)) else -1,
-        "search_blob": f"{name} {tiktok_id} {yt_channel_badge} {cookie_badge} {activity_badge} {mono_badge} {analytics_display} {proxy_str} {region} {cfg.get('folder_path', '')} {last_err}".lower(),
+        "search_blob": f"{name} {tiktok_id} {yt_channel_badge} {daily_limit_badge} {cookie_badge} {activity_badge} {mono_badge} {analytics_display} {proxy_str} {region} {cfg.get('folder_path', '')} {last_err}".lower(),
     }
 
 

@@ -142,7 +142,7 @@ class TestAppUIContract(unittest.TestCase):
         tree = widgets["tree"]
         expected_columns = (
             'name', 'tiktok', 'cookie_st', 'activity', 'monetization', 'analytics',
-            'proxy_region', 'upload', 'folder', 'last_error'
+            'proxy_region', 'upload', 'folder', 'last_error', 'yt_channel', 'daily_limit'
         )
         self.assertEqual(tree["columns"], expected_columns)
 

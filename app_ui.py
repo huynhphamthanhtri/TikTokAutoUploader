@@ -27,10 +27,10 @@ from ui_components import (
 
 
 TABLE_PRESETS = {
-    "Vận hành (Mặc định)": ('name', 'tiktok', 'yt_channel', 'cookie_st', 'activity', 'proxy_region', 'upload'),
-    "Hiệu suất / Kênh": ('name', 'tiktok', 'yt_channel', 'analytics', 'upload', 'cookie_st', 'activity'),
+    "Vận hành (Mặc định)": ('name', 'tiktok', 'yt_channel', 'cookie_st', 'activity', 'proxy_region', 'upload', 'daily_limit'),
+    "Hiệu suất / Kênh": ('name', 'tiktok', 'yt_channel', 'analytics', 'upload', 'daily_limit', 'cookie_st', 'activity'),
     "Kiếm tiền / Thuế": ('name', 'tiktok', 'monetization', 'cookie_st', 'activity', 'proxy_region'),
-    "Tất cả cột": ('name', 'tiktok', 'yt_channel', 'cookie_st', 'activity', 'monetization', 'analytics', 'proxy_region', 'upload', 'folder', 'last_error'),
+    "Tất cả cột": ('name', 'tiktok', 'yt_channel', 'cookie_st', 'activity', 'monetization', 'analytics', 'proxy_region', 'upload', 'daily_limit', 'folder', 'last_error'),
 }
 
 
@@ -462,6 +462,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
         ("Xóa", handlers['delete_profile']),
         ("Gán DA", handlers['assign_to_project']),
         ("🌐 Gán Proxy", handlers.get('batch_set_proxy', lambda: None)),
+        ("📊 Đặt Limit/Ngày", handlers.get('batch_set_daily_limit', lambda: None)),
         ("🌐 Check Proxy", handlers.get('batch_check_selected_proxies', lambda: None)),
         ("Import", handlers['batch_add_profiles']),
         ("Export", handlers['export_profiles']),
@@ -754,7 +755,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     tree = ttk.Treeview(
         table_frame,
         style="Modern.Treeview",
-        columns=('name', 'tiktok', 'cookie_st', 'activity', 'monetization', 'analytics', 'proxy_region', 'upload', 'folder', 'last_error', 'yt_channel'),
+        columns=('name', 'tiktok', 'cookie_st', 'activity', 'monetization', 'analytics', 'proxy_region', 'upload', 'folder', 'last_error', 'yt_channel', 'daily_limit'),
         show="headings",
         selectmode="extended",
     )
@@ -769,6 +770,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     tree.heading('folder', text='Thư Mục Video', command=lambda: handlers['sort_tree'](tree, 'folder', False))
     tree.heading('last_error', text='Chi Tiết Lỗi', command=lambda: handlers['sort_tree'](tree, 'last_error', False))
     tree.heading('yt_channel', text='Kênh YT', command=lambda: handlers['sort_tree'](tree, 'yt_channel', False))
+    tree.heading('daily_limit', text='Limit/Ngày', command=lambda: handlers['sort_tree'](tree, 'daily_limit', False))
 
     tree.column('name', width=140, minwidth=100, stretch=False)
     tree.column('tiktok', width=125, minwidth=90, anchor='center', stretch=False)
@@ -781,6 +783,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     tree.column('folder', width=130, minwidth=80, stretch=False)
     tree.column('last_error', width=170, minwidth=100, stretch=True)
     tree.column('yt_channel', width=92, minwidth=75, anchor='center', stretch=False)
+    tree.column('daily_limit', width=95, minwidth=80, anchor='center', stretch=False)
 
     # Đặt mặc định 6 cột cốt lõi (~810px) cho Chế độ Vận hành
     tree["displaycolumns"] = TABLE_PRESETS["Vận hành (Mặc định)"]
@@ -1648,6 +1651,7 @@ def build_dashboard(root: Any, state: Dict[str, Any], handlers: Dict[str, Any]) 
     menu_manage.add_command(label="Đổi tên", command=handlers['rename_profile'])
     menu_manage.add_command(label="📁 Gán vào dự án...", command=handlers['assign_to_project'])
     menu_manage.add_command(label="🌐 Gán Proxy Hàng Loạt...", command=handlers.get('batch_set_proxy', lambda: None))
+    menu_manage.add_command(label="📊 Đặt Limit/Ngày Hàng Loạt...", command=handlers.get('batch_set_daily_limit', lambda: None))
     menu_manage.add_command(label="⚡ Tối Ưu Tốc Độ (Đã chọn)", command=handlers.get('batch_optimize_profiles', lambda: None))
     menu_manage.add_command(label="📂 Mở thư mục Profile (User Data)", command=handlers.get('open_profile_folder', lambda: None))
     menu_manage.add_separator()

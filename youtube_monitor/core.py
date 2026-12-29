@@ -1561,6 +1561,77 @@ def get_api_pool_summary(items=None):
     return counts
 
 
+def _format_export_timestamp(ts):
+    try:
+        val = float(ts or 0.0)
+    except (TypeError, ValueError):
+        return ""
+    if val <= 0.0:
+        return ""
+    try:
+        return datetime.fromtimestamp(val).strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def format_api_keys_export(items, *, fmt="txt"):
+    """Định dạng danh sách status dict từ get_api_keys_pool_status() ra TXT hoặc CSV.
+
+    - fmt='txt': mỗi dòng 1 API key nguyên văn (giữ thứ tự, loại trùng/rỗng),
+      tương thích round-trip 100% với parse_api_keys_text().
+    - fmt='csv': 7 cột khớp ApiKeyInfo, dùng csv.writer với lineterminator='\\n'
+      để ghi với newline='' trên Windows không sinh dòng trống kép.
+    """
+    import csv as _csv
+    import io as _io
+
+    mode = str(fmt or "txt").strip().lower()
+    if mode not in ("txt", "csv"):
+        raise ValueError(f"Định dạng xuất không hỗ trợ: {fmt!r} (chỉ hỗ trợ 'txt' hoặc 'csv').")
+
+    seen = set()
+    normalized = []
+    for item in (items or []):
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        normalized.append(item)
+
+    if mode == "txt":
+        return "\n".join(str(it.get("key") or "").strip() for it in normalized)
+
+    buf = _io.StringIO()
+    writer = _csv.writer(buf, lineterminator="\n")
+    writer.writerow([
+        "api_key",
+        "status",
+        "last_used_at",
+        "quota_resets_at",
+        "retry_after",
+        "consecutive_errors",
+        "last_error_message",
+    ])
+    for it in normalized:
+        err_clean = " ".join(str(it.get("last_error_message") or "").split())
+        try:
+            consec_err = int(it.get("consecutive_errors") or 0)
+        except (TypeError, ValueError):
+            consec_err = 0
+        writer.writerow([
+            str(it.get("key") or "").strip(),
+            str(it.get("status") or "ACTIVE"),
+            _format_export_timestamp(it.get("last_used_at")),
+            _format_export_timestamp(it.get("quota_resets_at")),
+            _format_export_timestamp(it.get("retry_after")),
+            consec_err,
+            err_clean,
+        ])
+    return buf.getvalue()
+
+
 def test_api_key_in_pool(api_key):
     api_key = str(api_key or "").strip()
     get_api_keys_pool_status()

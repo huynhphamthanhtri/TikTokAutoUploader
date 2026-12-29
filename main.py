@@ -2999,6 +2999,25 @@ def _treeview_sort_column(tv, col, reverse):
                 if 'đang chạy' in val or 'running' in val: return 1
                 return 0
             data.sort(key=sort_key_status, reverse=reverse)
+        elif col == 'daily_limit':
+            def sort_key_daily_limit(t):
+                val = str(t[0]).strip()
+                parts = val.split('/', 1)
+                if len(parts) == 2:
+                    try:
+                        cur = int(parts[0])
+                    except ValueError:
+                        cur = 0
+                    lim_raw = parts[1].strip()
+                    if lim_raw == '∞':
+                        return (10**9, cur)
+                    try:
+                        lim = int(lim_raw)
+                        return (lim if lim > 0 else 10**9, cur)
+                    except ValueError:
+                        return (10**9 + 1, cur)
+                return (10**9 + 2, 0)
+            data.sort(key=sort_key_daily_limit, reverse=reverse)
         else:
             try: data.sort(key=lambda t: float(t[0]), reverse=reverse)
             except Exception: data.sort(key=lambda t: str(t[0]).lower(), reverse=reverse)
@@ -5386,12 +5405,14 @@ def update_profile_list(*args):
     # Precompute ownership conflict set & formatter once per render pass: O(N) instead of O(N^2)
     blocked_conflict_names = _profile_conflict_blocked_names()
     from tiktok_analytics import format_views_follow_badge
+    from profile_table_engine import format_daily_limit_badge
+    today_str_render = datetime.now().strftime('%Y-%m-%d')
 
     for name in iter_names:
         ui = _profile_ui(name)
         running = profiles[name]['running']
         cfg = profiles[name]['config']
-        lim = str(cfg.get('max_uploads_per_day', 0)) if cfg.get('max_uploads_per_day', 0) > 0 else "Không"
+        daily_limit_badge = format_daily_limit_badge(profiles[name], today_str=today_str_render)
         tiktok_id = str(cfg.get('tiktok_id', '') or cfg.get('tiktok_account', '') or '').lstrip('@')
         tiktok_display = f"@{tiktok_id}" if tiktok_id else ""
         region = _profile_region(cfg)
@@ -5519,7 +5540,7 @@ def update_profile_list(*args):
 
         # Khớp từ khóa tìm kiếm (Search filter)
         row_blob = (
-            f"{name} {tiktok_id} {yt_channel_badge} {cookie_badge} {activity_badge} {mono_badge} {analytics_badge} "
+            f"{name} {tiktok_id} {yt_channel_badge} {daily_limit_badge} {cookie_badge} {activity_badge} {mono_badge} {analytics_badge} "
             f"{proxy_str} {region} {upload_badge} "
             f"{ui.get('last_error','')} {cfg.get('folder_path','')}"
         ).lower()
@@ -5559,6 +5580,7 @@ def update_profile_list(*args):
             snapshot,
             ui,
             upload_badge,
+            daily_limit_badge,
         ))
 
     # Pagination calculations
@@ -5598,7 +5620,7 @@ def update_profile_list(*args):
     row_map = {}
     order = []
     for item in paged_items:
-        name, cfg, tiktok_display, yt_channel_badge, cookie_badge, activity_badge, mono_badge, analytics_badge, proxy_region_badge, snapshot, ui, upload_badge = item
+        name, cfg, tiktok_display, yt_channel_badge, cookie_badge, activity_badge, mono_badge, analytics_badge, proxy_region_badge, snapshot, ui, upload_badge, daily_limit_badge = item
         uuid = ensure_account_uuid(cfg)
         row_map[uuid] = (
             name,
@@ -5614,6 +5636,7 @@ def update_profile_list(*args):
                 cfg.get('folder_path', ''),
                 _short_ui_text(ui.get('last_error', '')),
                 yt_channel_badge,
+                daily_limit_badge,
             ),
             row_tags(snapshot),
         )
@@ -6168,19 +6191,23 @@ def stop_profile(selected_name=None, reason="MANUAL"):
     root.after(0, request_profile_refresh)
 
 
-def reconcile_daily_resumes():
+def _reconcile_daily_resumes_impl(target_names=None):
     """
     Đối soát và tự động khởi động lại các profile đang ở trạng thái 'Chờ ngày mới'
     (auto_daily_resume == True) khi đã sang ngày mới hoặc quota cho phép.
+    Nếu truyền target_names thì chỉ xét các profile nằm trong tập đó.
     Khởi động tuần tự (staggered delay) để tránh quá tải tài nguyên.
     """
     if not _license_guard():
         return
 
+    allow_set = set(target_names) if target_names is not None else None
     current_date_str = datetime.now().strftime('%Y-%m-%d')
     to_resume = []
 
     for name, prof in list(profiles.items()):
+        if allow_set is not None and name not in allow_set:
+            continue
         if not prof.get('auto_daily_resume'):
             continue
 
@@ -6189,8 +6216,11 @@ def reconcile_daily_resumes():
             prof['uploads_today_count'] = 0
             prof['uploads_today_date'] = current_date_str
 
-        limit = prof.get('config', {}).get('max_uploads_per_day', 0)
-        today_count = prof.get('uploads_today_count', 0)
+        try:
+            limit = int(prof.get('config', {}).get('max_uploads_per_day', 0) or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        today_count = int(prof.get('uploads_today_count', 0) or 0)
 
         if limit == 0 or today_count < limit:
             if not prof.get('running', False):
@@ -6220,6 +6250,10 @@ def reconcile_daily_resumes():
                 time.sleep(1.5)
 
     threading.Thread(target=_staggered_start, daemon=True).start()
+
+
+def reconcile_daily_resumes():
+    return _reconcile_daily_resumes_impl(None)
 
 
 # =========================
@@ -6545,6 +6579,104 @@ def batch_set_proxy():
         selected_profiles=selected_names,
         on_save=_on_save,
         proxy_type_default=first_type,
+    )
+
+
+def _build_daily_limit_snapshot(names: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    from profile_table_engine import extract_daily_limit_state
+    today_str = datetime.now().strftime('%Y-%m-%d')
+    snap: Dict[str, Dict[str, Any]] = {}
+    for name in names:
+        prof = profiles.get(name)
+        if not prof:
+            continue
+        today_count, old_limit = extract_daily_limit_state(prof, today_str=today_str)
+        snap[name] = {
+            'old_limit': old_limit,
+            'today_count': today_count,
+            'running': bool(prof.get('running', False)),
+            'auto_daily_resume': bool(prof.get('auto_daily_resume', False)),
+        }
+    return snap
+
+
+def batch_set_daily_limit():
+    if not _license_guard():
+        return
+    all_names = sorted(profiles.keys())
+    if not all_names:
+        messagebox.showinfo("Thông báo", "Chưa có hồ sơ nào để đặt giới hạn.")
+        return
+
+    selected_names = _selected_tree_profile_names()
+    active_project = selected_project_var.get() if 'selected_project_var' in globals() else ALL_OPTION
+    project_names = sorted(
+        n for n in all_names
+        if active_project == ALL_OPTION or _profile_project(profiles[n]) == active_project
+    )
+    snapshot_by_name = _build_daily_limit_snapshot(all_names)
+
+    from ui_dialogs import BatchSetDailyLimitModal
+
+    def _on_apply(target_names: List[str], new_limit: int, auto_wake: bool) -> Tuple[bool, str]:
+        try:
+            limit_int = int(new_limit)
+        except (TypeError, ValueError):
+            return False, "Giới hạn phải là số nguyên >= 0."
+        if limit_int < 0:
+            return False, "Giới hạn phải là số nguyên >= 0."
+
+        from profile_table_engine import extract_daily_limit_state
+        today_str = datetime.now().strftime('%Y-%m-%d')
+        updated = 0
+        wake_candidates: List[str] = []
+        auto_stop_count = 0
+
+        for name in target_names:
+            prof = profiles.get(name)
+            if not prof:
+                continue
+            cfg = prof.setdefault('config', {})
+            cfg['max_uploads_per_day'] = limit_int
+            updated += 1
+
+            today_count, _ = extract_daily_limit_state(prof, today_str=today_str)
+            is_running = bool(prof.get('running', False))
+            if prof.get('auto_daily_resume') and not is_running and (limit_int == 0 or today_count < limit_int):
+                wake_candidates.append(name)
+            if is_running and limit_int > 0 and today_count >= limit_int:
+                auto_stop_count += 1
+
+        if updated == 0:
+            return False, "Không có hồ sơ hợp lệ nào để cập nhật."
+
+        save_configs()
+        update_profile_list()
+        try:
+            request_profile_refresh()
+        except Exception:
+            pass
+
+        if auto_wake and wake_candidates:
+            root.after(200, lambda names=list(wake_candidates): _reconcile_daily_resumes_impl(names))
+
+        limit_label = "không giới hạn (∞)" if limit_int == 0 else f"{limit_int} video/ngày"
+        msg = f"Đã đặt giới hạn {limit_label} cho {updated} hồ sơ."
+        if auto_wake and wake_candidates:
+            msg += f" Đang đánh thức {len(wake_candidates)} hồ sơ chờ ngày mới."
+        if auto_stop_count:
+            msg += f" {auto_stop_count} hồ sơ đang chạy sẽ tự chuyển Chờ ngày mới."
+        toast_manager.enqueue(msg, level="warning" if auto_stop_count else "info")
+        return True, msg
+
+    BatchSetDailyLimitModal(
+        parent=root,
+        selected_profiles=selected_names,
+        project_profiles=project_names,
+        all_profiles=all_names,
+        active_project_label=active_project or ALL_OPTION,
+        snapshot_by_name=snapshot_by_name,
+        on_apply=_on_apply,
     )
 
 
@@ -10933,6 +11065,7 @@ ui_handlers = {
     'rename_profile': rename_profile,
     'assign_to_project': assign_to_project,
     'batch_set_proxy': batch_set_proxy,
+    'batch_set_daily_limit': batch_set_daily_limit,
     'batch_check_selected_proxies': batch_check_selected_proxies,
     'batch_optimize_profiles': batch_optimize_profiles,
     'show_statistics_board': show_statistics_board,

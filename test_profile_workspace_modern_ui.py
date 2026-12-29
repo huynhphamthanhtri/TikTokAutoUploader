@@ -174,12 +174,12 @@ class TestProfileWorkspaceModernUI(unittest.TestCase):
         Kiểm tra rằng các Preset displaycolumns chỉ là cấu hình hiển thị,
         không làm thay đổi thứ tự hay vị trí các giá trị trong values tuple.
         """
-        # 1. Preset Vận hành mặc định phải có đúng 6 cột cốt lõi
+        # 1. Preset Vận hành mặc định gồm 8 cột cốt lõi (kể cả Kênh YT & Limit/Ngày)
         default_preset = TABLE_PRESETS["Vận hành (Mặc định)"]
-        self.assertEqual(len(default_preset), 6)
+        self.assertEqual(len(default_preset), 8)
         self.assertEqual(
             default_preset,
-            ('name', 'tiktok', 'cookie_st', 'activity', 'proxy_region', 'upload')
+            ('name', 'tiktok', 'yt_channel', 'cookie_st', 'activity', 'proxy_region', 'upload', 'daily_limit')
         )
 
         # 2. Toàn bộ 4 presets đều phải bắt đầu bằng cột 'name'

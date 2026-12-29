@@ -68,6 +68,8 @@ class TestProfileTableEngine(unittest.TestCase):
     def test_analytics_unknown_is_not_rendered_as_zero(self):
         model = build_row_model("TEST_ANALYTICS", {"config": {}, "ui": {}}, {"TEST_ANALYTICS": {"analytics": {"state": "NOT_AVAILABLE"}}})
         self.assertEqual(model["values"][5], "—")
+        self.assertEqual(len(model["values"]), 12)
+        self.assertEqual(model["values"][11], "0/∞")
 
 
 if __name__ == "__main__":

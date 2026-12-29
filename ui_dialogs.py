@@ -2422,3 +2422,388 @@ class UnassignedVideosModal(SafeCTkToplevel):
             self.destroy()
         except Exception:
             pass
+
+
+# ==============================================================================
+# 4. BATCH SET DAILY LIMIT MODAL
+# ==============================================================================
+
+_DAILY_LIMIT_QUICK_VALUES = (0, 1, 2, 3, 5, 10)
+_DAILY_LIMIT_PREVIEW_MAX_ROWS = 300
+
+
+def parse_daily_limit_input(raw_value: Any) -> Tuple[Optional[int], str]:
+    """Validate chuỗi giới hạn video/ngày: bắt buộc số nguyên >= 0."""
+    text = str(raw_value if raw_value is not None else "").strip()
+    if not text:
+        return None, "Vui lòng nhập số nguyên >= 0 (0 = không giới hạn)."
+    if not text.isdigit():
+        return None, "Giá trị không hợp lệ. Chỉ nhập số nguyên >= 0."
+    val = int(text)
+    if val < 0:
+        return None, "Giới hạn phải là số nguyên >= 0."
+    return val, ""
+
+
+class BatchSetDailyLimitModal(SafeCTkToplevel):
+    """Hộp thoại đặt giới hạn video đăng/ngày hàng loạt cho nhiều tài khoản."""
+
+    def __init__(
+        self,
+        parent: Any,
+        *,
+        selected_profiles: Sequence[str],
+        project_profiles: Sequence[str],
+        all_profiles: Sequence[str],
+        active_project_label: str,
+        snapshot_by_name: Dict[str, Dict[str, Any]],
+        on_apply: Callable[[List[str], int, bool], Tuple[bool, str]],
+    ):
+        super().__init__(parent)
+        self.title("Đặt Giới Hạn Video/Ngày Hàng Loạt")
+        fit_and_center_dialog(self, 700, 560, parent=parent, min_w=560, min_h=440)
+        self.transient(parent)
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+
+        self.selected_profiles = list(selected_profiles)
+        self.project_profiles = list(project_profiles)
+        self.all_profiles = list(all_profiles)
+        self.active_project_label = str(active_project_label or "Tất cả")
+        self.snapshot_by_name = dict(snapshot_by_name or {})
+        self.on_apply = on_apply
+        self._applying = False
+        self._current_limit: Optional[int] = None
+
+        container = ctk.CTkFrame(self, fg_color="transparent")
+        container.pack(fill="both", expand=True, padx=16, pady=14)
+
+        ctk.CTkLabel(
+            container,
+            text="📊 Đặt Giới Hạn Video / Ngày Hàng Loạt",
+            font=UIThemeTokens.FONT_TITLE,
+            text_color=UIThemeTokens.TEXT_PRIMARY,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        # --- Scope selector ---
+        scope_card = ctk.CTkFrame(
+            container,
+            fg_color=UIThemeTokens.BG_CARD,
+            corner_radius=8,
+            border_width=1,
+            border_color=UIThemeTokens.BORDER_LIGHT,
+        )
+        scope_card.pack(fill="x", pady=(0, 8))
+
+        ctk.CTkLabel(
+            scope_card,
+            text="Phạm vi áp dụng:",
+            font=("Segoe UI", 11, "bold"),
+            text_color=UIThemeTokens.TEXT_PRIMARY,
+            anchor="w",
+        ).pack(fill="x", padx=12, pady=(8, 4))
+
+        default_scope = "selected" if self.selected_profiles else (
+            "project" if self.active_project_label not in ("Tất cả", "All", "") else "all"
+        )
+        self.scope_var = ctk.StringVar(value=default_scope)
+
+        scope_row = ctk.CTkFrame(scope_card, fg_color="transparent")
+        scope_row.pack(fill="x", padx=12, pady=(0, 8))
+
+        self.rb_selected = ctk.CTkRadioButton(
+            scope_row,
+            text=f"Hồ sơ đã chọn ({len(self.selected_profiles)})",
+            variable=self.scope_var,
+            value="selected",
+            command=self._refresh_preview,
+        )
+        self.rb_selected.pack(side="left", padx=(0, 14))
+        if not self.selected_profiles:
+            self.rb_selected.configure(state="disabled")
+
+        self.rb_project = ctk.CTkRadioButton(
+            scope_row,
+            text=f"Dự án: {self.active_project_label} ({len(self.project_profiles)})",
+            variable=self.scope_var,
+            value="project",
+            command=self._refresh_preview,
+        )
+        self.rb_project.pack(side="left", padx=(0, 14))
+
+        self.rb_all = ctk.CTkRadioButton(
+            scope_row,
+            text=f"Tất cả hồ sơ ({len(self.all_profiles)})",
+            variable=self.scope_var,
+            value="all",
+            command=self._refresh_preview,
+        )
+        self.rb_all.pack(side="left")
+
+        # --- Limit input + quick picks ---
+        input_card = ctk.CTkFrame(
+            container,
+            fg_color=UIThemeTokens.BG_CARD,
+            corner_radius=8,
+            border_width=1,
+            border_color=UIThemeTokens.BORDER_LIGHT,
+        )
+        input_card.pack(fill="x", pady=(0, 8))
+
+        input_row = ctk.CTkFrame(input_card, fg_color="transparent")
+        input_row.pack(fill="x", padx=12, pady=(8, 4))
+
+        ctk.CTkLabel(
+            input_row,
+            text="Giới hạn mới / ngày:",
+            font=("Segoe UI", 11, "bold"),
+            text_color=UIThemeTokens.TEXT_PRIMARY,
+        ).pack(side="left", padx=(0, 8))
+
+        self.limit_var = ctk.StringVar(value="")
+        self.limit_entry = ctk.CTkEntry(
+            input_row,
+            textvariable=self.limit_var,
+            placeholder_text="Nhập số >= 0 (0 = không giới hạn)",
+            width=220,
+            height=30,
+        )
+        self.limit_entry.pack(side="left", padx=(0, 8))
+        self.limit_var.trace_add("write", lambda *_: self._refresh_preview())
+
+        for qv in _DAILY_LIMIT_QUICK_VALUES:
+            label = "0 (∞)" if qv == 0 else str(qv)
+            ctk.CTkButton(
+                input_row,
+                text=label,
+                width=52 if qv == 0 else 38,
+                height=28,
+                fg_color="#e2e8f0",
+                hover_color="#cbd5e1",
+                text_color=UIThemeTokens.TEXT_PRIMARY,
+                font=("Segoe UI", 11, "bold"),
+                command=lambda v=qv: self.limit_var.set(str(v)),
+            ).pack(side="left", padx=2)
+
+        self.validation_label = ctk.CTkLabel(
+            input_card,
+            text="Vui lòng nhập số nguyên >= 0 (0 = không giới hạn).",
+            font=UIThemeTokens.FONT_SUBTITLE,
+            text_color=UIThemeTokens.TEXT_MUTED,
+            anchor="w",
+        )
+        self.validation_label.pack(fill="x", padx=12, pady=(0, 4))
+
+        self.auto_wake_var = ctk.BooleanVar(value=True)
+        self.chk_auto_wake = ctk.CTkCheckBox(
+            input_card,
+            text="Tự động đánh thức các hồ sơ đang 'Chờ ngày mới' nếu hạn mức mới cho phép (0 hồ sơ)",
+            variable=self.auto_wake_var,
+            font=UIThemeTokens.FONT_BODY,
+            command=self._refresh_preview,
+        )
+        self.chk_auto_wake.pack(anchor="w", padx=12, pady=(0, 8))
+
+        # --- Preview table ---
+        preview_hdr = ctk.CTkFrame(container, fg_color="transparent")
+        preview_hdr.pack(fill="x", pady=(2, 2))
+        self.preview_summary_lbl = ctk.CTkLabel(
+            preview_hdr,
+            text="Xem trước thay đổi:",
+            font=UIThemeTokens.FONT_SUBTITLE,
+            text_color=UIThemeTokens.TEXT_MUTED,
+            anchor="w",
+        )
+        self.preview_summary_lbl.pack(side="left")
+
+        table_wrap = ctk.CTkFrame(container, fg_color="#ffffff", corner_radius=6, border_width=1, border_color=UIThemeTokens.BORDER_LIGHT)
+        table_wrap.pack(fill="both", expand=True, pady=(0, 10))
+        table_wrap.grid_rowconfigure(0, weight=1)
+        table_wrap.grid_columnconfigure(0, weight=1)
+
+        cols = ("name", "today", "change", "effect")
+        self.preview_tree = ttk.Treeview(table_wrap, columns=cols, show="headings", height=9)
+        self.preview_tree.heading("name", text="Hồ Sơ")
+        self.preview_tree.heading("today", text="Đã đăng hôm nay")
+        self.preview_tree.heading("change", text="Limit cũ → mới")
+        self.preview_tree.heading("effect", text="Trạng thái dự kiến")
+        self.preview_tree.column("name", width=185, minwidth=120, anchor="w", stretch=False)
+        self.preview_tree.column("today", width=110, minwidth=90, anchor="center", stretch=False)
+        self.preview_tree.column("change", width=120, minwidth=95, anchor="center", stretch=False)
+        self.preview_tree.column("effect", width=230, minwidth=150, anchor="w", stretch=True)
+        vsb = ttk.Scrollbar(table_wrap, orient="vertical", command=self.preview_tree.yview)
+        self.preview_tree.configure(yscrollcommand=vsb.set)
+        self.preview_tree.grid(row=0, column=0, sticky="nsew", padx=(4, 0), pady=4)
+        vsb.grid(row=0, column=1, sticky="ns", pady=4, padx=(0, 2))
+
+        # --- Footer buttons ---
+        btn_row = ctk.CTkFrame(container, fg_color="transparent")
+        btn_row.pack(fill="x", side="bottom")
+
+        ctk.CTkButton(
+            btn_row,
+            text="Hủy Bỏ",
+            width=92,
+            height=32,
+            font=UIThemeTokens.FONT_BUTTON,
+            fg_color="#64748b",
+            hover_color="#475569",
+            command=self.destroy,
+        ).pack(side="right", padx=(6, 0))
+
+        self.btn_apply = ctk.CTkButton(
+            btn_row,
+            text="💾 Áp dụng",
+            width=190,
+            height=32,
+            font=UIThemeTokens.FONT_BUTTON,
+            fg_color=UIThemeTokens.ACCENT_PRIMARY,
+            hover_color=UIThemeTokens.ACCENT_PRIMARY_HOVER,
+            command=self._handle_apply,
+            state="disabled",
+        )
+        self.btn_apply.pack(side="right")
+
+        self._refresh_preview()
+
+    def _get_target_profiles(self) -> List[str]:
+        scope = self.scope_var.get()
+        if scope == "selected":
+            return list(self.selected_profiles)
+        if scope == "project":
+            return list(self.project_profiles)
+        return list(self.all_profiles)
+
+    def _describe_effect(self, info: Dict[str, Any], new_limit: Optional[int], auto_wake: bool) -> Tuple[str, bool, bool]:
+        """Returns (effect_label, will_wake, will_auto_stop)."""
+        old_limit = int(info.get("old_limit", 0) or 0)
+        today_count = int(info.get("today_count", 0) or 0)
+        running = bool(info.get("running", False))
+        waiting = bool(info.get("auto_daily_resume", False))
+
+        if new_limit is None:
+            if waiting:
+                return ("⏳ Đang Chờ ngày mới", False, False)
+            if running:
+                return ("⚡ Đang chạy", False, False)
+            return ("—", False, False)
+
+        if waiting and not running and (new_limit == 0 or today_count < new_limit):
+            if auto_wake:
+                return ("🚀 Sẽ đánh thức (Chờ ngày mới)", True, False)
+            return ("⏳ Vẫn Chờ ngày mới (giữ nguyên)", False, False)
+
+        if running and new_limit > 0 and today_count >= new_limit:
+            return ("⚠️ Sẽ tự dừng -> Chờ ngày mới", False, True)
+
+        if new_limit == old_limit:
+            if new_limit == 0:
+                return ("Không đổi (Không giới hạn)", False, False)
+            return (f"Không đổi (còn {max(0, new_limit - today_count)} lượt)", False, False)
+
+        if new_limit == 0:
+            return ("Không giới hạn", False, False)
+        if today_count >= new_limit:
+            return ("Đã đạt giới hạn hôm nay", False, False)
+        return (f"Còn {new_limit - today_count} lượt hôm nay", False, False)
+
+    def _refresh_preview(self):
+        targets = self._get_target_profiles()
+        parsed, err_msg = parse_daily_limit_input(self.limit_var.get())
+        self._current_limit = parsed
+        auto_wake = bool(self.auto_wake_var.get())
+
+        if err_msg:
+            self.validation_label.configure(
+                text=err_msg,
+                text_color=UIThemeTokens.TEXT_MUTED if not self.limit_var.get().strip() else UIThemeTokens.STATUS_ERROR,
+            )
+        elif parsed is not None and parsed > 20:
+            self.validation_label.configure(
+                text=f"⚠️ Hạn mức khá cao ({parsed} video/ngày), hãy kiểm tra kỹ trước khi áp dụng.",
+                text_color="#c2410c",
+            )
+        elif parsed == 0:
+            self.validation_label.configure(
+                text="✅ Hợp lệ: Không giới hạn số video đăng mỗi ngày (hiển thị dạng X/∞).",
+                text_color="#15803d",
+            )
+        else:
+            self.validation_label.configure(
+                text=f"✅ Hợp lệ: Tối đa {parsed} video / ngày cho mỗi hồ sơ.",
+                text_color="#15803d",
+            )
+
+        for iid in self.preview_tree.get_children():
+            self.preview_tree.delete(iid)
+
+        wake_count = 0
+        stop_count = 0
+        changed_count = 0
+        for idx, name in enumerate(targets):
+            info = self.snapshot_by_name.get(name, {})
+            old_limit = int(info.get("old_limit", 0) or 0)
+            today_count = int(info.get("today_count", 0) or 0)
+            effect, will_wake, will_stop = self._describe_effect(info, parsed, auto_wake)
+            if will_wake:
+                wake_count += 1
+            if will_stop:
+                stop_count += 1
+            if parsed is not None and parsed != old_limit:
+                changed_count += 1
+            if idx < _DAILY_LIMIT_PREVIEW_MAX_ROWS:
+                old_txt = "∞" if old_limit == 0 else str(old_limit)
+                new_txt = "—" if parsed is None else ("∞" if parsed == 0 else str(parsed))
+                self.preview_tree.insert("", "end", values=(name, str(today_count), f"{old_txt} → {new_txt}", effect))
+
+        if len(targets) > _DAILY_LIMIT_PREVIEW_MAX_ROWS:
+            extra = len(targets) - _DAILY_LIMIT_PREVIEW_MAX_ROWS
+            self.preview_tree.insert("", "end", values=(f"... và {extra} hồ sơ khác", "", "", ""))
+
+        self.chk_auto_wake.configure(
+            text=f"Tự động đánh thức các hồ sơ đang 'Chờ ngày mới' nếu hạn mức mới cho phép ({wake_count} hồ sơ)"
+        )
+
+        if parsed is None:
+            self.preview_summary_lbl.configure(text=f"Xem trước ({len(targets)} hồ sơ):")
+        else:
+            parts = [f"{len(targets)} hồ sơ", f"thay đổi {changed_count}"]
+            if wake_count:
+                parts.append(f"đánh thức {wake_count}")
+            if stop_count:
+                parts.append(f"tự dừng {stop_count}")
+            self.preview_summary_lbl.configure(text="Xem trước: " + " | ".join(parts))
+
+        can_apply = (parsed is not None) and bool(targets) and (not self._applying)
+        self.btn_apply.configure(
+            state="normal" if can_apply else "disabled",
+            text=f"💾 Áp dụng cho {len(targets)} hồ sơ" if targets else "💾 Áp dụng",
+        )
+
+    def _handle_apply(self):
+        if self._applying:
+            return
+        parsed, err_msg = parse_daily_limit_input(self.limit_var.get())
+        if parsed is None:
+            self.validation_label.configure(text=err_msg, text_color=UIThemeTokens.STATUS_ERROR)
+            return
+        targets = self._get_target_profiles()
+        if not targets:
+            return
+        self._applying = True
+        self.btn_apply.configure(state="disabled", text="Đang lưu...")
+        try:
+            ok, msg = self.on_apply(targets, parsed, bool(self.auto_wake_var.get()))
+        except Exception as exc:
+            ok, msg = False, f"Lỗi khi lưu giới hạn: {exc}"
+        finally:
+            self._applying = False
+
+        if ok:
+            self.destroy()
+        else:
+            self.validation_label.configure(text=str(msg or "Không thể lưu giới hạn."), text_color=UIThemeTokens.STATUS_ERROR)
+            self._refresh_preview()

@@ -4,7 +4,7 @@ import re
 import threading
 import time
 from datetime import datetime
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
@@ -534,6 +534,266 @@ class BulkApiKeyModal(SafeCTkToplevel):
         threading.Thread(target=worker, daemon=True).start()
 
 
+class ExportApiKeysModal(SafeCTkToplevel):
+    """Hộp thoại xem trước, sao chép và xuất toàn bộ API Key từ pool (TXT/CSV)."""
+
+    def __init__(self, parent, *, items, filtered_items=None, is_filtered=False):
+        super().__init__(parent)
+        self.title("📤 Xuất YouTube API Key")
+        fit_and_center_dialog(self, 620, 470, parent=parent, min_w=500, min_h=380)
+        self.transient(parent)
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+
+        self._items = list(items or [])
+        self._filtered_items = list(filtered_items if filtered_items is not None else self._items)
+        self._is_filtered = bool(is_filtered)
+        self._active_items = [it for it in self._items if str(it.get("status") or "") == "ACTIVE"]
+
+        from .core import get_api_pool_summary
+        summary = get_api_pool_summary(self._items)
+        bad_count = summary["invalid"] + summary["disabled"] + summary["other"]
+
+        container = ctk.CTkFrame(self, fg_color="transparent")
+        container.pack(fill="both", expand=True, padx=16, pady=14)
+
+        ctk.CTkLabel(
+            container,
+            text="📤 Xuất YouTube API Key",
+            font=UIThemeTokens.FONT_TITLE,
+            text_color=UIThemeTokens.TEXT_PRIMARY,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+
+        ctk.CTkLabel(
+            container,
+            text=(
+                f"Tổng: {summary['total']}  |  Hoạt động: {summary['active']}  |  "
+                f"Hết quota: {summary['quota_exceeded']}  |  Tạm giới hạn: {summary['rate_limited']}  |  "
+                f"Lỗi / Chưa bật: {bad_count}"
+            ),
+            font=UIThemeTokens.FONT_SUBTITLE,
+            text_color=UIThemeTokens.TEXT_MUTED,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+
+        opts_card = ctk.CTkFrame(
+            container,
+            fg_color=UIThemeTokens.BG_CARD,
+            corner_radius=8,
+            border_width=1,
+            border_color=UIThemeTokens.BORDER_LIGHT,
+        )
+        opts_card.pack(fill="x", pady=(0, 8))
+
+        # Phạm vi xuất
+        scope_row = ctk.CTkFrame(opts_card, fg_color="transparent")
+        scope_row.pack(fill="x", padx=12, pady=(8, 4))
+        ctk.CTkLabel(
+            scope_row,
+            text="Phạm vi:",
+            font=("Arial", 12, "bold"),
+            text_color=UIThemeTokens.TEXT_PRIMARY,
+            width=74,
+            anchor="w",
+        ).pack(side="left")
+
+        self.scope_var = ctk.StringVar(value="all")
+        self.rb_scope_all = ctk.CTkRadioButton(
+            scope_row,
+            text=f"Toàn bộ Pool ({len(self._items)})",
+            variable=self.scope_var,
+            value="all",
+            command=self._refresh_preview,
+        )
+        self.rb_scope_all.pack(side="left", padx=(0, 12))
+
+        self.rb_scope_active = ctk.CTkRadioButton(
+            scope_row,
+            text=f"Chỉ ACTIVE ({len(self._active_items)})",
+            variable=self.scope_var,
+            value="active",
+            command=self._refresh_preview,
+        )
+        self.rb_scope_active.pack(side="left", padx=(0, 12))
+        if not self._active_items:
+            self.rb_scope_active.configure(state="disabled")
+
+        self.rb_scope_filtered = ctk.CTkRadioButton(
+            scope_row,
+            text=f"Theo bộ lọc ({len(self._filtered_items)})",
+            variable=self.scope_var,
+            value="filtered",
+            command=self._refresh_preview,
+        )
+        self.rb_scope_filtered.pack(side="left")
+        if not self._is_filtered:
+            self.rb_scope_filtered.configure(state="disabled")
+
+        # Định dạng xuất
+        fmt_row = ctk.CTkFrame(opts_card, fg_color="transparent")
+        fmt_row.pack(fill="x", padx=12, pady=(2, 8))
+        ctk.CTkLabel(
+            fmt_row,
+            text="Định dạng:",
+            font=("Arial", 12, "bold"),
+            text_color=UIThemeTokens.TEXT_PRIMARY,
+            width=74,
+            anchor="w",
+        ).pack(side="left")
+
+        self.fmt_var = ctk.StringVar(value="txt")
+        self.rb_fmt_txt = ctk.CTkRadioButton(
+            fmt_row,
+            text="TXT (mỗi dòng 1 key — dán lại được ngay)",
+            variable=self.fmt_var,
+            value="txt",
+            command=self._refresh_preview,
+        )
+        self.rb_fmt_txt.pack(side="left", padx=(0, 14))
+
+        self.rb_fmt_csv = ctk.CTkRadioButton(
+            fmt_row,
+            text="CSV (kèm trạng thái, reset & lỗi)",
+            variable=self.fmt_var,
+            value="csv",
+            command=self._refresh_preview,
+        )
+        self.rb_fmt_csv.pack(side="left")
+
+        ctk.CTkLabel(
+            container,
+            text="Lưu ý: nội dung xuất chứa nguyên văn API Key để sao lưu / chuyển máy.",
+            font=("Arial", 11),
+            text_color=UIThemeTokens.TEXT_MUTED,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 3))
+
+        self.preview_box = ctk.CTkTextbox(container, font=("Consolas", 10), fg_color="#f8fafc")
+        self.preview_box.pack(fill="both", expand=True, pady=(0, 8))
+
+        self.status_var = ctk.StringVar(value="")
+        self.status_lbl = ctk.CTkLabel(
+            container,
+            textvariable=self.status_var,
+            font=("Arial", 11),
+            text_color="#15803d",
+            anchor="w",
+        )
+        self.status_lbl.pack(fill="x", pady=(0, 6))
+
+        btn_row = ctk.CTkFrame(container, fg_color="transparent")
+        btn_row.pack(fill="x", side="bottom")
+
+        ctk.CTkButton(
+            btn_row,
+            text="Đóng",
+            width=84,
+            height=32,
+            fg_color="#64748b",
+            hover_color="#475569",
+            command=self.destroy,
+        ).pack(side="left")
+
+        self.btn_save = ctk.CTkButton(
+            btn_row,
+            text="💾 Lưu file...",
+            width=128,
+            height=32,
+            fg_color="#16a34a",
+            hover_color="#15803d",
+            command=self._save_file,
+        )
+        self.btn_save.pack(side="right", padx=(6, 0))
+
+        self.btn_copy = ctk.CTkButton(
+            btn_row,
+            text="📋 Copy tất cả",
+            width=128,
+            height=32,
+            fg_color=UIThemeTokens.ACCENT_PRIMARY,
+            hover_color=UIThemeTokens.ACCENT_PRIMARY_HOVER,
+            command=self._copy_all,
+        )
+        self.btn_copy.pack(side="right")
+
+        self._current_items = []
+        self._current_text = ""
+        self._refresh_preview()
+
+    def _selected_items(self):
+        scope = self.scope_var.get()
+        if scope == "active":
+            return list(self._active_items)
+        if scope == "filtered":
+            return list(self._filtered_items)
+        return list(self._items)
+
+    def _refresh_preview(self):
+        from .core import format_api_keys_export
+
+        selected = self._selected_items()
+        fmt = self.fmt_var.get()
+        self._current_items = selected
+        self._current_text = format_api_keys_export(selected, fmt=fmt) if selected else ""
+
+        self.preview_box.configure(state="normal")
+        self.preview_box.delete("1.0", "end")
+        if self._current_text:
+            self.preview_box.insert("1.0", self._current_text)
+        else:
+            self.preview_box.insert("1.0", "(Không có API Key nào trong phạm vi đang chọn.)")
+        self.preview_box.configure(state="disabled")
+
+        state = "normal" if selected else "disabled"
+        self.btn_copy.configure(state=state)
+        self.btn_save.configure(state=state)
+
+    def _copy_all(self):
+        if not self._current_items or not self._current_text:
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(self._current_text)
+            self.update_idletasks()
+            self.status_lbl.configure(text_color="#15803d")
+            self.status_var.set(f"✅ Đã copy {len(self._current_items)} API Key vào clipboard ({self.fmt_var.get().upper()}).")
+        except Exception as exc:
+            self.status_lbl.configure(text_color="#b91c1c")
+            self.status_var.set(f"❌ Không thể copy clipboard: {exc}")
+
+    def _save_file(self):
+        if not self._current_items or not self._current_text:
+            return
+        fmt = self.fmt_var.get()
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_name = f"youtube_api_keys_{ts}.{fmt}"
+        filetypes = (
+            [("CSV files", "*.csv"), ("All files", "*.*")]
+            if fmt == "csv"
+            else [("Text files", "*.txt"), ("All files", "*.*")]
+        )
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            initialfile=default_name,
+            defaultextension=f".{fmt}",
+            filetypes=filetypes,
+        )
+        if not path:
+            return
+        encoding = "utf-8-sig" if fmt == "csv" else "utf-8"
+        try:
+            with open(path, "w", encoding=encoding, newline="") as f:
+                f.write(self._current_text)
+        except OSError as exc:
+            messagebox.showerror("Lỗi lưu file", f"Không thể ghi file:\n{exc}", parent=self)
+            return
+        self.status_lbl.configure(text_color="#15803d")
+        self.status_var.set(f"✅ Đã lưu {len(self._current_items)} API Key tại: {path}")
+
+
 class ApiPollingView(ctk.CTkFrame):
     def __init__(self, parent):
         super().__init__(parent, fg_color="transparent")
@@ -726,7 +986,19 @@ class ApiPollingView(ctk.CTkFrame):
             text_color="#ffffff",
             command=self._remove_bad_keys,
         )
-        self.btn_remove_bad.pack(side="left")
+        self.btn_remove_bad.pack(side="left", padx=(0, 6))
+
+        self.btn_export_keys = ctk.CTkButton(
+            action_row,
+            text="📤 Xuất key",
+            width=102,
+            height=30,
+            fg_color="#475569",
+            hover_color="#334155",
+            text_color="#ffffff",
+            command=self._open_export_dialog,
+        )
+        self.btn_export_keys.pack(side="left")
 
         # Hàng 3: Tiêu đề số lượng + Tìm kiếm + Lọc trạng thái (trái) + Phản hồi ngắn đổi màu (phải)
         filter_row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -1393,6 +1665,27 @@ class ApiPollingView(ctk.CTkFrame):
             self._key_snapshot = None
             self._refresh_keys(force=True)
         BulkApiKeyModal(self, on_success=on_done)
+
+    def _open_export_dialog(self):
+        from .core import get_api_keys_pool_status
+        items = get_api_keys_pool_status()
+        if not items:
+            self._set_feedback("ℹ️ Pool chưa có API Key nào để xuất.", "info")
+            return
+        search_q = self.search_var.get().strip().lower() if hasattr(self, "search_var") else ""
+        selected_filter = self.filter_var.get() if hasattr(self, "filter_var") else "Tất cả"
+        is_filtered = bool(search_q) or (selected_filter != "Tất cả")
+        filtered = [
+            it for it in items
+            if _status_matches_filter(it.get("status", ""), selected_filter)
+            and (not search_q or search_q in str(it.get("key") or "").lower())
+        ]
+        ExportApiKeysModal(
+            self,
+            items=items,
+            filtered_items=filtered,
+            is_filtered=is_filtered,
+        )
 
     def _update_kpi_badges(self, items):
         from .core import get_api_pool_summary

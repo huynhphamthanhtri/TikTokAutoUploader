@@ -560,6 +560,140 @@ class TestBulkApiKeyModal(unittest.TestCase):
             finally:
                 view.destroy()
 
+    def test_format_api_keys_export_txt_roundtrip_and_csv_escaping(self):
+        import csv
+        import io
+        from youtube_monitor.core import format_api_keys_export, parse_api_keys_text
+
+        sample_items = [
+            {
+                "key": "AIzaSyEXPORT_TEST_1111111111111111",
+                "status": "ACTIVE",
+                "last_used_at": 1735450000.0,
+                "quota_resets_at": 0.0,
+                "retry_after": 0.0,
+                "consecutive_errors": 0,
+                "last_error_message": "",
+            },
+            {
+                "key": "AIzaSyEXPORT_TEST_2222222222222222",
+                "status": "QUOTA_EXCEEDED",
+                "last_used_at": 1735450100.0,
+                "quota_resets_at": 1735500000.0,
+                "retry_after": 0.0,
+                "consecutive_errors": 2,
+                "last_error_message": 'Error "quota", exceeded\nline2',
+            },
+            # Duplicate & blank should be skipped cleanly
+            {"key": "AIzaSyEXPORT_TEST_1111111111111111", "status": "ACTIVE"},
+            {"key": "   ", "status": "INVALID"},
+        ]
+
+        txt = format_api_keys_export(sample_items, fmt="txt")
+        self.assertEqual(
+            txt,
+            "AIzaSyEXPORT_TEST_1111111111111111\nAIzaSyEXPORT_TEST_2222222222222222",
+        )
+        # Round-trip 100% with parse_api_keys_text
+        self.assertEqual(
+            parse_api_keys_text(txt),
+            ["AIzaSyEXPORT_TEST_1111111111111111", "AIzaSyEXPORT_TEST_2222222222222222"],
+        )
+
+        csv_out = format_api_keys_export(sample_items, fmt="csv")
+        self.assertNotIn("\r\n", csv_out)
+        rows = list(csv.reader(io.StringIO(csv_out)))
+        self.assertEqual(
+            rows[0],
+            ["api_key", "status", "last_used_at", "quota_resets_at", "retry_after", "consecutive_errors", "last_error_message"],
+        )
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[1][0], "AIzaSyEXPORT_TEST_1111111111111111")
+        self.assertEqual(rows[1][1], "ACTIVE")
+        self.assertTrue(bool(rows[1][2]))
+        self.assertEqual(rows[1][3], "")
+        self.assertEqual(rows[2][5], "2")
+        self.assertEqual(rows[2][6], 'Error "quota", exceeded line2')
+
+        with self.assertRaises(ValueError):
+            format_api_keys_export(sample_items, fmt="xml")
+
+    def test_export_api_keys_modal_ui_copy_and_save(self):
+        if not self.root:
+            self.skipTest("Tkinter display not available")
+
+        import tempfile
+        from pathlib import Path
+        from youtube_monitor.polling_ui import ApiPollingView, ExportApiKeysModal
+
+        items = [
+            {"key": "AIzaSyEXPORT_KEY_AAA_0000000000001", "status": "ACTIVE", "last_used_at": 0.0, "quota_resets_at": 0.0, "retry_after": 0.0, "consecutive_errors": 0, "last_error_message": ""},
+            {"key": "AIzaSyEXPORT_KEY_BBB_0000000000002", "status": "QUOTA_EXCEEDED", "last_used_at": 0.0, "quota_resets_at": 0.0, "retry_after": 0.0, "consecutive_errors": 1, "last_error_message": "quotaExceeded"},
+        ]
+
+        # Toolbar has Export button and preserves "Kiểm tra toàn bộ"
+        with patch("youtube_monitor.core.get_api_keys_pool_status", return_value=[]):
+            view = ApiPollingView(self.root)
+            try:
+                self.assertTrue(hasattr(view, "btn_export_keys"))
+                self.assertIn("Kiểm tra toàn bộ", view.btn_test_all.cget("text"))
+                with patch("youtube_monitor.polling_ui.ExportApiKeysModal") as mock_modal:
+                    view._open_export_dialog()
+                    mock_modal.assert_not_called()
+                    self.assertIn("chưa có API Key", view.feedback.get())
+            finally:
+                view.destroy()
+
+        modal = ExportApiKeysModal(
+            self.root,
+            items=items,
+            filtered_items=[items[1]],
+            is_filtered=True,
+        )
+        try:
+            # Default: all keys, TXT, raw unmasked
+            self.assertEqual(modal.scope_var.get(), "all")
+            self.assertEqual(modal.fmt_var.get(), "txt")
+            self.assertIn("AIzaSyEXPORT_KEY_AAA_0000000000001", modal._current_text)
+            self.assertIn("AIzaSyEXPORT_KEY_BBB_0000000000002", modal._current_text)
+
+            # Active scope
+            modal.scope_var.set("active")
+            modal._refresh_preview()
+            self.assertEqual(modal._current_text, "AIzaSyEXPORT_KEY_AAA_0000000000001")
+
+            # Filtered scope + CSV
+            modal.scope_var.set("filtered")
+            modal.fmt_var.set("csv")
+            modal._refresh_preview()
+            self.assertIn("AIzaSyEXPORT_KEY_BBB_0000000000002,QUOTA_EXCEEDED", modal._current_text)
+
+            # Copy keeps modal open and updates clipboard
+            modal._copy_all()
+            self.assertTrue(modal.winfo_exists())
+            self.assertIn("Đã copy 1 API Key", modal.status_var.get())
+
+            # Save CSV into isolated temp directory with UTF-8 BOM
+            with tempfile.TemporaryDirectory() as tmp:
+                out_path = str(Path(tmp) / "keys.csv")
+                with patch("youtube_monitor.polling_ui.filedialog.asksaveasfilename", return_value=out_path):
+                    modal._save_file()
+                raw_bytes = Path(out_path).read_bytes()
+                self.assertTrue(raw_bytes.startswith(b"\xef\xbb\xbf"))
+                self.assertNotIn(b"\r\r\n", raw_bytes)
+                self.assertIn("AIzaSyEXPORT_KEY_BBB_0000000000002", raw_bytes.decode("utf-8-sig"))
+
+            # OSError keeps modal open and reports error
+            with patch("youtube_monitor.polling_ui.filedialog.asksaveasfilename", return_value="C:/nonexistent/dir/keys.csv"), \
+                 patch("builtins.open", side_effect=OSError("Permission denied")), \
+                 patch("youtube_monitor.polling_ui.messagebox.showerror") as mock_err:
+                modal._save_file()
+                mock_err.assert_called_once()
+                self.assertTrue(modal.winfo_exists())
+        finally:
+            if modal.winfo_exists():
+                modal.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
